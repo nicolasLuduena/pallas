@@ -75,36 +75,53 @@ From another package, qualify the names: `pallas.codec.Cbor`, `pallas.codec.Arra
 
 | | minicbor derive (Pallas) | Ledger | Here |
 |---|---|---|---|
-| Array form | definite or indefinite | same | same |
+| Array form | definite or indefinite | same; Byron definite only | `open`; `open_exact` for Byron |
 | Elements left over | skipped | refused | `close` refuses, `skip_rest` skips |
 | Optional element absent | `None` | refused, `null` is written | `next<Option<T>>` refuses, `next_or_none` reads `.None` |
 | Unknown map key | skipped | refused | the `_` arm: `fail d.unknown_key(key)`, or `d.skip(data)?` |
 | Repeated map key | last one wins | refused | `next_key` refuses |
 | Required field absent | refused | refused | `require` refuses |
-| Tuple `(A, B)` | definite, exact size | same below protocol version 12 | same |
+| Tuple `(A, B)` | definite | definite; either form from protocol version 12 | either form |
 
-Use the ledger's rule for ledger types. Use the lenient one only for types the ledger does not
-define, such as mini-protocol messages, where a newer node may add fields. Ledger sources:
-`cardano-ledger-binary`, `Decoding/Coders.hs` (`decodeSparse`, `applyField`) and
-`Decoding/Decoder.hs` (`decodeRecordNamed`, `decodeRecordSum`, `matchSize`).
+The ledger rules in this table have no version gate in today's source (`cardano-ledger-binary`,
+`Decoding/Coders.hs`: `decodeSparse`, `applyField`; `Decoding/Decoder.hs`: `decodeRecordNamed`,
+`decodeRecordSum`), and today's node replays the chain from genesis with it. So they hold for old
+blocks as well, and a decoder may apply them. Check that the type you port really goes through these
+helpers. Use the lenient rule for types the ledger does not define, such as mini-protocol messages,
+where a newer node may add fields.
 
-## Sets and duplicates
+## Decoding and validating are separate
 
-Decoders do not know the protocol version, so `Set` keeps what was written, duplicates included,
-and the caller applies the rule for its era:
+Many ledger rules depend on the protocol version, and a `Decoder` does not know it. So:
 
-| Protocol version | Tag 258 | Duplicates in a set | Duplicate map keys |
+- **The decoder accepts whatever some protocol version accepted**, and keeps what tells the versions apart.
+- **The validator refuses**, given the version and the field.
+
+Rejecting in a decoder is only right when no version ever accepted the input. What a validator can ask:
+
+| Evidence | Ask |
+|---|---|
+| Tag 258 written, array indefinite | `Set.form`, `NonEmptySet.form` |
+| Repeated items or keys | `has_duplicates` on `Set`, `NonEmptySet`, `KeyValuePairs`, `NonEmptyKeyValuePairs` |
+| Empty although "non-empty" | `is_empty` |
+| Zero although "positive" | `PositiveCoin.is_zero` |
+| Anything else about the bytes | `KeepRaw.raw_cbor` |
+
+The rules themselves, by protocol version (`decodeSet`, `decodeMapByKey` in `Decoding/Decoder.hs`):
+
+| Version | Tag 258 | Repeated set items | Repeated map keys | Order and form |
+|---|---|---|---|---|
+| 1 | required | refused | refused | strictly ascending, definite |
+| 2 to 8 | refused | dropped | last one wins | any |
+| 9 and up | optional | refused | refused | any |
+
+Not every field follows that table. In Alonzo's `TxWits.hs`:
+
+| Witness field | 2 to 8 | 9 to 11 | 12 and up |
 |---|---|---|---|
-| 2 to 8 | refused | dropped | last one wins |
-| 9 and up | optional | refused | refused |
-
-(`decodeSet` and `decodeMap` in `Decoding/Decoder.hs`.) Exceptions, all in Alonzo's `TxWits.hs`:
-from version 9 to 11 the witness sets of vkeys, bootstrap witnesses, native scripts and datums
-still allow duplicates, and a duplicate redeemer key overwrites; from 12 these are refused too.
-
-- `Set.decode_unique` and `NonEmptySet.decode_unique` refuse duplicates: transaction body fields from Conway on.
-- `Set.has_duplicates`, `KeyValuePairs.has_duplicates`: to check after decoding.
-- Before Conway, check `form.tagged` if tag 258 must be refused.
+| vkeys, bootstrap, native scripts, datums | untagged, may be empty, repeats dropped | tag optional, not empty, repeats dropped | tag optional, not empty, repeats refused |
+| Plutus scripts | untagged, may be empty, repeats dropped | tag optional, not empty, repeats refused | same |
+| redeemers | array, may be empty | array or map, not empty, last repeat wins | map only, not empty, repeats refused |
 
 ## Hostile input
 

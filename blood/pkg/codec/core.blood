@@ -127,6 +127,11 @@ pub fn Decoder.bytes(mut d: Decoder, data: [u8]) -> Vec<u8> fails { Error } {
     d.inner.bytes(data) catch { e => fail wrap(e) }
 }
 
+/// Byte string of definite length, borrowed from `data`.
+pub fn Decoder.definite_bytes(mut d: Decoder, data: [u8]) -> [u8] from { data } fails { Error } {
+    d.inner.bytes_slice(data) catch { e => fail wrap(e) }
+}
+
 /// Text string in either length form.
 pub fn Decoder.text(mut d: Decoder, data: [u8]) -> str fails { Error } {
     d.inner.text(data) catch { e => fail wrap(e) }
@@ -248,13 +253,8 @@ priv fn entries<K: Cbor, V: Cbor>(mut d: Decoder, data: [u8], len: Option<u64>) 
     out
 }
 
-/// Fails unless the item is a definite array of exactly `n`: how minicbor reads a tuple, and the
-/// ledger too below protocol version 12 (`decodeTuple`).
-priv fn tuple_header(mut d: Decoder, data: [u8], n: u64) fails { Error } {
-    let start = d
-    if d.array(data)? != .Some(n) { fail start.error("expected a definite array of $n") }
-}
-
+/// A tuple is an array of its exact size. The ledger takes the definite form only, as minicbor
+/// does, until protocol version 12, and both from then on (`decodeTuple`); so both are read here.
 impl<A: Cbor, B: Cbor> Cbor for (A, B) {
     fn encode(x: Self, mut e: cbor.Encoder) {
         e.array(2)
@@ -262,9 +262,10 @@ impl<A: Cbor, B: Cbor> Cbor for (A, B) {
         B.encode(x.1, mut e)
     }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        tuple_header(mut d, data, 2)?
-        let a = A.decode(mut d, data)?
-        let b = B.decode(mut d, data)?
+        let t = ArrayFields.open(mut d, data)?
+        let a: A = t.next(mut d, data)?
+        let b: B = t.next(mut d, data)?
+        t.close(mut d, data)?
         (move a, move b)
     }
 }
@@ -277,10 +278,11 @@ impl<A: Cbor, B: Cbor, C: Cbor> Cbor for (A, B, C) {
         C.encode(x.2, mut e)
     }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        tuple_header(mut d, data, 3)?
-        let a = A.decode(mut d, data)?
-        let b = B.decode(mut d, data)?
-        let c = C.decode(mut d, data)?
+        let t = ArrayFields.open(mut d, data)?
+        let a: A = t.next(mut d, data)?
+        let b: B = t.next(mut d, data)?
+        let c: C = t.next(mut d, data)?
+        t.close(mut d, data)?
         (move a, move b, move c)
     }
 }
@@ -294,11 +296,12 @@ impl<A: Cbor, B: Cbor, C: Cbor, D: Cbor> Cbor for (A, B, C, D) {
         D.encode(x.3, mut e)
     }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        tuple_header(mut d, data, 4)?
-        let a = A.decode(mut d, data)?
-        let b = B.decode(mut d, data)?
-        let c = C.decode(mut d, data)?
-        let e = D.decode(mut d, data)?
+        let t = ArrayFields.open(mut d, data)?
+        let a: A = t.next(mut d, data)?
+        let b: B = t.next(mut d, data)?
+        let c: C = t.next(mut d, data)?
+        let e: D = t.next(mut d, data)?
+        t.close(mut d, data)?
         (move a, move b, move c, move e)
     }
 }

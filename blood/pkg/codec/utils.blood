@@ -51,7 +51,8 @@ impl Cbor for Int {
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.int(data)? }
 }
 
-/// A byte string. Decodes from either length form, encodes as definite, shows as lowercase hex.
+/// A byte string. Decodes from either length form, as in Pallas, encodes as definite, and shows
+/// as lowercase hex. The ledger takes the indefinite form only in Plutus data and metadata.
 @derive(Eq, Ord, Hash)
 pub struct Bytes {
     pub inner: Vec<u8>
@@ -106,8 +107,8 @@ pub fn KeyValuePairs.get_view<K: Eq, V>(m: KeyValuePairs<K, V>, k: K) -> Option<
     .None
 }
 
-/// Whether two entries share a key. The ledger refuses that from protocol version 9
-/// (`decodeMapLikeEnforceNoDuplicates`) and keeps the last one before.
+/// Whether two entries share a key. Most ledger maps refuse that from protocol version 9
+/// (`decodeMapByKey`) and keep the last one before.
 pub fn KeyValuePairs.has_duplicates<K: Ord, V>(m: KeyValuePairs<K, V>) -> bool {
     let xs = m.pairs()
     let order: Vec<u64> = [i for i in 0..xs.len()]
@@ -136,8 +137,9 @@ impl<K: Cbor, V: Cbor> Cbor for KeyValuePairs<K, V> {
     }
 }
 
-/// `KeyValuePairs` with at least one entry. Unlike Pallas, decoding an empty map fails, as in the
-/// ledger.
+/// `KeyValuePairs` that should have an entry. Building an empty one fails, but decoding keeps it,
+/// as Pallas does: whether the ledger refuses it depends on the protocol version. A validator
+/// asks `is_empty`.
 @derive(Eq, Ord, Hash, Show)
 pub struct NonEmptyKeyValuePairs<K, V> {
     priv map: KeyValuePairs<K, V>
@@ -156,6 +158,8 @@ pub fn NonEmptyKeyValuePairs.from_vec<K, V>(move x: Vec<(K, V)>) -> Option<NonEm
 
 pub fn NonEmptyKeyValuePairs.pairs<K, V>(m: NonEmptyKeyValuePairs<K, V>) -> [(K, V)] { m.map.pairs() }
 pub fn NonEmptyKeyValuePairs.len<K, V>(m: NonEmptyKeyValuePairs<K, V>) -> u64 { m.map.len() }
+pub fn NonEmptyKeyValuePairs.is_empty<K, V>(m: NonEmptyKeyValuePairs<K, V>) -> bool { m.map.is_empty() }
+pub fn NonEmptyKeyValuePairs.has_duplicates<K: Ord, V>(m: NonEmptyKeyValuePairs<K, V>) -> bool { m.map.has_duplicates() }
 pub fn NonEmptyKeyValuePairs.into_map<K, V>(move m: NonEmptyKeyValuePairs<K, V>) -> KeyValuePairs<K, V> {
     match move m { NonEmptyKeyValuePairs { map } => map }
 }
@@ -163,10 +167,7 @@ pub fn NonEmptyKeyValuePairs.into_map<K, V>(move m: NonEmptyKeyValuePairs<K, V>)
 impl<K: Cbor, V: Cbor> Cbor for NonEmptyKeyValuePairs<K, V> {
     fn encode(x: Self, mut e: cbor.Encoder) { Cbor.encode(x.map, mut e) }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        let start = d
-        let map: KeyValuePairs<K, V> = KeyValuePairs.decode(mut d, data)?
-        if map.is_empty() { fail start.error("expected a non-empty map") }
-        NonEmptyKeyValuePairs { map: move map }
+        NonEmptyKeyValuePairs { map: Cbor.decode(mut d, data)? }
     }
 }
 
@@ -237,10 +238,11 @@ impl<T: Cbor> Cbor for CborWrap<T> {
         e.bytes(to_vec(x.inner))
     }
     /// The tag must be 24 and the string hold exactly one `T`, as in the ledger
-    /// (`decodeNestedCbor`); Pallas checks neither. Error offsets count from the inner bytes.
+    /// (`decodeNestedCbor`), at every protocol version; Pallas checks neither. Both want the
+    /// string definite. Error offsets count from the inner bytes.
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
         d.expect_tag(data, 24)?
-        CborWrap { inner: decode_full(d.bytes(data)?)? }
+        CborWrap { inner: decode_full(d.definite_bytes(data)?)? }
     }
 }
 
@@ -322,8 +324,8 @@ pub struct SetForm {
 /// An array of items under an optional tag 258, in wire order. Re-encodes in the form it was
 /// decoded from; compares by items only.
 ///
-/// Decoding keeps duplicates, because whether they are allowed depends on the protocol version
-/// and the field. Where the ledger refuses them, decode with `Set.decode_unique`.
+/// Decoding never judges: which tags, duplicates and empty sets are allowed depends on the
+/// protocol version and the field. A validator asks `form`, `has_duplicates` and `is_empty`.
 pub struct Set<T> {
     pub items: Vec<T>
     pub form: SetForm
@@ -335,14 +337,6 @@ pub fn Set.into_vec<T>(move s: Set<T>) -> Vec<T> { match move s { Set { items, .
 pub fn Set.len<T>(s: Set<T>) -> u64 { s.items.len() }
 pub fn Set.is_empty<T>(s: Set<T>) -> bool { s.items.is_empty() }
 pub fn Set.has_duplicates<T: Ord>(s: Set<T>) -> bool { any_duplicate(s.items) }
-
-/// Decodes a set, failing on duplicate items: the ledger's `decodeSetLikeEnforceNoDuplicates`.
-pub fn Set.decode_unique<T: Cbor + Ord>(mut d: Decoder, data: [u8]) -> Set<T> fails { Error } {
-    let start = d
-    let s: Set<T> = Set.decode(mut d, data)?
-    if s.has_duplicates() { fail start.error("duplicate item in a set") }
-    s
-}
 
 priv fn any_duplicate<T: Ord>(xs: [T]) -> bool {
     let order: Vec<u64> = [i for i in 0..xs.len()]
@@ -383,7 +377,8 @@ impl<T: Cbor> Cbor for Set<T> {
     }
 }
 
-/// A `Set` with at least one item. Unlike Pallas, decoding an empty one fails, as in the ledger.
+/// A `Set` that should have an item. Building an empty one fails, but decoding keeps it, as
+/// Pallas does: see `Set`.
 @derive(Eq, Ord, Hash, Show)
 pub struct NonEmptySet<T> {
     priv set: Set<T>
@@ -402,23 +397,15 @@ pub fn NonEmptySet.from_vec<T>(move items: Vec<T>) -> Option<NonEmptySet<T>> {
 
 pub fn NonEmptySet.items<T>(s: NonEmptySet<T>) -> [T] { s.set.items.view_of() }
 pub fn NonEmptySet.len<T>(s: NonEmptySet<T>) -> u64 { s.set.items.len() }
+pub fn NonEmptySet.is_empty<T>(s: NonEmptySet<T>) -> bool { s.set.is_empty() }
+pub fn NonEmptySet.has_duplicates<T: Ord>(s: NonEmptySet<T>) -> bool { s.set.has_duplicates() }
+pub fn NonEmptySet.form<T>(s: NonEmptySet<T>) -> SetForm { s.set.form }
 pub fn NonEmptySet.into_set<T>(move s: NonEmptySet<T>) -> Set<T> { match move s { NonEmptySet { set } => set } }
-
-/// Decodes a non-empty set, failing on duplicate items.
-pub fn NonEmptySet.decode_unique<T: Cbor + Ord>(mut d: Decoder, data: [u8]) -> NonEmptySet<T> fails { Error } {
-    let start = d
-    let s: NonEmptySet<T> = NonEmptySet.decode(mut d, data)?
-    if s.set.has_duplicates() { fail start.error("duplicate item in a set") }
-    s
-}
 
 impl<T: Cbor> Cbor for NonEmptySet<T> {
     fn encode(x: Self, mut e: cbor.Encoder) { Cbor.encode(x.set, mut e) }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        let start = d
-        let set: Set<T> = Set.decode(mut d, data)?
-        if set.is_empty() { fail start.error("expected a non-empty set") }
-        NonEmptySet { set: move set }
+        NonEmptySet { set: Cbor.decode(mut d, data)? }
     }
 }
 
@@ -483,7 +470,9 @@ impl Cbor for AnyUInt {
     }
 }
 
-/// `1 .. 2^64 - 1`. Decoding zero fails, as in the ledger (`decodePositiveCoin`); Pallas lets it by.
+/// `1 .. 2^64 - 1`. Building a zero fails, but decoding keeps it, as Pallas does: below protocol
+/// version 9 the ledger took zero amounts and dropped them (`decodeMultiAsset`). A validator asks
+/// `is_zero`.
 @derive(Copy, Eq, Ord, Hash)
 pub struct PositiveCoin {
     priv n: u64
@@ -492,6 +481,7 @@ pub struct PositiveCoin {
 /// `.None` for zero.
 pub fn PositiveCoin.of(n: u64) -> Option<PositiveCoin> { if n == 0 { .None } else { .Some(PositiveCoin { n }) } }
 pub fn PositiveCoin.to_u64(x: PositiveCoin) -> u64 { x.n }
+pub fn PositiveCoin.is_zero(x: PositiveCoin) -> bool { x.n == 0 }
 
 impl Show for PositiveCoin {
     fn show(x: Self, mut s: str) { s.push_u64(x.n) }
@@ -500,14 +490,12 @@ impl Show for PositiveCoin {
 impl Cbor for PositiveCoin {
     fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x.n) }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        let start = d
-        let n = d.u64(data)?
-        if n == 0 { fail start.error("expected a positive coin, found 0") }
-        PositiveCoin { n }
+        PositiveCoin { n: d.u64(data)? }
     }
 }
 
-/// An `i64` other than zero.
+/// An `i64` other than zero, which Pallas refuses to decode too. For Conway and later: before
+/// protocol version 9 a zero amount was valid, so older eras mint with `i64`.
 @derive(Copy, Eq, Ord, Hash)
 pub struct NonZeroInt {
     priv n: i64

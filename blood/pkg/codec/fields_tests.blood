@@ -122,3 +122,18 @@ test "the lenient reader stops at the end of the array" {
         assert message(try decode_pair(hex(s))) == "array has no element left for a required field"
     }
 }
+
+test "an exact array is definite and of the stated size" {
+    let data = hex("820102")
+    let d = Decoder.new(data)?
+    let a = ArrayFields.open_exact(mut d, data, 2)?
+    let x: u64 = a.next(mut d, data)?
+    let y: u64 = a.next(mut d, data)?
+    a.close(mut d, data)?
+    assert x == 1 && y == 2
+    for s in ["9f0102ff", "8101", "83010203", "a10102"] {
+        let other = hex(s)
+        let d = Decoder.new(other)?
+        assert (try ArrayFields.open_exact(mut d, other, 2)).is_err()
+    }
+}
