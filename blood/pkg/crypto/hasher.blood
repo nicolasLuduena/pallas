@@ -1,0 +1,96 @@
+/// Blake2b at the two digest sizes the ledger uses: 224 bits for keys and scripts, 256 for the rest.
+namespace pallas.crypto
+
+/// `len` is always 28 or 32 here, both valid Blake2b sizes.
+priv fn blake2b_sized(len: u64) -> std.crypto.Blake2b {
+    std.crypto.Blake2b.new_with_len(len) catch {
+        std.crypto.Blake2bError.InvalidOutputLength => std.crypto.Blake2b.new()
+        std.crypto.Blake2bError.InvalidKeyLength => std.crypto.Blake2b.new()
+    }
+}
+
+/// Streaming Blake2b-224. `Hasher224.hash` covers the one-shot case.
+pub struct Hasher224 {
+    priv inner: std.crypto.Blake2b
+}
+
+pub fn Hasher224.new() -> Hasher224 {
+    Hasher224 { inner: blake2b_sized(28) }
+}
+
+pub fn Hasher224.input(mut h: Hasher224, data: [u8]) { h.inner.update(data) }
+
+/// The digest of everything fed so far.
+pub fn Hasher224.finalize(move h: Hasher224) -> Hash28 {
+    let out: [u8; 28] = [0; 28]
+    h.inner.finish_into(mut out)
+    Hash28 { bytes: out }
+}
+
+pub fn Hasher224.hash(data: [u8]) -> Hash28 {
+    let h = Hasher224.new()
+    h.input(data)
+    h.finalize()
+}
+
+/// Hashes the byte `tag`, then `data`.
+pub fn Hasher224.hash_tagged(data: [u8], tag: u8) -> Hash28 {
+    let h = Hasher224.new()
+    let prefix: [u8; 1] = [tag]
+    h.input(prefix)
+    h.input(data)
+    h.finalize()
+}
+
+/// Hashes the CBOR encoding of `x`. A `KeepRaw` hashes the bytes it was decoded from.
+pub fn Hasher224.hash_cbor<T: pallas.codec.Cbor>(x: T) -> Hash28 {
+    Hasher224.hash(pallas.codec.to_vec(x))
+}
+
+/// Hashes the byte `tag`, then the CBOR encoding of `x`.
+pub fn Hasher224.hash_tagged_cbor<T: pallas.codec.Cbor>(x: T, tag: u8) -> Hash28 {
+    Hasher224.hash_tagged(pallas.codec.to_vec(x), tag)
+}
+
+/// Streaming Blake2b-256. `Hasher256.hash` covers the one-shot case.
+pub struct Hasher256 {
+    priv inner: std.crypto.Blake2b
+}
+
+pub fn Hasher256.new() -> Hasher256 {
+    Hasher256 { inner: blake2b_sized(32) }
+}
+
+pub fn Hasher256.input(mut h: Hasher256, data: [u8]) { h.inner.update(data) }
+
+/// The digest of everything fed so far.
+pub fn Hasher256.finalize(move h: Hasher256) -> Hash32 {
+    let out: [u8; 32] = [0; 32]
+    h.inner.finish_into(mut out)
+    Hash32 { bytes: out }
+}
+
+pub fn Hasher256.hash(data: [u8]) -> Hash32 {
+    let h = Hasher256.new()
+    h.input(data)
+    h.finalize()
+}
+
+/// Hashes the byte `tag`, then `data`.
+pub fn Hasher256.hash_tagged(data: [u8], tag: u8) -> Hash32 {
+    let h = Hasher256.new()
+    let prefix: [u8; 1] = [tag]
+    h.input(prefix)
+    h.input(data)
+    h.finalize()
+}
+
+/// Hashes the CBOR encoding of `x`. A `KeepRaw` hashes the bytes it was decoded from.
+pub fn Hasher256.hash_cbor<T: pallas.codec.Cbor>(x: T) -> Hash32 {
+    Hasher256.hash(pallas.codec.to_vec(x))
+}
+
+/// Hashes the byte `tag`, then the CBOR encoding of `x`.
+pub fn Hasher256.hash_tagged_cbor<T: pallas.codec.Cbor>(x: T, tag: u8) -> Hash32 {
+    Hasher256.hash_tagged(pallas.codec.to_vec(x), tag)
+}

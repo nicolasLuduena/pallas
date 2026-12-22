@@ -9,3 +9,67 @@ test "hash round-trips and rejects a wrong size" {
     let bad = try pallas.codec.decode<Hash28>(b"\x43\x01\x02\x03")
     assert bad.is_err()
 }
+
+const HEX28: str = "276fd18711931e2c0e21430192dbeac0e458093cd9d1fcd7210f64b3"
+const HEX32: str = "0d8d00cdd4657ac84d82f0a56067634a7adfdf43da41cb534bcaa45060973d21"
+
+test "hash hex parses in either case and must have the exact length" {
+    assert Hash28.from_hex(HEX28)?.to_hex() == HEX28
+    assert Hash32.from_hex(HEX32)?.to_hex() == HEX32
+    assert Hash28.from_hex("276FD18711931E2C0E21430192DBEAC0E458093CD9D1FCD7210F64B3")? == Hash28.from_hex(HEX28)?
+    assert (try Hash28.from_hex("27")).is_err()
+    assert (try Hash32.from_hex("0d8d00cdd465")).is_err()
+    assert (try Hash28.from_hex(HEX32)).is_err()
+    assert (try Hash28.from_hex("")).is_err()
+    assert (try Hash28.from_hex("zz6fd18711931e2c0e21430192dbeac0e458093cd9d1fcd7210f64b3")).is_err()
+    let h = Hash28.from_hex(HEX28)?
+    assert "$h" == HEX28
+}
+
+priv fn two_chunks(bytes: [u8], at: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.begin_bytes()
+    e.bytes(bytes[..at])
+    e.bytes(bytes[at..])
+    e.end_indef()
+    e.finish()
+}
+
+test "text and integers are not hashes" {
+    let a28 = "61616161616161616161616161616161616161616161616161616161"
+    let whole = std.enc.hex_decode_vec("781c$a28")?
+    let split = std.enc.hex_decode_vec("7f71${a28[..34]}6b${a28[..22]}ff")?
+    assert (try pallas.codec.decode<Hash28>(whole)).is_err()
+    assert (try pallas.codec.decode<Hash28>(split)).is_err()
+    assert (try pallas.codec.decode<Hash28>(b"\x00")).is_err()
+}
+
+test "hash decodes from either length form" {
+    let short = Hash28.from_hex(HEX28)?
+    let long = Hash32.from_hex(HEX32)?
+    assert pallas.codec.decode<Hash28>(pallas.codec.to_vec(short))? == short
+    assert pallas.codec.decode<Hash32>(pallas.codec.to_vec(long))? == long
+    assert pallas.codec.decode<Hash28>(two_chunks(short.bytes, 17))? == short
+    assert pallas.codec.decode<Hash32>(two_chunks(long.bytes, 17))? == long
+}
+
+test "hash size check covers the joined chunks" {
+    let long = Hash32.from_hex(HEX32)?
+    let too_long = try pallas.codec.decode<Hash28>(two_chunks(long.bytes, 17))
+    assert too_long is .Err(e) && e.msg == "invalid hash size"
+    let too_short = try pallas.codec.decode<Hash32>(two_chunks(long.bytes[..31], 17))
+    assert too_short is .Err(e) && e.msg == "invalid hash size"
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct JsonPair { hash1: Hash28, hash2: Hash32 }
+
+test "hash is a hex string in JSON" {
+    let pair = JsonPair { hash1: Hash28.from_hex(HEX28)?, hash2: Hash32.from_hex(HEX32)? }
+    let text = std.json.encode(pair)
+    assert text == "{\"hash1\":\"$HEX28\",\"hash2\":\"$HEX32\"}"
+    assert std.json.decode<JsonPair>(text)? == pair
+    assert (try std.json.decode<Hash28>("\"27\"")).is_err()
+    assert (try std.json.decode<Hash28>("27")).is_err()
+    assert (try std.json.decode<JsonPair>("{\"hash1\":\"$HEX28\"}")).is_err()
+}

@@ -1,0 +1,42 @@
+namespace pallas.crypto
+
+// Expected values are Pallas' own tests, taken from mainnet.
+test "epoch nonce, without and with extra entropy" {
+    let plain = generate_epoch_nonce(
+        Hash32.from_hex("e86e133bd48ff5e79bec43af1ac3e348b539172f33e502d2c96735e8c51bd04d")?,
+        Hash32.from_hex("d7a1ff2a365abed59c9ae346cba842b6d3df06d055dba79a113e0704b44cc3e9")?,
+        .None,
+    )
+    assert plain.to_hex() == "e536a0081ddd6d19786e9d708a85819a5c3492c0da7349f59c8ad3e17e4acd98"
+    let entropy = Hash32.from_hex("d982e06fd33e7440b43cefad529b7ecafbaa255e38178ad4189a37e4ce9bf1fa")?
+    let mixed = generate_epoch_nonce(
+        Hash32.from_hex("d1340a9c1491f0face38d41fd5c82953d0eb48320d65e952414a0c5ebaf87587")?,
+        Hash32.from_hex("ee91d679b0a6ce3015b894c575c799e971efac35c7a8cbdc2b3f579005e69abd")?,
+        .Some(entropy),
+    )
+    assert mixed.to_hex() == "0022cfa563a5328c4fb5c8017121329e964c26ade5d167b1bd9b2ec967772b60"
+}
+
+test "rolling nonce over the first thirty Shelley blocks" {
+    provide { std.sys.Host } {
+        let nonce = Hash32.from_hex("1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81")?
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/crypto/vectors/rolling_nonce.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let parts = line.split(" ")
+            nonce = generate_rolling_nonce(nonce, std.enc.hex_decode_vec(parts[0])?)?
+            assert nonce.to_hex() == parts[1]
+            seen += 1
+        }
+        assert seen == 30
+    }
+}
+
+test "rolling nonce refuses a VRF output of another size" {
+    let zero: [u8; 65] = [0; 65]
+    let start = Hash32.new([0; 32])
+    assert (try generate_rolling_nonce(start, zero[..32])).is_ok()
+    assert (try generate_rolling_nonce(start, zero[..64])).is_ok()
+    assert (try generate_rolling_nonce(start, zero)) is .Err(e) && e.len == 65
+    assert (try generate_rolling_nonce(start, zero[..0])).is_err()
+}

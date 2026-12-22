@@ -1,0 +1,22 @@
+namespace pallas.crypto
+
+test "constant-time comparison agrees with plain comparison" {
+    let g = std.rand.seeded(7)
+    for n in 1..60 {
+        let a: Vec<u8> = []
+        let b: Vec<u8> = []
+        // Few distinct values, so that common prefixes are long.
+        for _ in 0..n {
+            a.push(g.below(2).to_u8() * 255)
+            b.push(g.below(2).to_u8() * 255)
+        }
+        assert memeq(a, a)
+        assert memcmp(a, a) == .Equal
+        assert memeq(a, b) == (a == b)
+        assert memcmp(a, b) == a.cmp(b)
+        b = a.clone()
+        b[n - 1] ^= 1
+        assert !memeq(a, b)
+        assert memcmp(a, b) == a.cmp(b)
+    }
+}

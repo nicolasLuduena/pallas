@@ -1,0 +1,34 @@
+namespace pallas.crypto
+
+// Expected digests are the ones in Pallas' doc tests.
+test "hasher matches Pallas at both sizes" {
+    assert Hasher256.hash(b"My transaction").to_hex() == "0d8d00cdd4657ac84d82f0a56067634a7adfdf43da41cb534bcaa45060973d21"
+    assert Hasher224.hash(b"My Public Key").to_hex() == "c123c9bc0e9e31a20a4aa23518836ec5fb54bdc85735c56b38eb79a5"
+    assert Hasher224.hash(b"my key").to_hex() == "276fd18711931e2c0e21430192dbeac0e458093cd9d1fcd7210f64b3"
+}
+
+test "hasher input in pieces equals one input" {
+    let h = Hasher256.new()
+    h.input(b"My ")
+    h.input(b"")
+    h.input(b"transaction")
+    assert h.finalize() == Hasher256.hash(b"My transaction")
+}
+
+test "tagged and CBOR hashing feed the expected bytes" {
+    assert Hasher224.hash_tagged(b"abc", 3) == Hasher224.hash(b"\x03abc")
+    assert Hasher256.hash_tagged(b"abc", 3) == Hasher256.hash(b"\x03abc")
+    let x: u64 = 1000
+    assert Hasher224.hash_cbor(x) == Hasher224.hash(b"\x19\x03\xe8")
+    assert Hasher256.hash_cbor(x) == Hasher256.hash(b"\x19\x03\xe8")
+    assert Hasher224.hash_tagged_cbor(x, 1) == Hasher224.hash(b"\x01\x19\x03\xe8")
+    assert Hasher256.hash_tagged_cbor(x, 1) == Hasher256.hash(b"\x01\x19\x03\xe8")
+}
+
+test "hash_cbor of a KeepRaw hashes the original bytes" {
+    // 1000 in a non-minimal nine-byte form
+    let odd: Vec<u8> = b"\x1b\x00\x00\x00\x00\x00\x00\x03\xe8"
+    let kept = pallas.codec.decode<pallas.codec.KeepRaw<u64>>(odd)?
+    assert kept.inner == 1000
+    assert Hasher256.hash_cbor(kept) == Hasher256.hash(odd)
+}

@@ -1,0 +1,24 @@
+/// Constant-time comparison for key material. Wiping is `std.crypto.Wipe` and
+/// `std.crypto.Secret`; Pallas' `Scrubbed` has no separate counterpart here.
+namespace pallas.crypto
+
+/// Whether two equally long secrets match, in time that depends only on their length.
+pub fn memeq(a: [u8], b: [u8]) -> bool requires a.len() == b.len() {
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+/// Lexicographic order of two equally long secrets, in time that depends only on their length.
+/// Only the result itself is branched on.
+@overflow(wrap)
+pub fn memcmp(a: [u8], b: [u8]) -> Ordering requires a.len() == b.len() {
+    let lt: u64 = 0
+    let gt: u64 = 0
+    for i in 0..a.len() {
+        let x = a[i].to_u64()
+        let y = b[i].to_u64()
+        let open = std.crypto.ct_is_zero_u64(lt | gt)
+        lt |= open & std.crypto.ct_borrow_u64(x, y, x - y)
+        gt |= open & std.crypto.ct_borrow_u64(y, x, y - x)
+    }
+    if lt == 1 { .Less } else if gt == 1 { .Greater } else { .Equal }
+}

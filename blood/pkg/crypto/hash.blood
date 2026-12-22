@@ -1,11 +1,13 @@
 /// Fixed-size digests. Blood has no const generics, so each size is its own type.
 namespace pallas.crypto
 
-/// A 28-byte digest. On the wire, a CBOR byte string of exactly 28 bytes.
+/// A 28-byte digest. On the wire, a CBOR byte string of exactly 28 bytes; in text and JSON, hex.
 @derive(Copy, Eq, Ord, Hash)
 pub struct Hash28 {
     pub bytes: [u8; 28]
 }
+
+pub fn Hash28.new(bytes: [u8; 28]) -> Hash28 { Hash28 { bytes } }
 
 /// Fails unless `data` holds exactly 28 bytes.
 pub fn Hash28.from_slice(data: [u8]) -> Hash28 fails { pallas.codec.Error } {
@@ -19,6 +21,33 @@ pub fn Hash28.from_slice(data: [u8]) -> Hash28 fails { pallas.codec.Error } {
 
 pub fn Hash28.to_hex(h: Hash28) -> str { std.enc.hex_str(h.bytes) }
 
+/// Parses exactly 56 hex digits of either case.
+pub fn Hash28.from_hex(s: str) -> Hash28 fails { std.Malformed } {
+    if s.len() != 56 { fail std.Malformed { at: std.num.min(s.len(), 56) } }
+    let out: [u8; 28] = [0; 28]
+    let _ = std.enc.hex_decode(s, mut out)?
+    Hash28 { bytes: out }
+}
+
+impl std.Show for Hash28 {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 28) }
+}
+
+impl std.Json for Hash28 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.to_hex(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<Hash28>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let from = at
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        Hash28.from_hex(s) catch { _ => fail std.json.Bad { at: from, expected: "56 hex digits", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "56 hex digits", found: .Missing }
+    }
+}
+
 impl pallas.codec.Cbor for Hash28 {
     fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.bytes) }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
@@ -28,11 +57,13 @@ impl pallas.codec.Cbor for Hash28 {
     }
 }
 
-/// A 32-byte digest. On the wire, a CBOR byte string of exactly 32 bytes.
+/// A 32-byte digest. On the wire, a CBOR byte string of exactly 32 bytes; in text and JSON, hex.
 @derive(Copy, Eq, Ord, Hash)
 pub struct Hash32 {
     pub bytes: [u8; 32]
 }
+
+pub fn Hash32.new(bytes: [u8; 32]) -> Hash32 { Hash32 { bytes } }
 
 /// Fails unless `data` holds exactly 32 bytes.
 pub fn Hash32.from_slice(data: [u8]) -> Hash32 fails { pallas.codec.Error } {
@@ -45,6 +76,33 @@ pub fn Hash32.from_slice(data: [u8]) -> Hash32 fails { pallas.codec.Error } {
 }
 
 pub fn Hash32.to_hex(h: Hash32) -> str { std.enc.hex_str(h.bytes) }
+
+/// Parses exactly 64 hex digits of either case.
+pub fn Hash32.from_hex(s: str) -> Hash32 fails { std.Malformed } {
+    if s.len() != 64 { fail std.Malformed { at: std.num.min(s.len(), 64) } }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(s, mut out)?
+    Hash32 { bytes: out }
+}
+
+impl std.Show for Hash32 {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) }
+}
+
+impl std.Json for Hash32 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.to_hex(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<Hash32>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let from = at
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        Hash32.from_hex(s) catch { _ => fail std.json.Bad { at: from, expected: "64 hex digits", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "64 hex digits", found: .Missing }
+    }
+}
 
 impl pallas.codec.Cbor for Hash32 {
     fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.bytes) }

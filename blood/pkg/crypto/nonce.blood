@@ -1,0 +1,33 @@
+/// Nonce evolution for TPraos and Praos.
+namespace pallas.crypto
+
+/// A VRF output that is neither 32 bytes (Praos nonce value) nor 64 bytes (TPraos `eta`).
+@derive(Copy, Eq, Show)
+pub struct BadVrfOutput {
+    pub len: u64
+}
+
+/// The ledger's `⭒` on two non-neutral nonces: the hash of both, in order.
+priv fn combine_nonces(a: Hash32, b: Hash32) -> Hash32 {
+    let h = Hasher256.new()
+    h.input(a.bytes)
+    h.input(b.bytes)
+    h.finalize()
+}
+
+/// The epoch nonce, from the candidate nonce `nc` (the rolling nonce frozen at the stability
+/// window), `nh` (the last block hash of the previous epoch, in nonce form) and the protocol
+/// parameter `extra_entropy`, where `.None` is the neutral nonce.
+pub fn generate_epoch_nonce(nc: Hash32, nh: Hash32, extra_entropy: Option<Hash32>) -> Hash32 {
+    let mixed = combine_nonces(nc, nh)
+    match extra_entropy {
+        .None => mixed
+        .Some(e) => combine_nonces(mixed, e)
+    }
+}
+
+/// The rolling nonce (`eta_v`) after a block whose nonce VRF output is `eta_vrf`.
+pub fn generate_rolling_nonce(previous: Hash32, eta_vrf: [u8]) -> Hash32 fails { BadVrfOutput } {
+    if eta_vrf.len() != 32 && eta_vrf.len() != 64 { fail BadVrfOutput { len: eta_vrf.len() } }
+    combine_nonces(previous, Hasher256.hash(eta_vrf))
+}
