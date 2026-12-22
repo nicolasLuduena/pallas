@@ -14,13 +14,16 @@ Pallas does, but for five faults`, next to the one named.
 | `bits8(0)` at the end of the input | panics | reads nothing | reads nothing; `bits at every offset` |
 
 Not from the reference: `natural` and `integer` stop at 8,388,608 groups (8 MiB). Haskell has no
-limit. Mainnet's largest transaction is 16 KiB, so nothing on chain can reach it.
+limit. It is far above the size of any block, let alone a script.
 
 ## Scanner
 
 It finds boundaries and does not validate, as in Rust: `5f 01 ff`, `bf 01 ff` and `9f c0 ff` have an
 end, and the decoder behind it must refuse them. `scan` given a shorter buffer than before returns
-`.None`; Rust underflows in the middle of a string. `remove_prefix` beyond `position` traps, as in
+`.None`; Rust underflows in the middle of a string. An array head that declares
+2^64 - 1 items is Rust's own marker for an indefinite array, so there a break closes it and
+`9b ff×8 ff` counts as a whole item; here the break is malformed (`scan waits on huge declared
+counts`). `remove_prefix` beyond `position` traps, as in
 Rust: it is the caller's own arithmetic, never the peer's input.
 
 ## Historical behaviour
@@ -30,7 +33,7 @@ Rust: it is the caller's own arithmetic, never the peer's input.
   `PlutusCore/FlatInstances.hs` adds that a custom `Word64` reader stood in between, because of a bug
   in `flat` before 0.5.2. The Note holds that nodes did not change behaviour. The two differ on an
   index padded with zeros to more than ten groups, which a `Natural` reader takes. `unconfirmed`:
-  the old source is not at hand, and no such script is known. We read as today's node does, and it
-  accepts the whole chain.
+  the old source is not at hand, and no such script is known. We read as today's
+  source does; that every script on chain passes it is not tested here.
 - No rule here depends on the protocol version. Which builtins and terms a version allows is for the
   script decoder.

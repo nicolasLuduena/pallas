@@ -175,7 +175,8 @@ test "malformed long integers" {
 
 test "an endless integer stops at the limit" {
     let d = Decoder.new()
-    let r = try d.natural(repeat(0xff, MAX_NATURAL_GROUPS + 1, b"\x01"))
+    // One group over, and one that ends exactly at the limit.
+    let r = try d.natural(repeat(0xff, MAX_NATURAL_GROUPS, b"\x01"))
     assert r is .Err(Error { fault: .IntegerTooLong, at_bit: 0 })
     let ok = Decoder.new()
     assert ok.natural(repeat(0xff, MAX_NATURAL_GROUPS - 1, b"\x01"))?.bit_len() == 7 * (MAX_NATURAL_GROUPS - 1) + 1

@@ -139,8 +139,13 @@ test "scan waits on huge declared counts" {
         assert scan_ends(bytes)?.is_empty()
         assert scan_ends(bytes[2..])?.is_empty()
     }
-    // The largest map count that doubles without reaching the marker, and the first that does.
-    for half in [b"\xbb\x7f\xff\xff\xff\xff\xff\xff\xff", b"\xbb\x80\x00\x00\x00\x00\x00\x00\x00"] {
+    // The largest map count that doubles without reaching the marker, the first that does, and the
+    // array count equal to it, which Rust takes for an indefinite array.
+    let heads: [[u8]; 3] = [
+        b"\xbb\x7f\xff\xff\xff\xff\xff\xff\xff", b"\xbb\x80\x00\x00\x00\x00\x00\x00\x00",
+        b"\x9b\xff\xff\xff\xff\xff\xff\xff\xff",
+    ]
+    for half in heads {
         let s = Scanner.new()
         assert s.scan(half)? is .None
         // A break may only close an indefinite container.

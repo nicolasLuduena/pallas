@@ -9,8 +9,11 @@ CBOR for the other packages: the port of the Rust crate `pallas-codec`. Namespac
 | `fields.blood` | `ArrayFields` and `MapFields`, for record codecs |
 | `derive.blood` | `@derive(pallas.codec.Cbor)` |
 | `tree.blood` | recursive types without recursion: `decode_tree`, `fold_tree`, `walk_tree`, `cmp_tree`, ... |
+| `scan.blood` | `Scanner`: where an item ends in a buffer still growing |
+| `flat/` | namespace `pallas.codec.flat`: the bit-level format of Plutus scripts |
 
 `PORTING.md` maps every Rust item to its place here. `DEVIATIONS.md` lists where we follow the ledger and not Pallas.
+Both have a sibling ending in `-flat-scan.md` for the last two rows.
 
 ## Choosing a type
 
