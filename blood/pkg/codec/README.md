@@ -8,6 +8,7 @@ CBOR for the other packages: the port of the Rust crate `pallas-codec`. Namespac
 | `utils.blood` | the wrappers of `utils.rs`: `KeyValuePairs`, `Set`, `KeepRaw`, `Bytes`, `Int`, ... |
 | `fields.blood` | `ArrayFields` and `MapFields`, for record codecs |
 | `derive.blood` | `@derive(pallas.codec.Cbor)` |
+| `tree.blood` | recursive types without recursion: `decode_tree`, `fold_tree`, `walk_tree`, `cmp_tree`, ... |
 
 `PORTING.md` maps every Rust item to its place here. `DEVIATIONS.md` lists where we follow the ledger and not Pallas.
 
@@ -170,4 +171,20 @@ Not every field follows that table. In Alonzo's `TxWits.hs`:
 ## Hostile input
 
 No decoder reserves memory from a length header. `Decoder.skip` is iterative and stops at 65,536
-levels. A recursive type must not decode itself through plain recursion.
+levels.
+
+### Recursive types
+
+Native scripts, Plutus data and metadata nest as deep as the input says. For such a type:
+
+- **Decode** with `decode_tree_with_max_depth(mut d, data, MAX_DECODE_DEPTH)`, implementing
+  `TreeDecode<B>`. `B` is the partly built node; it can be the type itself.
+- **Encode** with `walk_tree`, implementing `IndexedNode`.
+- **Compare** by writing `Eq` and `Ord` with `eq_tree` and `cmp_tree`. Do not derive them, nor `Hash`
+  and `Show`: derived code recurses once a level when children sit in pairs or behind another struct,
+  and crashes in a dev build well before 16,384 levels.
+- **Copy** with `fold_tree`. `.clone()` cannot be replaced and recurses; at 16,384 levels it fits in an
+  8 MiB stack (tested), but not in a thread with a small one.
+- **Drop** needs nothing: Blood frees nested values without recursion (tested at 2,000,000 levels).
+
+`tree_tests.blood` has a complete example of each.

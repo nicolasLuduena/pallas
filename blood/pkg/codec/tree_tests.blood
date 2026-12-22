@@ -1,0 +1,309 @@
+namespace pallas.codec
+
+/// `[* node] / uint`.
+@derive(Show)
+priv enum Node {
+    Leaf(u64)
+    List(Vec<Node>)
+}
+
+impl IndexedNode for Node {
+    fn child_count(x: Self) -> u64 { match x { .Leaf(_) => 0, .List(xs) => xs.len() } }
+    fn child_at(x: Self, index: u64) -> view Self {
+        match x { .List(xs) => xs[index], .Leaf(_) => x }
+    }
+}
+
+impl TreeDecode<Node> for Node {
+    fn begin(mut d: Decoder, data: [u8]) -> (Node, Arity) fails { Error } {
+        if d.peek(data)? is .Array { return (.List([]), Arity.of(d.array(data)?)) }
+        (.Leaf(d.u64(data)?), .Leaf)
+    }
+    fn child(mut builder: Node, move child: Self) fails { Error } {
+        builder = match move builder {
+            .List(xs) => { xs.push(move child); .List(move xs) }
+            .Leaf(n) => .Leaf(n)
+        }
+    }
+    fn end(move builder: Node, mut _d: Decoder, _data: [u8]) -> Self fails { Error } { builder }
+}
+
+priv fn cmp_node(a: Node, b: Node) -> Ordering {
+    match a {
+        .Leaf(m) => match b { .Leaf(n) => m.cmp(n), .List(_) => .Less }
+        .List(_) => if b is .List(_) { .Equal } else { .Greater }
+    }
+}
+
+impl Eq for Node {
+    fn eq(a: Self, b: Self) -> bool { eq_tree(a, b) { x, y => cmp_node(x, y) is .Equal } }
+}
+
+impl Ord for Node {
+    fn cmp(a: Self, b: Self) -> Ordering { cmp_tree(a, b) { x, y => cmp_node(x, y) } }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn copy_node(n: Node) -> Node {
+    fold_tree(n) { x, move children => match x { .Leaf(k) => Node.Leaf(k), .List(_) => Node.List(move children) } }
+}
+
+priv fn read_with(data: [u8], max_depth: u64) -> Node fails { Error } {
+    let d = Decoder.new(data)?
+    let n: Node = decode_tree_with_max_depth(mut d, data, max_depth)?
+    if d.at() != data.len() { fail d.error("stopped early") }
+    n
+}
+
+priv fn read(data: [u8]) -> Node fails { Error } { read_with(data, MAX_DECODE_DEPTH)? }
+
+/// `[1, [], [2, [3]], []]`.
+priv fn mixed() -> Node {
+    let inner: Vec<Node> = [.Leaf(2), .List([.Leaf(3)])]
+    .List([.Leaf(1), .List([]), .List(move inner), .List([])])
+}
+
+/// A leaf under `depth` lists.
+priv fn chain(depth: u64) -> Node {
+    let n: Node = .Leaf(0)
+    for _ in 0..depth {
+        let one: Vec<Node> = []
+        one.push(move n)
+        n = .List(move one)
+    }
+    n
+}
+
+/// The bytes of `chain`, its lists definite and indefinite in turn.
+priv fn nested_lists(depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..depth { out.push(if i % 2 == 0 { 0x81 } else { 0x9f }) }
+    out.push(0)
+    for i in 0..depth { if i % 2 == 1 { out.push(0xff) } }
+    out
+}
+
+priv fn render(n: Node) -> str {
+    let out = ""
+    walk_tree(n) { visit, x =>
+        match visit {
+            .Enter => match x { .Leaf(k) => out.push_u64(k), .List(_) => out.push("[") }
+            .Between => out.push(",")
+            .Exit => if x is .List(_) { out.push("]") }
+        }
+    }
+    out
+}
+
+test "a tree decodes from definite and indefinite lists mixed" {
+    let n = read(hex("840180820281039fff"))?
+    assert n == mixed()
+    assert render(n) == "[1,[],[2,[3]],[]]"
+}
+
+test "a truncated tree is refused at every byte" {
+    let data = hex("8401809f0281039fffff9fff")
+    assert render(read(data)?) == "[1,[],[2,[3],[]],[]]"
+    for i in 0..data.len() { assert (try read(data.view_of()[..i])).is_err() }
+    for s in ["a0", "8140", "9f01f6ff", "ff", "81ff", "9bffffffffffffffff00"] { assert (try read(hex(s))).is_err() }
+}
+
+test "the depth cap matches the mainnet max tx size" {
+    assert MAX_DECODE_DEPTH == 16_384
+}
+
+test "nesting up to the cap decodes and one more level is refused" {
+    let data = nested_lists(MAX_DECODE_DEPTH - 1)
+    assert read(data)? == chain(MAX_DECODE_DEPTH - 1)
+    assert (try read(data.view_of()[..data.len() - 1])).is_err()
+    for depth in [MAX_DECODE_DEPTH, 10 * MAX_DECODE_DEPTH] {
+        assert message(try read(nested_lists(depth))) == "CBOR nesting exceeds the decode depth limit"
+    }
+}
+
+test "nesting is refused at a given depth" {
+    for (depth, max, ok) in [(3u64, 3u64, false), (2u64, 3u64, true), (1u64, 1u64, false), (0u64, 1u64, true), (1u64, 0u64, false), (0u64, 0u64, true)] {
+        let r = try read_with(nested_lists(depth), max)
+        assert r.is_ok() == ok
+        if !ok { assert message(r) == "CBOR nesting exceeds the decode depth limit" }
+    }
+}
+
+test "decode tree has no depth limit" {
+    let depth = 4 * MAX_DECODE_DEPTH
+    let data = nested_lists(depth)
+    let d = Decoder.new(data)?
+    let n: Node = decode_tree(mut d, data)?
+    assert d.at() == data.len()
+    assert n == chain(depth)
+}
+
+test "a walk visits mixed shapes in order" {
+    assert render(mixed()) == "[1,[],[2,[3]],[]]"
+    assert render(.Leaf(7)) == "7"
+    assert render(.List([])) == "[]"
+}
+
+test "a walk stops at the first failure" {
+    let seen: u64 = 0
+    let r = try walk_tree(mixed()) { visit, x =>
+        seen += 1
+        if visit is .Enter && x is .Leaf(3) { fail Error { at: 3, msg: "three" } }
+    }
+    assert r.is_err()
+    // Enter list, 1, exit 1, between, enter and exit [], between, enter list, 2, exit 2, between,
+    // enter list, 3.
+    assert seen == 13
+}
+
+/// A target that does not know `Node`.
+@derive(Eq, Show)
+priv struct Target {
+    n: u64
+    children: Vec<Target>
+}
+
+test "a tree maps into another type by position" {
+    let mapped = map_tree(
+        mixed(),
+        { x => Target { n: match x { .Leaf(k) => k * 2, .List(_) => 0 }, children: [] } },
+        { t, move children => t.children = move children },
+    )
+    assert mapped.children.len() == 4
+    assert mapped.children[0] == Target { n: 2, children: [] }
+    assert mapped.children[1] == Target { n: 0, children: [] }
+    assert mapped.children[2].children[0].n == 4
+    assert mapped.children[2].children[1].children[0].n == 6
+    assert mapped.children[3].children.is_empty()
+}
+
+test "a fold gets children in order" {
+    let digits = fold_tree(mixed()) { x, move children =>
+        match x { .Leaf(k) => "$k", .List(_) => "(${std.text.join(children, " ")})" }
+    }
+    assert digits == "(1 () (2 (3)) ())"
+    assert copy_node(mixed()) == mixed()
+}
+
+test "a fold stops at the first failure" {
+    let r = try fold_tree(mixed()) { x, move _children =>
+        if x is .Leaf(2) { fail Error { at: 2, msg: "two" } }
+        0u64
+    }
+    assert message(r) == "two"
+}
+
+/// Children in pairs, as in a map.
+priv enum Kv {
+    Leaf(u64)
+    Map(Vec<(Kv, Kv)>)
+}
+
+impl IndexedNode for Kv {
+    fn child_count(x: Self) -> u64 { match x { .Leaf(_) => 0, .Map(ps) => ps.len() * 2 } }
+    fn child_at(x: Self, index: u64) -> view Self {
+        match x {
+            .Map(ps) => if index % 2 == 0 { ps[index / 2].0 } else { ps[index / 2].1 }
+            .Leaf(_) => x
+        }
+    }
+}
+
+priv fn kv_chain(depth: u64) -> Kv {
+    let n: Kv = .Leaf(0)
+    for _ in 0..depth {
+        let one: Vec<(Kv, Kv)> = []
+        one.push((.Leaf(1), move n))
+        n = .Map(move one)
+    }
+    n
+}
+
+priv fn render_kv(n: Kv) -> str {
+    let out = ""
+    walk_tree(n) { visit, x =>
+        match visit {
+            .Enter => match x { .Leaf(k) => out.push_u64(k), .Map(_) => out.push("{") }
+            .Between => out.push(",")
+            .Exit => if x is .Map(_) { out.push("}") }
+        }
+    }
+    out
+}
+
+priv fn same_kv(a: Kv, b: Kv) -> bool {
+    match a { .Leaf(m) => match b { .Leaf(n) => m == n, .Map(_) => false }, .Map(_) => b is .Map(_) }
+}
+
+test "indexed children give keys and values in turn" {
+    let inner: Vec<(Kv, Kv)> = [(.Leaf(4), .Leaf(5))]
+    let pairs: Vec<(Kv, Kv)> = [(.Leaf(1), .Leaf(2)), (.Leaf(3), .Map(move inner))]
+    let n: Kv = .Map(move pairs)
+    assert render_kv(n) == "{1,2,3,{4,5}}"
+    assert eq_tree(n, n, { a, b => same_kv(a, b) })
+    let none: Vec<(Kv, Kv)> = []
+    let empty: Kv = .Map(move none)
+    assert !eq_tree(n, empty, { a, b => same_kv(a, b) }) && !eq_tree(empty, n, { a, b => same_kv(a, b) })
+    assert !eq_tree(kv_chain(3), kv_chain(4), { a, b => same_kv(a, b) })
+}
+
+test "trees compare by structure and node data" {
+    let empty: Node = .List([])
+    assert mixed() == mixed()
+    assert mixed() != empty && empty != mixed()
+    assert chain(3) != chain(4)
+    let one: Node = .Leaf(1)
+    let two: Node = .Leaf(2)
+    assert one != two && one != empty
+}
+
+test "trees order like a derived ord" {
+    let one: Node = .Leaf(1)
+    let two: Node = .Leaf(2)
+    let empty: Node = .List([])
+    assert mixed().cmp(mixed()) is .Equal
+    assert one.cmp(two) is .Less && two.cmp(one) is .Greater && one.cmp(empty) is .Less
+    // A shared prefix decides before the length does.
+    let big: Node = .List([.Leaf(2)])
+    let long: Node = .List([.Leaf(1), .Leaf(9)])
+    let short: Node = .List([.Leaf(1)])
+    assert big.cmp(long) is .Greater && short.cmp(long) is .Less && long.cmp(short) is .Greater
+    // A nested difference is found before a later sibling.
+    let left: Node = .List([.List([.Leaf(1)]), .Leaf(9)])
+    let right: Node = .List([.List([.Leaf(2)]), .Leaf(0)])
+    assert left.cmp(right) is .Less && right.cmp(left) is .Greater
+    assert chain(3).cmp(chain(4)) is .Less
+}
+
+/// Far past where one stack frame per level would overflow: a recursion that took only 21 bytes a
+/// level would fill the usual 8 MiB stack. The drops at the end of each test count too.
+const DEEP: u64 = 400_000
+
+test "deep trees are decoded, walked, copied, compared and dropped without recursion" {
+    let data = nested_lists(DEEP)
+    let d = Decoder.new(data)?
+    let n: Node = decode_tree(mut d, data)?
+    let text = render(n)
+    assert text.len() == 2 * DEEP + 1
+    assert text.byte(DEEP - 1) == '[' && text.byte(DEEP) == '0' && text.byte(DEEP + 1) == ']'
+    let copy = copy_node(n)
+    assert copy == n && copy.cmp(n) is .Equal
+    assert n.cmp(chain(DEEP - 1)) is .Greater
+    let mapped = map_tree(n, { _x => Target { n: 0, children: [] } }, { t, move children => t.children = move children })
+    assert mapped.children.len() == 1
+}
+
+test "deep maps are walked, folded, compared and dropped without recursion" {
+    let n = kv_chain(DEEP)
+    assert render_kv(n).len() == 4 * DEEP + 1
+    let sum: u64 = fold_tree<Kv, u64>(n) { x, move children =>
+        match x { .Leaf(k) => k, .Map(_) => { let s: u64 = 0; for c in children { s += c }; s } }
+    }
+    assert sum == DEEP
+    assert eq_tree(n, n, { a, b => same_kv(a, b) })
+}
+
+test "the built-in clone copes with the depth cap" {
+    let n = chain(MAX_DECODE_DEPTH - 1)
+    assert n.clone() == n
+}

@@ -1,0 +1,214 @@
+/// Decoding and walking recursive values without recursion: the port of `pallas-codec/src/tree.rs`.
+///
+/// A native script or Plutus datum can nest thousands of levels in a small payload, and a function
+/// that calls itself per level overflows the stack. Everything here keeps its own stack on the heap.
+///
+/// What Blood itself does with a deep value:
+///
+/// - Dropping one is safe at any depth, so `drop_children` is not ported.
+/// - `.clone()`, and derived `Eq`, `Ord`, `Hash` and `Show`, may recurse, depending on the shape of
+///   the type. For a type that decodes through here, write `Eq` and `Ord` with `eq_tree` and
+///   `cmp_tree`, and clone deep values with `fold_tree`.
+namespace pallas.codec
+
+/// Depth limit for the recursive types of the ledger: a node under this many others is refused.
+/// Each level takes at least one byte and a transaction is at most 16,384 bytes (the mainnet
+/// `maxTxSize`), so no value on chain gets there.
+pub const MAX_DECODE_DEPTH: u64 = 16_384
+
+/// Number of children that follow a node's header in the input.
+@derive(Copy, Eq, Show)
+pub enum Arity {
+    Leaf
+    Fixed(u64)
+    /// Children go on until a CBOR break.
+    Indefinite
+}
+
+/// The arity an array or map header gives. A map of `n` pairs has `2 * n` children.
+pub fn Arity.of(len: Option<u64>) -> Arity {
+    match len { .Some(n) => .Fixed(n), .None => .Indefinite }
+}
+
+/// A recursive type whose nodes decode one at a time. `B` is a partly decoded node, collecting
+/// children until `end`.
+pub trait TreeDecode<B> {
+    /// Reads a node up to and including the header of its child list.
+    fn begin(mut d: Decoder, data: [u8]) -> (B, Arity) from {} fails { Error };
+    /// Attaches the next child. A map gets keys and values in turn.
+    fn child(mut builder: B, move child: Self) fails { Error };
+    /// Reads what follows the child list, whose break is already consumed, and finishes the node.
+    fn end(move builder: B, mut d: Decoder, data: [u8]) -> Self from {} fails { Error };
+}
+
+priv struct TreeFrame<B> {
+    builder: B
+    arity: Arity
+}
+
+/// Whether another child follows; consumes the break that ends an indefinite list.
+priv fn expects_child(mut arity: Arity, mut d: Decoder, data: [u8]) -> bool fails { Error } {
+    match arity {
+        .Leaf => false
+        .Fixed(n) => n > 0
+        .Indefinite => {
+            if !(d.peek(data)? is cbor.Kind.Break) { return true }
+            d.skip(data)?
+            arity = .Leaf
+            false
+        }
+    }
+}
+
+/// Decodes a tree of any depth. Use `decode_tree_with_max_depth` for untrusted input.
+pub fn decode_tree<T: TreeDecode<B>, B: std.Storable>(mut d: Decoder, data: [u8]) -> T fails { Error } {
+    decode_tree_with_max_depth<T, B>(mut d, data, std.u64.MAX)?
+}
+
+/// Like `decode_tree`, but fails before decoding a node that would sit under `max_depth` others.
+/// The root is always decoded, so 0 acts like 1.
+pub fn decode_tree_with_max_depth<T: TreeDecode<B>, B: std.Storable>(mut d: Decoder, data: [u8], max_depth: u64) -> T fails { Error } {
+    let parents: Vec<TreeFrame<B>> = []
+    let (builder, arity): (B, Arity) = TreeDecode.begin<T>(mut d, data)?
+    let current: TreeFrame<B> = TreeFrame { builder: move builder, arity }
+    loop {
+        if expects_child(mut current.arity, mut d, data)? {
+            if parents.len() + 1 >= max_depth { fail d.error("CBOR nesting exceeds the decode depth limit") }
+            let (builder, arity): (B, Arity) = TreeDecode.begin<T>(mut d, data)?
+            parents.push(std.mem.replace(mut current, TreeFrame { builder: move builder, arity }))
+            continue
+        }
+        match move current {
+            TreeFrame { builder, .. } => {
+                let node = TreeDecode.end<T>(move builder, mut d, data)?
+                let r = try parents.pop()
+                match move r {
+                    .Err(_) => return node
+                    .Ok(parent) => {
+                        TreeDecode.child<T>(mut parent.builder, move node)?
+                        if parent.arity is .Fixed(n) { parent.arity = .Fixed(n - 1) }
+                        current = move parent
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A recursive type whose children are reached by index, wherever they are stored. A map-like node
+/// gives keys and values in turn. Covers Rust's `TreeNode` too.
+pub trait IndexedNode {
+    fn child_count(x: Self) -> u64;
+    /// The child at `index`, which is below `child_count`.
+    fn child_at(x: Self, index: u64) -> view Self from { x };
+}
+
+/// Folds a tree from its leaves up. `finish` gets each node with the results of its children in
+/// order, none for a leaf, and returns the node's own result.
+pub fn fold_tree<S: IndexedNode, T>(root: S, finish: (S, move Vec<T>) -> T fails E) -> T fails E {
+    let nodes: Vec<view S> = [root]
+    let next: Vec<u64> = [0] // the next child to visit, by level
+    let results: Vec<Vec<T>> = [[]]
+    loop {
+        let top = nodes.len() - 1
+        let node = nodes[top]
+        let i = next[top]
+        if i < S.child_count(node) {
+            next[top] = i + 1
+            nodes.push(S.child_at(node, i))
+            next.push(0)
+            results.push([])
+            continue
+        }
+        let done = finish(node, (try results.pop()).ok() ?? [])?
+        nodes.truncate(top)
+        next.truncate(top)
+        if top == 0 { return done }
+        results[top - 1].push(move done)
+    }
+}
+
+/// Copies a tree into another type. `shallow` maps one node without its children, and `attach`
+/// gives the copy its children; it is not called for a node without any.
+pub fn map_tree<S: IndexedNode, T>(root: S, shallow: S -> T, attach: (mut T, move Vec<T>) -> ()) -> T {
+    fold_tree(root) { node, move children =>
+        let copy = shallow(node)
+        if children.len() > 0 { attach(mut copy, move children) }
+        copy
+    }
+}
+
+/// Where a `walk_tree` traversal stands at a node.
+@derive(Copy, Eq, Show)
+pub enum Visit {
+    /// Before any of its children.
+    Enter
+    /// Before each of its children but the first.
+    Between
+    /// After all of its children.
+    Exit
+}
+
+/// Visits every node in order, for encoders and renderers.
+pub fn walk_tree<S: IndexedNode>(root: S, visit: (Visit, S) -> () fails E) fails E {
+    let nodes: Vec<view S> = [root]
+    let next: Vec<u64> = [0]
+    visit(.Enter, root)?
+    while nodes.len() > 0 {
+        let top = nodes.len() - 1
+        let node = nodes[top]
+        let i = next[top]
+        if i == S.child_count(node) {
+            visit(.Exit, node)?
+            nodes.truncate(top)
+            next.truncate(top)
+            continue
+        }
+        if i > 0 { visit(.Between, node)? }
+        next[top] = i + 1
+        let child = S.child_at(node, i)
+        visit(.Enter, child)?
+        nodes.push(child)
+        next.push(0)
+    }
+}
+
+/// Structural equality. `same_node` compares two nodes' own data, without their children.
+pub fn eq_tree<S: IndexedNode>(left: S, right: S, same_node: (S, S) -> bool) -> bool {
+    let order = cmp_tree(left, right) { a, b =>
+        if S.child_count(a) == S.child_count(b) && same_node(a, b) { Ordering.Equal } else { Ordering.Less }
+    }
+    order is .Equal
+}
+
+/// The order a derived `Ord` gives a type whose children are in a `Vec`: `cmp_node` compares two
+/// nodes' own data, then their children are compared in pairs, then the child counts.
+pub fn cmp_tree<S: IndexedNode>(left: S, right: S, cmp_node: (S, S) -> Ordering) -> Ordering {
+    let first = cmp_node(left, right)
+    if !(first is .Equal) { return first }
+    let lefts: Vec<view S> = [left]
+    let rights: Vec<view S> = [right]
+    let next: Vec<u64> = [0]
+    while next.len() > 0 {
+        let top = next.len() - 1
+        let (l, r, i) = (lefts[top], rights[top], next[top])
+        let (nl, nr) = (S.child_count(l), S.child_count(r))
+        if i == nl || i == nr {
+            let counts = nl.cmp(nr)
+            if !(counts is .Equal) { return counts }
+            lefts.truncate(top)
+            rights.truncate(top)
+            next.truncate(top)
+            continue
+        }
+        next[top] = i + 1
+        let cl = S.child_at(l, i)
+        let cr = S.child_at(r, i)
+        let own = cmp_node(cl, cr)
+        if !(own is .Equal) { return own }
+        lefts.push(cl)
+        rights.push(cr)
+        next.push(0)
+    }
+    .Equal
+}

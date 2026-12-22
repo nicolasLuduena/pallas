@@ -48,7 +48,31 @@ Source: `pallas-codec` of Pallas v1.5.2.
 
 ## `src/tree.rs`
 
-In progress.
+| Item | State |
+|---|---|
+| `MAX_DECODE_DEPTH`, `Arity`, `TreeDecode`, `decode_tree`, `decode_tree_with_max_depth` | ported, `tree.blood`; the builder is a type parameter |
+| `IndexedNode`, `fold_tree`, `walk_tree`, `eq_tree`, `cmp_tree` | ported |
+| `Visit` | ported; `walk_tree` passes the node next to it |
+| `map_tree` | ported; children are attached with a function, bottom up |
+| `TreeNode` | replaced by `IndexedNode`, which covers it |
+| `drop_children` | not needed: Blood drops nested values without recursion, tested |
+
+| Rust test | Blood test |
+|---|---|
+| `decodes_mixed_definite_and_indefinite_lists` | "a tree decodes from definite and indefinite lists mixed" |
+| `rejects_truncated_input` | "a truncated tree is refused at every byte" |
+| `decodes_deep_nesting_on_a_small_stack`, `rejects_nesting_at_the_depth_cap`, `rejects_far_deeper_nesting_on_a_small_stack` | "nesting up to the cap decodes and one more level is refused" |
+| `depth_cap_matches_the_mainnet_max_tx_size` | "the depth cap matches the mainnet max tx size" |
+| `rejects_nesting_at_a_given_depth` | "nesting is refused at a given depth" |
+| `decode_tree_has_no_depth_limit` | same name |
+| `walks_mixed_shapes_in_order` | "a walk visits mixed shapes in order" |
+| `walk_propagates_errors` | "a walk stops at the first failure" |
+| `maps_mixed_shapes_positionally` | "a tree maps into another type by position" |
+| `folds_children_in_order` | "a fold gets children in order" |
+| `indexed_children_interleave_keys_and_values` | "indexed children give keys and values in turn" |
+| `orders_like_a_derived_ord` | "trees order like a derived ord" |
+| `compares_structure_and_node_data` | "trees compare by structure and node data" |
+| `traverses_deep_nesting_on_a_small_stack` | the two tests "deep trees ..." and "deep maps ...": 400,000 levels on the normal stack, as Blood cannot set a thread's stack size |
 
 ## `src/scan.rs`, `src/flat/`
 
