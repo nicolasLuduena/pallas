@@ -1,0 +1,218 @@
+namespace pallas.vrf
+
+// Vectors: the files of cardano-base, and those `oracle/vrf/generate.py` got out of its C code.
+
+priv const DIR: str = "pkg/vrf/vectors"
+
+/// Asserts away from linear values, whose owner may not `assert` outside a test.
+priv fn expect(ok: bool, what: str) {
+    if !ok { let _ = dbg(what.clone()) }
+    assert ok
+}
+
+/// Hex, with `-` or `empty` for no bytes.
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s == "-" || s == "empty" { [] } else { std.enc.hex_decode_vec(s)? }
+}
+
+/// One of cardano-base's files, checked as `checkVer03TestVector` and `checkVer13TestVector` do.
+priv fn check_golden(name: str, draft: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound, Error } {
+    let text = std.sys.Fs.read_text("$DIR/cardano-base/$name")?
+    let fields: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let pair = line.split(": ")
+        fields.insert(pair[0].clone(), pair[1].clone())
+    }
+    let ver = if draft == 3 { "ietfdraft03" } else { "ietfdraft13" }
+    expect(fields.get("vrf")? == (if draft == 3 { "PraosVRF" } else { "PraosBatchCompatVRF" }), "name")
+    expect(fields.get("ver")? == ver, "version")
+    expect(fields.get("ciphersuite")? == "ECVRF-ED25519-SHA512-Elligator2", "suite")
+    let seed = unhex(fields.get("sk")?)?
+    let pk = PublicKey.from_slice(unhex(fields.get("pk")?)?)?
+    let alpha = unhex(fields.get("alpha")?)?
+    let pi = unhex(fields.get("pi")?)?
+    let beta = Output.from_slice(unhex(fields.get("beta")?)?)?
+    let half = take32(seed, 0)
+    let from_seed = SecretKey.from_seed(mut half)
+    let full: [u8; 64] = [0; 64]
+    for i in 0..64 { full[i] = from_seed.expose_bytes()[i] }
+    from_seed.wipe()
+    let sk = SecretKey.from_bytes(mut full)?
+    defer SecretKey.wipe(move sk)
+    expect(sk.public_key() == pk, "public key")
+    if draft == 3 {
+        let proof = Proof03.from_slice(pi)?
+        expect(sk.prove03(alpha) == proof, "prove")
+        expect(proof.to_output()? == beta, "proof to output")
+        expect(proof.verify(pk, alpha)? == beta, "verify")
+    } else {
+        let proof = Proof13.from_slice(pi)?
+        expect(sk.prove13(alpha) == proof, "prove")
+        expect(proof.to_output()? == beta, "proof to output")
+        expect(proof.verify(pk, alpha)? == beta, "verify")
+    }
+}
+
+priv const GOLDEN: [str; 7] = [
+    "generated_1", "generated_2", "generated_3", "generated_4",
+    "standard_10", "standard_11", "standard_12",
+]
+
+test "all draft-03 vectors of cardano-base" {
+    provide { std.sys.Host } {
+        for name in GOLDEN { check_golden("vrf_ver03_$name", 3)? }
+    }
+}
+
+test "all draft-13 vectors of cardano-base" {
+    provide { std.sys.Host } {
+        for name in GOLDEN { check_golden("vrf_ver13_$name", 13)? }
+    }
+}
+
+/// The IETF's own draft-13 proofs are Gamma || c || s: the batch-compatible form without U and V,
+/// and with the challenge. These are examples 10 to 12, quoted in cardano-base's Test/Crypto/VRF.hs.
+test "draft-13 proofs hold the challenge the IETF examples have" {
+    let ietf: [str; 3] = [
+        "7d9c633ffeee27349264cf5c667579fc583b4bda63ab71d001f89c10003ab46f14adf9a3cd8b8412d9038531e865c341cafa73589b023d14311c331a9ad15ff2fb37831e00f0acaa6d73bc9997b06501",
+        "47b327393ff2dd81336f8a2ef10339112401253b3c714eeda879f12c509072ef055b48372bb82efbdce8e10c8cb9a2f9d60e93908f93df1623ad78a86a028d6bc064dbfc75a6a57379ef855dc6733801",
+        "926e895d308f5e328e7aa159c06eddbe56d06846abf5d98c2512235eaa57fdce35b46edfc655bc828d44ad09d1150f31374e7ef73027e14760d42e77341fe05467bb286cc2c9d7fde29120a0b2320d04",
+    ]
+    provide { std.sys.Host } {
+        for i in 0..3 {
+            let text = std.sys.Fs.read_text("$DIR/cardano-base/vrf_ver13_standard_1$i")?
+            let lines = text.lines()
+            let pk = unhex(lines[4][4..])?
+            let alpha = unhex(lines[5][7..])?
+            let pi = unhex(lines[6][4..])?
+            let want = unhex(ietf[i])?
+            let h = encode_to_curve(pk, alpha).compress()
+            let c = challenge13(take32(pk, 0), h, pi[0..32], pi[32..64], pi[64..96])
+            assert std.slice.eq(want[0..32], pi[0..32])
+            assert std.slice.eq(want[32..48], c)
+            assert std.slice.eq(want[48..80], pi[96..128])
+        }
+    }
+}
+
+/// The result as the vector files write it.
+priv fn verdict(r: Result<Output, Error>) -> str {
+    match r {
+        .Ok(out) => std.enc.hex_str(out.bytes)
+        .Err(_) => "reject"
+    }
+}
+
+priv fn verify_any(draft: str, pk: [u8], alpha: [u8], pi: [u8]) -> Output fails { Error } {
+    let key = PublicKey.from_slice(pk)?
+    if draft == "3" { Proof03.from_slice(pi)?.verify(key, alpha)? } else { Proof13.from_slice(pi)?.verify(key, alpha)? }
+}
+
+/// Every other case of a draft, from the first or the second: halves keep the tests short.
+priv fn check_verdicts(draft: str, half: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$DIR/verify.txt")?
+    let accepted: u64 = 0
+    let rejected: u64 = 0
+    let seen: u64 = 0
+    for line in text.lines() {
+        if !line.starts_with("$draft ") { continue }
+        seen += 1
+        if seen % 2 != half { continue }
+        let f = line.split(" ")
+        let r = try verify_any(draft, unhex(f[2])?, unhex(f[3])?, unhex(f[4])?)
+        expect(verdict(r) == f[5], "draft $draft ${f[1]}")
+        if r.is_ok() { accepted += 1 } else { rejected += 1 }
+    }
+    (accepted, rejected)
+}
+
+test "draft-03 verification agrees with cardano-base on every edge case, half 0" {
+    provide { std.sys.Host } {
+        let (accepted, rejected) = check_verdicts("3", 0)?
+        assert accepted == 20
+        assert rejected == 183
+    }
+}
+
+test "draft-03 verification agrees with cardano-base on every edge case, half 1" {
+    provide { std.sys.Host } {
+        let (accepted, rejected) = check_verdicts("3", 1)?
+        assert accepted == 50
+        assert rejected == 154
+    }
+}
+
+test "draft-13 verification agrees with cardano-base on every edge case, half 0" {
+    provide { std.sys.Host } {
+        let (accepted, rejected) = check_verdicts("13", 0)?
+        assert accepted == 20
+        assert rejected == 207
+    }
+}
+
+test "draft-13 verification agrees with cardano-base on every edge case, half 1" {
+    provide { std.sys.Host } {
+        let (accepted, rejected) = check_verdicts("13", 1)?
+        assert accepted == 50
+        assert rejected == 178
+    }
+}
+
+priv fn output_any(draft: str, pi: [u8]) -> Output fails { Error } {
+    if draft == "3" { Proof03.from_slice(pi)?.to_output()? } else { Proof13.from_slice(pi)?.to_output()? }
+}
+
+test "proof to output agrees with cardano-base" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("$DIR/hash.txt")?
+        let checked: u64 = 0
+        for line in text.lines() {
+            if line.starts_with("#") { continue }
+            let f = line.split(" ")
+            let r = try output_any(f[0], unhex(f[2])?)
+            expect(verdict(r) == f[3], "draft ${f[0]} ${f[1]}")
+            checked += 1
+        }
+        assert checked == 436
+    }
+}
+
+test "both hashes to the curve agree with cardano-base" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("$DIR/elligator.txt")?
+        let checked: u64 = 0
+        for line in text.lines() {
+            if line.starts_with("#") { continue }
+            let f = line.split(" ")
+            let input = unhex(f[1])?
+            let point = if f[0] == "uniform" { from_uniform(take32(input, 0)) } else { encode_to_curve(input, []) }
+            assert std.enc.hex_str(point.compress()) == f[2]
+            checked += 1
+        }
+        assert checked == 415
+    }
+}
+
+test "proofs are byte for byte those of cardano-base" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("$DIR/prove.txt")?
+        let checked: u64 = 0
+        for line in text.lines() {
+            if line.starts_with("#") { continue }
+            let f = line.split(" ")
+            let raw = unhex(f[1])?
+            let full: [u8; 64] = [0; 64]
+            for i in 0..64 { full[i] = raw[i] }
+            let sk = SecretKey.from_bytes(mut full)?
+            defer SecretKey.wipe(move sk)
+            let alpha = unhex(f[2])?
+            if f[0] == "3" {
+                assert std.enc.hex_str(sk.prove03(alpha).bytes) == f[3]
+            } else {
+                assert std.enc.hex_str(sk.prove13(alpha).bytes) == f[3]
+            }
+            checked += 1
+        }
+        assert checked == 42
+    }
+}

@@ -1,0 +1,353 @@
+/// ECVRF-ED25519-SHA512-Elligator2, in the two versions cardano-base has:
+///
+/// - `Proof03`, 80 bytes: IETF draft-irtf-cfrg-vrf-03. `PraosVRF`, the one every Shelley-based era
+///   of Cardano uses.
+/// - `Proof13`, 128 bytes: draft-13 in the batch-compatible form. `PraosBatchCompatVRF`, which no
+///   era has used so far.
+///
+/// The accepted set is that of cardano-base's C code to the bit, which differs from the drafts in
+/// corners an honest prover never reaches: see README.md. Unaudited.
+///
+/// Verification handles public data and is not constant time. Proving is, in the secret key.
+namespace pallas.vrf
+
+pub const SEED_SIZE: u64 = 32
+/// A secret key as cardano-base stores it: the seed, then the public key.
+pub const SECRET_KEY_SIZE: u64 = 64
+pub const PUBLIC_KEY_SIZE: u64 = 32
+pub const OUTPUT_SIZE: u64 = 64
+pub const PROOF03_SIZE: u64 = 80
+pub const PROOF13_SIZE: u64 = 128
+
+/// The byte both drafts give this cipher suite.
+priv const SUITE: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidSize { expected: u64, actual: u64 }
+    /// The public key is of small order, off the curve or not canonically encoded.
+    InvalidPublicKey
+    /// The proof's point is off the curve or not canonical, or its scalar is not below L.
+    InvalidProof
+    /// A well-formed proof of something else.
+    VerificationFailed
+    /// The public half of a secret key does not belong to its seed.
+    KeyMismatch
+}
+
+// --- Keys ---
+
+/// 32 bytes standing for a public key; verification finds out whether they are one.
+@derive(Copy, Eq, Hash)
+pub struct PublicKey {
+    pub bytes: [u8; 32]
+}
+
+pub fn PublicKey.from_slice(data: [u8]) -> PublicKey fails { Error } {
+    check_size(data, PUBLIC_KEY_SIZE)?
+    PublicKey { bytes: take32(data, 0) }
+}
+
+/// The point, under the checks of draft-03 section 5.6.1 as cardano-base makes them.
+priv fn PublicKey.point(k: PublicKey) -> pallas.crypto.curve25519.Point fails { Error } {
+    if !pallas.crypto.curve25519.is_canonical_y(k.bytes) { fail .InvalidPublicKey }
+    let .Some(y) = pallas.crypto.curve25519.Point.decompress(k.bytes) else { fail .InvalidPublicKey }
+    if y.is_small_order() { fail .InvalidPublicKey }
+    y
+}
+
+/// A VRF secret key. `linear`: the compiler makes every owner end in `wipe`.
+pub linear struct SecretKey {
+    /// seed || public key
+    priv key: std.crypto.Secret<[u8; 64]>
+}
+
+/// The key pair grown from a seed, as in Ed25519. Zeroes `seed`.
+pub fn SecretKey.from_seed(mut seed: [u8; 32]) -> SecretKey {
+    let raw: [u8; 64] = [0; 64]
+    let pk = std.crypto.ed25519_public_slice(seed)
+    for i in 0..32 {
+        raw[i] = seed[i]
+        raw[32 + i] = pk[i]
+    }
+    std.mem.volatile_zero(mut seed)
+    SecretKey { key: std.crypto.Secret.from_mut(mut raw) }
+}
+
+/// Reads cardano-base's 64 bytes, zeroing them. Unlike it, refuses a public half that does not
+/// belong to the seed, as proofs made with such a key do not verify.
+pub fn SecretKey.from_bytes(mut bytes: [u8; 64]) -> SecretKey fails { Error } {
+    let pk = std.crypto.ed25519_public_slice(bytes[0..32])
+    if !std.slice.eq(pk, bytes[32..64]) {
+        std.mem.volatile_zero(mut bytes)
+        fail .KeyMismatch
+    }
+    SecretKey { key: std.crypto.Secret.from_mut(mut bytes) }
+}
+
+/// The 64 secret bytes: seed, then public key.
+pub fn SecretKey.expose_bytes(k: SecretKey) -> [u8] from { k } { k.key.expose_bytes() }
+
+pub fn SecretKey.public_key(k: SecretKey) -> PublicKey {
+    PublicKey { bytes: take32(k.expose_bytes(), 32) }
+}
+
+/// Zeroes the key and consumes it.
+pub fn SecretKey.wipe(move k: SecretKey) {
+    let SecretKey { key } = k
+    key.wipe()
+}
+
+impl std.Show for SecretKey {
+    fn show(x: Self, mut s: str) { s.push("SecretKey(..)") }
+}
+
+// --- Output ---
+
+/// The 64 pseudorandom bytes a proof stands for: `beta` in the drafts.
+@derive(Copy, Eq)
+pub struct Output {
+    pub bytes: [u8; 64]
+}
+
+pub fn Output.from_slice(data: [u8]) -> Output fails { Error } {
+    check_size(data, OUTPUT_SIZE)?
+    let bytes: [u8; 64] = [0; 64]
+    for i in 0..64 { bytes[i] = data[i] }
+    Output { bytes }
+}
+
+// --- Draft 03 ---
+
+/// Gamma (32) || c (16) || s (32).
+@derive(Copy, Eq)
+pub struct Proof03 {
+    pub bytes: [u8; 80]
+}
+
+pub fn Proof03.from_slice(data: [u8]) -> Proof03 fails { Error } {
+    check_size(data, PROOF03_SIZE)?
+    let bytes: [u8; 80] = [0; 80]
+    for i in 0..80 { bytes[i] = data[i] }
+    Proof03 { bytes }
+}
+
+/// The output of a proof WITHOUT verifying it: only for a proof already known to be good.
+pub fn Proof03.to_output(p: Proof03) -> Output fails { Error } {
+    let (gamma, _) = decode(p.bytes, 48)?
+    output03(gamma)
+}
+
+/// Checks that `p` proves the output of `alpha` under `pk`, and returns that output.
+pub fn Proof03.verify(p: Proof03, pk: PublicKey, alpha: [u8]) -> Output fails { Error } {
+    let y = pk.point()?
+    let (gamma, s) = decode(p.bytes, 48)?
+    let h = hash_to_curve03(y.compress(), alpha)
+    let c = scalar16(p.bytes[32..48])
+    let (u, v) = commitments(y, gamma, h, c, s)
+    let expected = challenge03(h.compress(), p.bytes[0..32], u, v)
+    if !std.slice.eq(expected, p.bytes[32..48]) { fail .VerificationFailed }
+    output03(gamma)
+}
+
+pub fn SecretKey.prove03(k: SecretKey, alpha: [u8]) -> Proof03 {
+    let pk = k.public_key().bytes
+    let h = hash_to_curve03(pk, alpha)
+    let (x, nonce) = k.scalars(h.compress())
+    let gamma = h.mul(x).compress()
+    let u = pallas.crypto.curve25519.mul_base(nonce).compress()
+    let v = h.mul(nonce).compress()
+    let c = challenge03(h.compress(), gamma, u, v)
+    let s = response(scalar16(c), mut x, mut nonce)
+    let out: [u8; 80] = [0; 80]
+    put(mut out, 0, gamma)
+    put(mut out, 32, c)
+    put(mut out, 48, s)
+    Proof03 { bytes: out }
+}
+
+priv fn hash_to_curve03(pk: [u8; 32], alpha: [u8]) -> pallas.crypto.curve25519.Point {
+    let st = std.crypto.Sha512.new()
+    st.update([SUITE, 1])
+    st.update(pk)
+    st.update(alpha)
+    from_uniform(take32(st.finish(), 0))
+}
+
+priv fn challenge03(h: [u8; 32], gamma: [u8], u: [u8; 32], v: [u8; 32]) -> [u8; 16] {
+    let st = std.crypto.Sha512.new()
+    st.update([SUITE, 2])
+    st.update(h)
+    st.update(gamma)
+    st.update(u)
+    st.update(v)
+    first16(st.finish())
+}
+
+priv fn output03(gamma: pallas.crypto.curve25519.Point) -> Output {
+    let st = std.crypto.Sha512.new()
+    st.update([SUITE, 3])
+    st.update(gamma.mul_cofactor().compress())
+    Output { bytes: st.finish() }
+}
+
+// --- Draft 13, batch-compatible ---
+
+/// Gamma (32) || U (32) || V (32) || s (32). The challenge is left out, as it follows from the rest.
+@derive(Copy, Eq)
+pub struct Proof13 {
+    pub bytes: [u8; 128]
+}
+
+pub fn Proof13.from_slice(data: [u8]) -> Proof13 fails { Error } {
+    check_size(data, PROOF13_SIZE)?
+    let bytes: [u8; 128] = [0; 128]
+    for i in 0..128 { bytes[i] = data[i] }
+    Proof13 { bytes }
+}
+
+/// The output of a proof WITHOUT verifying it: only for a proof already known to be good.
+pub fn Proof13.to_output(p: Proof13) -> Output fails { Error } {
+    let (gamma, _) = decode(p.bytes, 96)?
+    output13(gamma)
+}
+
+/// Checks that `p` proves the output of `alpha` under `pk`, and returns that output.
+pub fn Proof13.verify(p: Proof13, pk: PublicKey, alpha: [u8]) -> Output fails { Error } {
+    let y = pk.point()?
+    let (gamma, s) = decode(p.bytes, 96)?
+    let key = y.compress()
+    let h = encode_to_curve(key, alpha)
+    let c = challenge13(key, h.compress(), p.bytes[0..32], p.bytes[32..64], p.bytes[64..96])
+    let (u, v) = commitments(y, gamma, h, scalar16(c), s)
+    if !std.slice.eq(u, p.bytes[32..64]) || !std.slice.eq(v, p.bytes[64..96]) { fail .VerificationFailed }
+    output13(gamma)
+}
+
+pub fn SecretKey.prove13(k: SecretKey, alpha: [u8]) -> Proof13 {
+    let pk = k.public_key().bytes
+    let h = encode_to_curve(pk, alpha)
+    let (x, nonce) = k.scalars(h.compress())
+    let gamma = h.mul(x).compress()
+    let u = pallas.crypto.curve25519.mul_base(nonce).compress()
+    let v = h.mul(nonce).compress()
+    let c = challenge13(pk, h.compress(), gamma, u, v)
+    let s = response(scalar16(c), mut x, mut nonce)
+    let out: [u8; 128] = [0; 128]
+    put(mut out, 0, gamma)
+    put(mut out, 32, u)
+    put(mut out, 64, v)
+    put(mut out, 96, s)
+    Proof13 { bytes: out }
+}
+
+priv fn challenge13(pk: [u8; 32], h: [u8; 32], gamma: [u8], u: [u8], v: [u8]) -> [u8; 16] {
+    let st = std.crypto.Sha512.new()
+    st.update([SUITE, 2])
+    st.update(pk)
+    st.update(h)
+    st.update(gamma)
+    st.update(u)
+    st.update(v)
+    st.update(b"\x00")
+    first16(st.finish())
+}
+
+priv fn output13(gamma: pallas.crypto.curve25519.Point) -> Output {
+    let st = std.crypto.Sha512.new()
+    st.update([SUITE, 3])
+    st.update(gamma.mul_cofactor().compress())
+    st.update(b"\x00")
+    Output { bytes: st.finish() }
+}
+
+// --- Shared by both drafts ---
+
+/// The point a proof starts with and the scalar at `s_at`, both required to be canonical.
+priv fn decode(proof: [u8], s_at: u64) -> (pallas.crypto.curve25519.Point, pallas.crypto.curve25519.Scalar) fails { Error } {
+    let enc = take32(proof, 0)
+    if !pallas.crypto.curve25519.is_canonical_y(enc) { fail .InvalidProof }
+    let .Some(gamma) = pallas.crypto.curve25519.Point.decompress(enc) else { fail .InvalidProof }
+    let .Some(s) = pallas.crypto.curve25519.Scalar.from_canonical(take32(proof, s_at)) else { fail .InvalidProof }
+    (gamma, s)
+}
+
+/// U = sB - cY and V = sH - cGamma, encoded.
+///
+/// As in cardano-base, "-c" is multiplication by the integer L - c. For a Y or Gamma with a
+/// small-order component that is not the negation of cY, and it decides which such proofs pass.
+priv fn commitments(
+    y: pallas.crypto.curve25519.Point,
+    gamma: pallas.crypto.curve25519.Point,
+    h: pallas.crypto.curve25519.Point,
+    c: pallas.crypto.curve25519.Scalar,
+    s: pallas.crypto.curve25519.Scalar,
+) -> ([u8; 32], [u8; 32]) {
+    let minus_c = c.neg()
+    let u = pallas.crypto.curve25519.double_base_mul_vartime(minus_c, y, s)
+    let v = h.mul(s.to_bytes()).add(gamma.mul(minus_c.to_bytes()))
+    (u.compress(), v.compress())
+}
+
+/// The clamped secret scalar and the nonce for the point `h`, both little-endian. The caller wipes
+/// them, through `response`.
+priv fn SecretKey.scalars(k: SecretKey, h: [u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let expanded: [u8; 64] = [0; 64]
+    let st = std.crypto.Sha512.new()
+    st.update(k.expose_bytes()[0..32])
+    st.finish_into_wipe(mut expanded)
+    let st = std.crypto.Sha512.new()
+    st.update(expanded[32..64])
+    st.update(h)
+    let wide: [u8; 64] = [0; 64]
+    st.finish_into_wipe(mut wide)
+    let x = take32(expanded, 0)
+    x[0] &= 248
+    x[31] &= 127
+    x[31] |= 64
+    let nonce = pallas.crypto.curve25519.Scalar.from_wide(wide)
+    let nonce_bytes = nonce.to_bytes()
+    nonce.wipe()
+    std.mem.volatile_zero(mut expanded)
+    std.mem.volatile_zero(mut wide)
+    (x, nonce_bytes)
+}
+
+/// s = c x + nonce mod L. Zeroes both secrets.
+priv fn response(c: pallas.crypto.curve25519.Scalar, mut x: [u8; 32], mut nonce: [u8; 32]) -> [u8; 32] {
+    let xs = pallas.crypto.curve25519.Scalar.reduce(x)
+    let ns = pallas.crypto.curve25519.Scalar.reduce(nonce)
+    let s = c.mul_add(xs, ns)
+    xs.wipe()
+    ns.wipe()
+    std.mem.volatile_zero(mut x)
+    std.mem.volatile_zero(mut nonce)
+    s.to_bytes()
+}
+
+/// A 16-byte little-endian integer, always below L.
+priv fn scalar16(b: [u8]) -> pallas.crypto.curve25519.Scalar {
+    let wide: [u8; 32] = [0; 32]
+    for i in 0..16 { wide[i] = b[i] }
+    pallas.crypto.curve25519.Scalar.reduce(wide)
+}
+
+priv fn first16(digest: [u8; 64]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = digest[i] }
+    out
+}
+
+priv fn take32(from: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = from[at + i] }
+    out
+}
+
+priv fn put(mut to: [u8], at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { to[at + i] = bytes[i] }
+}
+
+priv fn check_size(data: [u8], expected: u64) fails { Error } {
+    if data.len() != expected { fail .InvalidSize { expected, actual: data.len() } }
+}

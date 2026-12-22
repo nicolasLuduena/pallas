@@ -1,0 +1,208 @@
+namespace pallas.vrf
+
+// Real headers. A proof can only be verified in full with the epoch nonce of its time, which few
+// of the blocks at hand come with; for the rest, the output written in the header must at least be
+// the one its proof stands for.
+
+/// What VRF validation needs of a header, in any era since Shelley.
+priv struct Header {
+    slot: u64
+    key: PublicKey
+    /// (output, proof): the nonce one and then the leader one under TPraos, the only one under Praos.
+    results: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+/// Reads the header of a block in its era wrapper, `[era, [header, ..]]`. `.None` for Byron.
+priv fn read_block(mut d: pallas.codec.Decoder, block: [u8]) -> Option<Header> fails { pallas.codec.Error, Error } {
+    let _ = d.array(block)?
+    let era = d.u64(block)?
+    if era < 2 { return .None }
+    let _ = d.array(block)?
+    // 2 to 5 are Shelley to Alonzo, under TPraos; Babbage and later are under Praos.
+    .Some(read_header(mut d, block, era >= 6)?)
+}
+
+/// Reads `[body, signature]`.
+priv fn read_header(mut d: pallas.codec.Decoder, block: [u8], praos: bool) -> Header fails { pallas.codec.Error, Error } {
+    let _ = d.array(block)?
+    let _ = d.array(block)?
+    let _ = d.u64(block)?
+    let slot = d.u64(block)?
+    d.skip(block)?
+    d.skip(block)?
+    let key = PublicKey.from_slice(d.bytes(block)?)?
+    let results: Vec<(Vec<u8>, Vec<u8>)> = []
+    let count: u64 = if praos { 1 } else { 2 }
+    for _ in 0..count {
+        let _ = d.array(block)?
+        let output = d.bytes(block)?
+        let proof = d.bytes(block)?
+        results.push((move output, move proof))
+    }
+    Header { slot, key, results: move results }
+}
+
+priv fn hash32(hex: str) -> pallas.crypto.Hash32 fails { std.Malformed } { pallas.crypto.Hash32.from_hex(hex)? }
+
+priv fn certified(h: Header, i: u64, input: pallas.crypto.Hash32) -> Output fails { Error } {
+    Proof03.from_slice(h.results[i].1)?.verify_certified(h.key, input, h.results[i].0)?
+}
+
+/// The epoch nonce of mainnet's first Shelley epoch, 208: the hash of the Shelley genesis file.
+priv const EPOCH_208: str = "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81"
+/// Mainnet epoch 259, the one that mixed in extra entropy. From Pallas' nonce tests.
+priv const EPOCH_259: str = "0022cfa563a5328c4fb5c8017121329e964c26ade5d167b1bd9b2ec967772b60"
+
+test "mainnet TPraos headers verify with two seeds" {
+    provide { std.sys.Host } {
+        for (name, epoch_nonce) in [("alonzo10", EPOCH_208), ("alonzo15", EPOCH_208), ("alonzo17", EPOCH_259)] {
+            let block = std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/$name.block")?.trim())?
+            let d = pallas.codec.Decoder.new(block)?
+            let .Some(h) = read_block(mut d, block)? else {
+                assert false
+                return
+            }
+            let eta0 = hash32(epoch_nonce)?
+            let for_nonce = tpraos_input(.Nonce, h.slot, .Some(eta0))
+            let for_leader = tpraos_input(.Leader, h.slot, .Some(eta0))
+            let nonce_output = certified(h, 0, for_nonce)?
+            let leader_output = certified(h, 1, for_leader)?
+            assert std.slice.eq(nonce_output.bytes, h.results[0].0)
+            assert std.slice.eq(leader_output.bytes, h.results[1].0)
+            // Neither proof passes for the other's input, the Praos input, or another slot.
+            assert (try certified(h, 0, for_leader)).is_err()
+            assert (try certified(h, 1, for_nonce)).is_err()
+            assert (try certified(h, 0, praos_input(h.slot, .Some(eta0)))).is_err()
+            assert (try certified(h, 0, tpraos_input(.Nonce, h.slot + 1, .Some(eta0)))).is_err()
+            assert (try certified(h, 0, tpraos_input(.Nonce, h.slot, .None))).is_err()
+        }
+    }
+}
+
+/// Preprod blocks 2667636 to 2667639, across an epoch boundary. Headers and nonces are Amaru's test
+/// data, see README.md.
+priv const PREPROD: [(str, str); 4] = [
+    ("preprod_70070331", "a7c4477e9fcfd519bf7dcba0d4ffe35a399125534bc8c60fa89ff6b50a060a7a"),
+    ("preprod_70070379", "a7c4477e9fcfd519bf7dcba0d4ffe35a399125534bc8c60fa89ff6b50a060a7a"),
+    ("preprod_70070426", "b2853ec951e7ed91b674a47c8276189f414e22b19d61d9da0ac7490801e4bf0d"),
+    ("preprod_70070464", "b2853ec951e7ed91b674a47c8276189f414e22b19d61d9da0ac7490801e4bf0d"),
+]
+
+test "preprod Praos headers verify with one seed" {
+    provide { std.sys.Host } {
+        for (name, epoch_nonce) in PREPROD {
+            let raw = std.sys.Fs.read("pkg/vrf/vectors/headers/$name.cbor")?
+            let d = pallas.codec.Decoder.new(raw)?
+            let h = read_header(mut d, raw, true)?
+            let eta0 = hash32(epoch_nonce)?
+            let _ = certified(h, 0, praos_input(h.slot, .Some(eta0)))?
+            assert (try certified(h, 0, praos_input(h.slot + 1, .Some(eta0)))).is_err()
+            assert (try certified(h, 0, tpraos_input(.Nonce, h.slot, .Some(eta0)))).is_err()
+            assert (try certified(h, 0, tpraos_input(.Leader, h.slot, .Some(eta0)))).is_err()
+        }
+    }
+}
+
+priv fn check_outputs(h: Header) -> u64 fails { Error } {
+    for (output, proof) in h.results {
+        if Proof03.from_slice(proof)?.to_output()? != Output.from_slice(output)? { fail .VerificationFailed }
+    }
+    h.results.len()
+}
+
+test "every Shelley-based block in test_data declares the output of its proofs" {
+    provide { std.sys.Host } {
+        let blocks: u64 = 0
+        let proofs: u64 = 0
+        for entry in std.sys.Fs.list("../test_data")? {
+            if !entry.name.ends_with(".block") { continue }
+            let block = std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/${entry.name}")?.trim())?
+            let d = pallas.codec.Decoder.new(block)?
+            if read_block(mut d, block)? is .Some(h) {
+                proofs += check_outputs(h)?
+                blocks += 1
+            }
+        }
+        assert blocks == 63
+        // Two proofs in each of the 28 TPraos headers.
+        assert proofs == 91
+    }
+}
+
+test "every block of the immutable chunks declares the output of its proof" {
+    provide { std.sys.Host } {
+        let proofs: u64 = 0
+        for name in ["01285", "01836", "02019"] {
+            let chunk = std.sys.Fs.read("../test_data/$name.chunk")?
+            let at = pallas.codec.Decoder.new(chunk)?
+            while at.at() < chunk.len() {
+                let d = at
+                if read_block(mut d, chunk)? is .Some(h) { proofs += check_outputs(h)? }
+                at.skip(chunk)?
+            }
+        }
+        assert proofs == 1782
+    }
+}
+
+/// Headers forged by the Haskell node's test generator, with the nonce and the secret VRF key; the
+/// titles of the four with a spoiled VRF result start with "VRF proof".
+test "VRF verdicts on the headers of the Haskell generator" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("pkg/vrf/vectors/headers/haskell.json")?
+        let cases = std.json.Cursor.new(text)
+        let good: u64 = 0
+        let bad: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let title = c.field("title")?.as_str()?
+            let raw = std.enc.hex_decode_vec(c.field("header")?.as_str()?)?
+            let d = pallas.codec.Decoder.new(raw)?
+            let h = read_header(mut d, raw, true)?
+            let context = c.field("context")?
+            let input = praos_input(h.slot, .Some(hash32(context.field("nonce")?.as_str()?)?))
+            let ok = (try certified(h, 0, input)).is_ok()
+            assert ok == !title.starts_with("VRF proof")
+            if !ok {
+                bad += 1
+                continue
+            }
+            good += 1
+            let secret = std.enc.hex_decode_vec(context.field("vrfSignKey")?.as_str()?)?
+            let full: [u8; 64] = [0; 64]
+            for i in 0..64 { full[i] = secret[i] }
+            let sk = SecretKey.from_bytes(mut full)?
+            defer SecretKey.wipe(move sk)
+            assert sk.public_key() == h.key
+            assert std.slice.eq(sk.prove03(input.bytes).bytes, h.results[0].1)
+        }
+        assert good == 103
+        assert bad == 4
+    }
+}
+
+/// Expected values from Python's hashlib.
+test "Praos tags the output for each use" {
+    let out = Output { bytes: [7; 64] }
+    assert out.praos_leader_value().to_hex() == "0228b7af41b584f8e7a72cc425516f0130c576f66d3e48cb40edc1d17b3c1512"
+    assert pallas.crypto.Hasher256.hash(out.praos_nonce_value().bytes).to_hex() == "faeb31491786dc731f07f0b2f971287e78186ccad96234a632789b1bd07122a1"
+}
+
+/// The evolving nonce the node had after each block of `PREPROD`, from Amaru's `store.rs`.
+test "preprod headers evolve the nonce as the node did" {
+    let evolving = [
+        "9b945f3c45b140f796f0d2ec81c48b50730044bf75eb7208c85f6195f68e9b8c",
+        "24bb737ee28652cd99ca41f1f7be568353b4103d769c6e1ddb531fc874dd6718",
+        "fd6b302f9e0f02cdc784b3d6ca4652788a6e2c5b27f5771509846ee2beb7508c",
+        "18eec9f448f64ebe173563b5bca7d9f788f0db83653a49c449285f4770e9adb1",
+    ]
+    provide { std.sys.Host } {
+        for i in 1..4 {
+            let raw = std.sys.Fs.read("pkg/vrf/vectors/headers/${PREPROD[i].0}.cbor")?
+            let d = pallas.codec.Decoder.new(raw)?
+            let h = read_header(mut d, raw, true)?
+            let out = Proof03.from_slice(h.results[0].1)?.to_output()?
+            let next = pallas.crypto.generate_rolling_nonce(hash32(evolving[i - 1])?, out.praos_nonce_value().bytes)?
+            assert next.to_hex() == evolving[i]
+        }
+    }
+}

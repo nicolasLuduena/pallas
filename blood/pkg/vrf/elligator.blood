@@ -1,0 +1,114 @@
+/// Hashing to edwards25519 with Elligator2, in the two ways the VRF drafts do it.
+///
+/// Everything here but the length of `alpha` is constant time, though it only sees public data.
+namespace pallas.vrf
+
+/// The Montgomery curve's coefficient A = 486662.
+priv fn mont_a() -> pallas.crypto.curve25519.Fe { fe_small(486_662) }
+
+/// The even root of -(A + 2), which scales the map from Montgomery to Edwards form.
+/// `cardano_ed25519_sqrtam2` in cardano-base.
+priv const SQRT_AM2: [u8; 32] = b"\x06\x7e\x45\xff\xaa\x04\x6e\xcc\x82\x1a\x7d\x4b\xd1\xd3\xa1\xc5\x7e\x4f\xfc\x03\xdc\x08\x7b\xd2\xbb\x06\xa0\x60\xf4\xed\x26\x0f"
+
+/// Domain separation tag of draft-13: "ECVRF_", the RFC 9380 suite, and the VRF suite byte.
+priv const DST: [u8; 40] = b"ECVRF_edwards25519_XMD:SHA-512_ELL2_NU_\x04"
+
+priv fn fe_small(n: u64) -> pallas.crypto.curve25519.Fe {
+    let b: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut b, 0, n)
+    pallas.crypto.curve25519.Fe.from_bytes(b)
+}
+
+/// The Montgomery point (x, y) that `r` maps to, with either sign of y, and 1 when it came from the
+/// second candidate x because the first is off the curve. `ge25519_elligator2` in cardano-base.
+priv fn elligator2(r: pallas.crypto.curve25519.Fe) -> (pallas.crypto.curve25519.Fe, pallas.crypto.curve25519.Fe, u64) {
+    let one = pallas.crypto.curve25519.FE_ONE
+    let a = mont_a()
+    // x1 = -A / (1 + 2r^2). The divisor is never 0, as -1/2 is not a square.
+    let rr = r.sq()
+    let x1 = a.mul(rr.add(rr).add(one).invert()).neg()
+    let (on_curve, y1) = pallas.crypto.curve25519.Fe.sqrt_ratio(mont_rhs(x1), one)
+    let x2 = x1.neg().sub(a)
+    let (_, y2) = pallas.crypto.curve25519.Fe.sqrt_ratio(mont_rhs(x2), one)
+    (
+        pallas.crypto.curve25519.Fe.select(on_curve, x1, x2),
+        pallas.crypto.curve25519.Fe.select(on_curve, y1, y2),
+        on_curve ^ 1,
+    )
+}
+
+/// x^3 + A x^2 + x
+priv fn mont_rhs(x: pallas.crypto.curve25519.Fe) -> pallas.crypto.curve25519.Fe {
+    x.add(mont_a()).mul(x).add(pallas.crypto.curve25519.FE_ONE).mul(x)
+}
+
+/// Sets the parity of `a` to `bit` by negating it when they differ.
+priv fn with_sign(a: pallas.crypto.curve25519.Fe, bit: u64) -> pallas.crypto.curve25519.Fe {
+    pallas.crypto.curve25519.Fe.select(a.is_negative() ^ bit, a.neg(), a)
+}
+
+/// Edwards coordinates of a Montgomery point: (sqrt(-A-2) x/y, (x-1)/(x+1)), and (0, 1) for the
+/// points without an image.
+priv fn mont_to_edwards(x: pallas.crypto.curve25519.Fe, y: pallas.crypto.curve25519.Fe) -> (pallas.crypto.curve25519.Fe, pallas.crypto.curve25519.Fe) {
+    let one = pallas.crypto.curve25519.FE_ONE
+    let up = x.add(one)
+    let inv = up.mul(y).invert()
+    let ex = x.mul(pallas.crypto.curve25519.Fe.from_bytes(SQRT_AM2)).mul(inv).mul(up)
+    let ey = inv.mul(y).mul(x.sub(one))
+    (ex, pallas.crypto.curve25519.Fe.select(inv.is_zero(), one, ey))
+}
+
+/// 8P for the point P with these affine coordinates, which must be on the curve.
+priv fn cleared(x: pallas.crypto.curve25519.Fe, y: pallas.crypto.curve25519.Fe) -> pallas.crypto.curve25519.Point {
+    let enc = y.to_bytes()
+    enc[31] ^= (x.is_negative() << 7).to_u8()
+    match pallas.crypto.curve25519.Point.decompress(enc) {
+        .Some(p) => p.mul_cofactor()
+        .None => pallas.crypto.curve25519.IDENTITY
+    }
+}
+
+/// Draft-03, section 5.4.1.2: `r` is a little-endian field element whose top bit is ignored, and
+/// the point taken before clearing the cofactor is the one with an even x.
+/// `ge25519_from_uniform` in cardano-base.
+priv fn from_uniform(r: [u8; 32]) -> pallas.crypto.curve25519.Point {
+    let (x, y, _) = elligator2(pallas.crypto.curve25519.Fe.from_bytes(r))
+    let (ex, ey) = mont_to_edwards(x, y)
+    cleared(with_sign(ex, 0), ey)
+}
+
+/// RFC 9380's `encode_to_curve` for edwards25519_XMD:SHA-512_ELL2_NU_, as draft-13 uses it.
+/// `cardano_crypto_core_ed25519_from_string` in cardano-base.
+priv fn encode_to_curve(key: [u8], alpha: [u8]) -> pallas.crypto.curve25519.Point {
+    let (x, y, second) = elligator2(hash_to_field(key, alpha))
+    let (ex, ey) = mont_to_edwards(x, with_sign(y, second ^ 1))
+    cleared(ex, ey)
+}
+
+/// RFC 9380's `expand_message_xmd` with SHA-512 over `key || alpha`, for one 48-byte big-endian
+/// integer, taken mod p.
+priv fn hash_to_field(key: [u8], alpha: [u8]) -> pallas.crypto.curve25519.Fe {
+    let zero_block: [u8; 128] = [0; 128]
+    let dst_len: [u8; 1] = [40]
+    let h = std.crypto.Sha512.new()
+    h.update(zero_block)
+    h.update(key)
+    h.update(alpha)
+    h.update(b"\x00\x30\x00")
+    h.update(DST)
+    h.update(dst_len)
+    let b0 = h.finish()
+    let h = std.crypto.Sha512.new()
+    h.update(b0)
+    h.update(b"\x01")
+    h.update(DST)
+    h.update(dst_len)
+    let b1 = h.finish()
+    let low: [u8; 32] = [0; 32]
+    let high: [u8; 32] = [0; 32]
+    for i in 0..32 { low[i] = b1[47 - i] }
+    for i in 0..16 { high[i] = b1[15 - i] }
+    // 2^255 = 19 and 2^256 = 38 mod p; `Fe.from_bytes` drops bit 255 of `low`.
+    let bit = fe_small((low[31] >> 7).to_u64() * 19)
+    pallas.crypto.curve25519.Fe.from_bytes(low).add(bit).add(pallas.crypto.curve25519.Fe.from_bytes(high).mul(fe_small(38)))
+}

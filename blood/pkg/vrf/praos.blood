@@ -1,0 +1,65 @@
+/// What the VRF is asked, and what its output means, under the two header protocols of Cardano:
+///
+/// - TPraos, Shelley to Alonzo: two draft-03 proofs per header, one for the nonce and one for the
+///   leader check, over inputs that differ by a constant. The output is used as it is.
+/// - Praos, Babbage and Conway: one draft-03 proof over one input. The two uses hash the output
+///   with a tag instead.
+///
+/// README.md has the sources, era by era.
+namespace pallas.vrf
+
+/// Which of the two TPraos proofs is meant.
+@derive(Copy, Eq, Show)
+pub enum TPraosUse {
+    /// `seedEta`: the header field that feeds the epoch nonce.
+    Nonce
+    /// `seedL`: the header field that shows the right to lead the slot.
+    Leader
+}
+
+/// The input of a Praos proof: Blake2b-256 of the slot, 8 bytes big endian, and the epoch nonce.
+/// `.None` is the ledger's `NeutralNonce`, which adds nothing. `mkInputVRF` in cardano-ledger.
+pub fn praos_input(slot: u64, epoch_nonce: Option<pallas.crypto.Hash32>) -> pallas.crypto.Hash32 {
+    let h = pallas.crypto.Hasher256.new()
+    h.input(be64(slot))
+    if epoch_nonce is .Some(nonce) { h.input(nonce.bytes) }
+    h.finalize()
+}
+
+/// The input of a TPraos proof: the Praos one, xored with Blake2b-256 of the number 0 (nonce) or 1
+/// (leader), 8 bytes big endian. `mkSeed` in cardano-ledger.
+pub fn tpraos_input(use: TPraosUse, slot: u64, epoch_nonce: Option<pallas.crypto.Hash32>) -> pallas.crypto.Hash32 {
+    let number: u64 = match use { .Nonce => 0, .Leader => 1 }
+    let constant = pallas.crypto.Hasher256.hash(be64(number))
+    let out = praos_input(slot, epoch_nonce)
+    for i in 0..32 { out.bytes[i] ^= constant.bytes[i] }
+    out
+}
+
+/// Checks a header's certified output: the proof verifies and `declared`, the output written next
+/// to it, is the one it proves. `verifyCertified` in cardano-base.
+pub fn Proof03.verify_certified(p: Proof03, pk: PublicKey, input: pallas.crypto.Hash32, declared: [u8]) -> Output fails { Error } {
+    let out = p.verify(pk, input.bytes)?
+    if !std.slice.eq(out.bytes, declared) { fail .VerificationFailed }
+    out
+}
+
+/// The Praos leader value: Blake2b-256 of "L" and the output, a big-endian integer out of 2^256.
+/// `vrfLeaderValue` in cardano-ledger. TPraos uses the 64 bytes of the leader proof as they are,
+/// an integer out of 2^512.
+pub fn Output.praos_leader_value(o: Output) -> pallas.crypto.Hash32 {
+    pallas.crypto.Hasher256.hash_tagged(o.bytes, 'L')
+}
+
+/// Blake2b-256 of "N" and the output, which `pallas.crypto.generate_rolling_nonce` takes for a
+/// Praos header, hashing it once more as `vrfNonceValue` in cardano-ledger does. For a TPraos header
+/// it takes the 64 bytes of the nonce proof.
+pub fn Output.praos_nonce_value(o: Output) -> pallas.crypto.Hash32 {
+    pallas.crypto.Hasher256.hash_tagged(o.bytes, 'N')
+}
+
+priv fn be64(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut out, 0, n)
+    out
+}
