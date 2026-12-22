@@ -2,7 +2,8 @@
 /// field elements. Variable time.
 namespace pallas.secp256k1
 
-/// z = 0 is the point at infinity.
+/// z = 0 is the point at infinity. Its x stays zero through `double` and `add`, so a missed
+/// infinity check would match r = 0 rather than pass unnoticed.
 @derive(Copy)
 priv struct Point {
     x: [u64; 4]
@@ -10,7 +11,7 @@ priv struct Point {
     z: [u64; 4]
 }
 
-priv const INFINITY: Point = Point { x: [1, 0, 0, 0], y: [1, 0, 0, 0], z: [0, 0, 0, 0] }
+priv const INFINITY: Point = Point { x: [0, 0, 0, 0], y: [0x00000001000003d1, 0, 0, 0], z: [0, 0, 0, 0] }
 
 /// The generator, not in Montgomery form.
 priv const GX: [u64; 4] = [

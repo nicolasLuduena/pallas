@@ -7,6 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
+cryptoxide = { version = "0.4.4", features = ["ripemd160"] }
 hex = "0.4"
 ripemd = "0.1"
 sha3 = "0.10"
