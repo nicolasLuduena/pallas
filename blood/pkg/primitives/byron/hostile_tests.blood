@@ -1,0 +1,119 @@
+/// Damaged and hostile input.
+namespace pallas.primitives.byron
+
+priv fn refuses<T: pallas.codec.Cbor>(input: [u8]) -> bool {
+    (try pallas.codec.decode<T>(input)).is_err()
+}
+
+/// Every proper prefix of `input` is refused, and so are items of every other type and headers that
+/// promise far more than follows.
+priv fn check_hostile<T: pallas.codec.Cbor>(input: [u8]) { check_hostile_but<T>(input, "none") }
+
+/// The same for a type that does take the item `takes`.
+priv fn check_hostile_but<T: pallas.codec.Cbor>(input: [u8], takes: str) {
+    assert is_exact<T>(input)
+    for n in 0..input.len() { assert refuses<T>(input[0..n]) }
+    for hex in ["00", "20", "40", "5fff", "60", "7fff", "80", "9fff", "a0", "bfff", "c000", "f4", "f6", "f7",
+        "f90000", "ff", "1c", "5bffffffffffffffff", "7bffffffffffffffff", "9bffffffffffffffff",
+        "bbffffffffffffffff", "9b7fffffffffffffff00", "bb7fffffffffffffff0000",
+        "d901029bffffffffffffffff", "d901029b7fffffffffffffff00"] {
+        assert refuses<T>(from_hex(hex)) == (hex != takes)
+    }
+}
+
+/// The golden value `name`.
+priv fn golden(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in hex_lines("byron_golden.txt")? {
+        let parts = line.split(" ")
+        if parts[0] == name { return from_hex(parts[1]) }
+    }
+    assert false
+    []
+}
+
+test "Byron transactions refuse truncated and foreign input" {
+    provide { std.sys.Host } {
+        check_hostile<TxPayload>(block_file("byron1.tx")?)
+        check_hostile<Tx>(golden("utxo/Tx")?)
+        check_hostile<TxIn>(golden("utxo/TxIn_Utxo")?)
+        check_hostile<TxOut>(golden("utxo/TxOut1")?)
+        check_hostile<Address>(golden("common/Address0")?)
+        check_hostile<Twit>(golden("utxo/TxInWitness_VKWitness")?)
+        check_hostile<Twit>(golden("utxo/TxInWitness_RedeemWitness")?)
+        check_hostile_but<ListOf<TxOut>>(golden("utxo/TxOutList")?, "9fff")
+        check_hostile_but<Witnesses>(golden("utxo/TxWitness")?, "80")
+        check_hostile<TxProof>(golden("utxo/TxProof")?)
+    }
+}
+
+test "Byron seed payloads refuse truncated and foreign input" {
+    provide { std.sys.Host } {
+        for name in ["CertificatesPayload", "CommitmentsPayload", "OpeningsPayload", "SharesPayload"] {
+            check_hostile<Ssc>(golden("ssc/SscPayload_$name")?)
+        }
+        for name in ["CertificatesProof", "CommitmentsProof", "OpeningsProof", "SharesProof"] {
+            check_hostile<SscProof>(golden("ssc/SscProof_$name")?)
+        }
+        check_hostile<SscCert>(golden("ssc/VssCertificate")?)
+    }
+}
+
+test "Byron updates and delegation refuse truncated and foreign input" {
+    provide { std.sys.Host } {
+        check_hostile<Up>(golden("update/Payload")?)
+        check_hostile<UpProp>(golden("update/Proposal")?)
+        check_hostile<UpVote>(golden("update/Vote")?)
+        check_hostile<BVerMod>(golden("update/ProtocolParametersUpdate")?)
+        check_hostile<UpData>(golden("update/InstallerHash")?)
+        check_hostile<SoftForkRule>(golden("update/SoftforkRule")?)
+        check_hostile<SoftwareVersion>(golden("update/SoftwareVersion")?)
+        check_hostile<BVer>(golden("update/ProtocolVersion")?)
+        check_hostile<TxFeePol>(golden("common/TxFeePolicy_Linear")?)
+        check_hostile<Dlg>(golden("delegation/Certificate")?)
+        check_hostile_but<DlgPayload>(golden("delegation/DlgPayload")?, "9fff")
+    }
+}
+
+test "Byron headers and blocks refuse truncated and foreign input" {
+    provide { std.sys.Host } {
+        check_hostile<BlockHead>(block_file("byron1.header")?)
+        check_hostile<BlockProof>(golden("block/Proof")?)
+        check_hostile<BlockSig>(golden("block/BlockSignature")?)
+        check_hostile<EbbHead>(golden("block/BoundaryBlockHeader")?)
+        check_hostile<EbbCons>(golden("block/BoundaryConsensusData")?)
+        check_hostile<SlotId>(golden("slotting/EpochAndSlotCount")?)
+        check_hostile<(u16, Block)>(block_file("byron1.block")?)
+        check_hostile<(u16, Block)>(block_file("byron4.block")?)
+    }
+}
+
+test "a truncated boundary block is refused" {
+    provide { std.sys.Host } {
+        let input = block_file("genesis.block")?
+        // All of the header, the first leaders and the tail; each prefix is read from its start.
+        for n in 0..400 { assert refuses<(u16, EbBlock)>(input[0..n]) }
+        for n in input.len() - 40..input.len() { assert refuses<(u16, EbBlock)>(input[0..n]) }
+    }
+}
+
+/// `count` levels of an array of one around a zero.
+priv fn nested(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push(0x81) }
+    out.push(0)
+    out
+}
+
+test "deep nesting is refused wherever it stands" {
+    // Byron types do not recurse, so nothing here can use up the stack; opaque strings are not read.
+    let deep = nested(100_000)
+    assert refuses<Tx>(deep)
+    assert refuses<Ssc>(deep)
+    assert refuses<Up>(deep)
+    assert refuses<(u16, Block)>(deep)
+    assert refuses<(u16, EbBlock)>(deep)
+    assert refuses<Attributes>(deep)
+    let attributes = from_hex("a100")
+    attributes.append_copy(deep)
+    assert refuses<Attributes>(attributes)
+}

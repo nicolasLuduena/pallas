@@ -1,0 +1,183 @@
+namespace pallas.primitives.byron
+
+priv const MAIN_BLOCKS: [str; 8] = [
+    "byron1.block", "byron2.block", "byron3.block", "byron4.block", "byron5.block", "byron6.block",
+    "byron7.block", "byron8.block",
+]
+
+priv fn main_block(name: str) -> (u16, Block) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pallas.codec.Error } {
+    pallas.codec.decode_full<(u16, Block)>(block_file(name)?)?
+}
+
+/// The hash of `[kind, header]`, which is a header's hash.
+priv fn header_hash(kind: u8, header: [u8]) -> str {
+    let h = pallas.crypto.Hasher256.new()
+    let prefix: [u8; 2] = [0x82, kind]
+    h.input(prefix)
+    h.input(header)
+    h.finalize().to_hex()
+}
+
+priv fn tx_id(tx: TxPayload) -> pallas.crypto.Hash32 {
+    pallas.crypto.Hasher256.hash(tx.transaction.raw_cbor())
+}
+
+test "main block isomorphic decoding encoding" {
+    provide { std.sys.Host } {
+        for name in MAIN_BLOCKS {
+            let input = block_file(name)?
+            let block = pallas.codec.decode_full<(u16, Block)>(input)?
+            assert block.0 == 1
+            assert pallas.codec.to_vec(block) == input
+        }
+    }
+}
+
+test "boundary block isomorphic decoding encoding" {
+    provide { std.sys.Host } {
+        let input = block_file("genesis.block")?
+        let block = pallas.codec.decode_full<(u16, EbBlock)>(input)?
+        assert block.0 == 0
+        assert pallas.codec.to_vec(block) == input
+        // One leader for each of the 21600 slots of epoch 0.
+        assert block.1.body.len() == 21600
+        for id in block.1.body { assert id.len() == 28 }
+    }
+}
+
+test "header isomorphic decoding encoding" {
+    provide { std.sys.Host } {
+        let input = block_file("byron1.header")?
+        assert pallas.codec.to_vec(pallas.codec.decode_full<BlockHead>(input)?) == input
+    }
+}
+
+test "transactions re-encode byte for byte" {
+    provide { std.sys.Host } {
+        for name in ["byron1.tx", "byron2.tx"] {
+            let input = block_file(name)?
+            assert pallas.codec.to_vec(pallas.codec.decode_full<TxPayload>(input)?) == input
+        }
+    }
+}
+
+test "values without their raw bytes re-encode byte for byte" {
+    provide { std.sys.Host } {
+        for name in MAIN_BLOCKS {
+            let input = block_file(name)?
+            let block = pallas.codec.decode_full<(u16, Block)>(input)?
+            block.1.header.clear_raw()
+            for tx in mut block.1.body.tx_payload {
+                tx.transaction.clear_raw()
+                tx.witness.clear_raw()
+            }
+            block.1.body.ssc_payload.clear_raw()
+            block.1.body.dlg_payload.clear_raw()
+            block.1.body.upd_payload.clear_raw()
+            assert pallas.codec.to_vec(block) == input
+        }
+        let input = block_file("genesis.block")?
+        let block = pallas.codec.decode_full<(u16, EbBlock)>(input)?
+        block.1.header.clear_raw()
+        assert pallas.codec.to_vec(block) == input
+    }
+}
+
+/// `vectors/byron_hashes.txt` comes from Rust Pallas. The hash of byron1.block is also the one its
+/// test `byron_transaction_hash_works` expects, and that of genesis.block is the first entry of
+/// ouroboros-consensus's `EBBs.hs`.
+test "block hashes and transaction ids match Rust Pallas" {
+    provide { std.sys.Host } {
+        let expected = hex_lines("byron_hashes.txt")?
+        let ours: Vec<str> = []
+        let genesis = pallas.codec.decode<(u16, EbBlock)>(block_file("genesis.block")?)?
+        ours.push("genesis.block ${header_hash(0, genesis.1.header.raw_cbor())}")
+        for name in MAIN_BLOCKS {
+            let block = main_block(name)?
+            let line = "$name ${header_hash(1, block.1.header.raw_cbor())}"
+            for tx in block.1.body.tx_payload { line.push(" ${tx_id(tx).to_hex()}") }
+            ours.push(move line)
+        }
+        for name in ["byron1.tx", "byron2.tx"] {
+            let tx = pallas.codec.decode<TxPayload>(block_file(name)?)?
+            ours.push("$name ${tx_id(tx).to_hex()}")
+        }
+        assert ours == expected
+        assert expected[1] == "byron1.block 5c196e7394ace0449ba5a51c919369699b13896e97432894b4f0354dce8670b6"
+        assert expected[0] == "genesis.block 89d9b5a5b8ddc8d7e5a6795e9774d97faf1efea59b2caf7eaf9f8c5b32059df4"
+    }
+}
+
+/// The root of the ledger's Merkle tree (`Cardano.Chain.Common.Merkle`) over the transactions of
+/// `txs[from..to]`, which must not be empty.
+priv fn merkle_root(txs: Vec<TxPayload>, from: u64, to: u64) -> pallas.crypto.Hash32 {
+    let h = pallas.crypto.Hasher256.new()
+    if to - from == 1 {
+        h.input(b"\x00")
+        h.input(txs[from].transaction.raw_cbor())
+        return h.finalize()
+    }
+    // The left side holds the largest power of two below the count.
+    let left: u64 = 1
+    while left * 2 < to - from { left *= 2 }
+    h.input(b"\x01")
+    h.input(merkle_root(txs, from, from + left).bytes)
+    h.input(merkle_root(txs, from + left, to).bytes)
+    h.finalize()
+}
+
+priv fn tx_proof(txs: Vec<TxPayload>) -> TxProof {
+    let root = if txs.is_empty() { pallas.crypto.Hasher256.hash("") } else { merkle_root(txs, 0, txs.len()) }
+    let witnesses = pallas.crypto.Hasher256.new()
+    witnesses.input(b"\x9f")
+    for tx in txs { witnesses.input(tx.witness.raw_cbor()) }
+    witnesses.input(b"\xff")
+    TxProof { number: txs.len().to_u32(), root, witnesses_hash: witnesses.finalize() }
+}
+
+/// Independent of Pallas: the slot leaders signed these proofs, so they only match when each payload
+/// starts and ends where the ledger says.
+test "header proofs match the bodies" {
+    provide { std.sys.Host } {
+        for name in MAIN_BLOCKS {
+            let block = main_block(name)?.1
+            let proof: view BlockProof = block.header.inner.body_proof
+            let body: view BlockBody = block.body
+            assert tx_proof(body.tx_payload) == proof.tx_proof
+            assert pallas.crypto.Hasher256.hash(body.dlg_payload.raw_cbor()) == proof.dlg_proof
+            assert pallas.crypto.Hasher256.hash(body.upd_payload.raw_cbor()) == proof.upd_proof
+        }
+        // `boundaryBodyProof`: the hash of the leader list.
+        let genesis = pallas.codec.decode<(u16, EbBlock)>(block_file("genesis.block")?)?.1
+        let e = cbor.Encoder.new()
+        put_list(mut e, genesis.body)
+        let leaders = pallas.crypto.Hasher256.hash(e.finish())
+        assert genesis.header.inner.body_proof.view_of() == leaders.bytes
+    }
+}
+
+test "a main block's fields" {
+    provide { std.sys.Host } {
+        let (_, block) = main_block("byron1.block")?
+        let head: view BlockHead = block.header.inner
+        assert head.protocol_magic == 764_824_073
+        assert head.extra_data.software_version.name == "cardano-sl"
+        assert head.consensus_data.signature is .DlgSig(_, _)
+        assert block.body.tx_payload.is_empty()
+
+        let tx = pallas.codec.decode<TxPayload>(block_file("byron1.tx")?)?
+        assert tx.transaction.inner.inputs.len() == 1
+        assert tx.transaction.inner.outputs.len() == 2
+        // The amounts as they stand in the file: `1b0000000172a84e40` and `1b00000003355d95ef`.
+        assert tx.transaction.inner.outputs[0].amount == 0x1_72a8_4e40
+        assert tx.transaction.inner.outputs[1].amount == 0x3_355d_95ef
+        let .Variant0(input) = tx.transaction.inner.inputs[0] else {
+            assert false
+            return
+        }
+        assert input.inner.index == 14
+        assert input.inner.tx_id.to_hex() == "da832fb5ef57df5b91817e9a7448d26e92552afb34f8ee5adb491b24bbe990d5"
+        assert tx.witness.inner.items.len() == 1
+        assert tx.witness.inner.items[0] is .PkWitness(_)
+    }
+}

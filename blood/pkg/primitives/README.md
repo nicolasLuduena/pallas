@@ -8,6 +8,11 @@ Types every era shares are in `pallas.primitives`; each era has its own namespac
 |---|---|
 | `framework.blood` | `ExUnits`, `ExUnitPrices`, `NetworkId`, `Nonce`, `PlutusScript`, `PoolMetadata`, `ProtocolVersion`, `Relay`, `StakeCredential`, `TransactionInput`, `VrfCert` |
 | `rational.blood` | `RationalNumber` |
+| `big_int.blood` | `BigInt`, `BoundedBytes` |
+| `byron/wire.blood` | Byron's `ByteVec` and `Attributes`, and the readers for its strict CBOR |
+| `byron/tx.blood`, `ssc.blood`, `update.blood`, `block.blood` | the Byron ledger types |
+
+`vectors/` is written by `oracle/primitives` from Rust Pallas and the ledger's golden files.
 
 `PORTING.md` maps every Rust item and test to its place here. `DEVIATIONS.md` lists where we follow
 the ledger and not Pallas.
@@ -34,3 +39,9 @@ Blood has no type aliases. Write the type on the right.
 Decoders accept what some protocol version accepted, and refuse only what no version did. Limits
 that changed over time, such as the length of a pool's URL, are left to the validator; the type's
 doc says so.
+
+## Byron
+
+`Block` and `EbBlock` are the second element of what is stored: `[1, block]` and `[0, boundary block]`,
+so decode `(u16, Block)`. A header's hash is over `[1, header]` or `[0, header]`, a transaction's id
+over `TxPayload.transaction.raw_cbor()`.

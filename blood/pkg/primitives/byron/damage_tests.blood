@@ -1,0 +1,117 @@
+/// Real Byron values with one byte changed: what we make of each against what Rust Pallas makes.
+namespace pallas.primitives.byron
+
+/// `!` when `input` is not one whole `T`, `=` when it re-encodes to itself, otherwise the start of
+/// the hash of its re-encoding; and why it was refused.
+priv fn outcome<T: pallas.codec.Cbor>(input: [u8]) -> (str, str) {
+    let result = try pallas.codec.decode_full<T>(input)
+    match result {
+        .Err(e) => ("!", e.msg.clone())
+        .Ok(x) => {
+            let again = pallas.codec.to_vec(x)
+            if std.slice.eq(again, input) { return ("=", "") }
+            let hash = pallas.crypto.Hasher256.hash(again).to_hex()
+            (hash[0..16].clone(), "")
+        }
+    }
+}
+
+priv fn outcome_of(sample: str, input: [u8]) -> (str, str) {
+    match sample {
+        "byron1.header" => outcome<BlockHead>(input)
+        "byron1.tx" | "byron2.tx" => outcome<TxPayload>(input)
+        "byron1.block" | "byron4.block" => outcome<(u16, Block)>(input)
+        "genesis.block" => outcome<(u16, EbBlock)>(input)
+        "block/BoundaryBlockHeader" => outcome<EbbHead>(input)
+        "delegation/Certificate" => outcome<Dlg>(input)
+        "update/Payload" => outcome<Up>(input)
+        "update/Vote" => outcome<UpVote>(input)
+        "ssc/SscProof_CertificatesProof" | "ssc/SscProof_SharesProof" => outcome<SscProof>(input)
+        _ => outcome<Ssc>(input)
+    }
+}
+
+test "damaged Byron values: every difference from Rust Pallas has a reason" {
+    provide { std.sys.Host } {
+        let samples: Map<str, Vec<u8>> = Map.new()
+        for line in hex_lines("byron_golden.txt")? {
+            let parts = line.split(" ")
+            samples.insert(parts[0].clone(), from_hex(parts[1]))
+        }
+        for name in ["byron1.header", "byron1.tx", "byron2.tx", "byron1.block", "byron4.block", "genesis.block"] {
+            samples.insert(name.clone(), block_file(name)?)
+        }
+        // What we refuse and Pallas reads, by our reason.
+        let stricter: Map<str, u64> = Map.new()
+        // What we read and Pallas refuses or writes back differently.
+        let wider: Vec<str> = []
+        let lines = hex_lines("byron_damage.txt")?
+        assert lines.len() == 8048
+        for line in lines {
+            let parts = line.split(" ")
+            let bytes = samples.get(parts[0])?
+            bytes[std.num.parse_u64(parts[1])?] = std.num.parse_u64(parts[2])?.to_u8()
+            let (ours, why) = outcome_of(parts[0], bytes)
+            if ours == parts[3] { continue }
+            if ours == "!" {
+                stricter.insert(why.clone(), (stricter.lookup(why) ?? 0) + 1)
+            } else {
+                // Whatever we read, we write back unchanged.
+                assert ours == "="
+                wider.push("${parts[0]} ${parts[1]} ${parts[2]}")
+            }
+        }
+        let reasons: Vec<(str, u64)> = [
+            // An array length, or an indefinite array where the node wants a definite one.
+            ("expected a definite array of 2", 20)
+            ("expected a definite array of 3", 5)
+            // Pallas's `EmptyMap` skips any item.
+            ("Fault.UnexpectedType { expected: Kind.Map, got: Kind.Array }", 5)
+            ("Fault.UnexpectedType { expected: Kind.Map, got: Kind.Negative }", 8)
+            ("Fault.UnexpectedType { expected: Kind.Map, got: Kind.Unsigned }", 1)
+            // Its `CborWrap` and `TagWrap` take any tag, and ignore what follows the wrapped item.
+            ("expected tag 24, found 31", 5)
+            ("expected tag 24, found 23", 2)
+            ("expected tag 24, found 152", 3)
+            ("expected tag 24, found 56", 1)
+            ("expected tag 24, found 25", 1)
+            ("expected tag 24, found 223", 1)
+            ("trailing bytes", 1)
+            // It checks no sizes, sums or order.
+            ("address checksum does not match", 240)
+            ("amount above the maximum of lovelace", 4)
+            ("expected 64 bytes", 2)
+            ("expected 32 bytes", 1)
+            ("system tags out of order", 1)
+        ]
+        for reason in reasons { assert stricter.lookup(reason.0) == .Some(reason.1) }
+        assert stricter.len() == reasons.len()
+        assert wider == [
+            // The CDDL's `[u8, encoded-cbor]` forms are tag 24 over bytes; Pallas reads bare bytes.
+            "byron1.tx 4 1", "byron1.tx 4 16", "byron2.tx 4 1", "byron2.tx 133 3"
+            // The tag of a seed set, which the node ignores and Pallas rewrites as 258.
+            "byron1.block 625 33", "byron1.block 625 129", "byron1.block 625 31", "byron1.block 625 2"
+            "byron1.block 625 0", "byron1.block 625 44", "byron1.block 626 34", "byron1.block 626 130"
+            "byron1.block 626 31", "byron1.block 626 3", "byron1.block 626 1", "byron1.block 626 219"
+            // Another input and another witness of the CDDL's open forms, then a seed set.
+            "byron4.block 656 1", "byron4.block 871 3"
+            "byron4.block 1014 33", "byron4.block 1014 2", "byron4.block 1014 0"
+            "byron4.block 1015 31", "byron4.block 1015 1"
+            // A boundary block's protocol magic is signed.
+            "block/BoundaryBlockHeader 1 32"
+            // Seed sets.
+            "ssc/SscPayload_CertificatesPayload 3 129", "ssc/SscPayload_CertificatesPayload 3 97"
+            "ssc/SscPayload_CertificatesPayload 4 31", "ssc/SscPayload_CertificatesPayload 4 1"
+            "ssc/SscPayload_CommitmentsPayload 13640 129"
+            "ssc/SscPayload_OpeningsPayload 71 212", "ssc/SscPayload_OpeningsPayload 72 34"
+            "ssc/SscPayload_OpeningsPayload 72 130", "ssc/SscPayload_OpeningsPayload 72 3"
+            "ssc/SscPayload_OpeningsPayload 72 1"
+            "ssc/SscPayload_SharesPayload 567 33", "ssc/SscPayload_SharesPayload 567 2"
+            "ssc/SscPayload_SharesPayload 568 130", "ssc/SscPayload_SharesPayload 568 163"
+            // An open fee policy, then coefficients beyond an `i64`.
+            "update/Payload 57 1"
+            "update/Payload 63 128", "update/Payload 63 255", "update/Payload 63 248"
+            "update/Payload 72 128", "update/Payload 72 255"
+        ]
+    }
+}

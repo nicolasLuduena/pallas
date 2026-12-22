@@ -1,0 +1,391 @@
+/// Main blocks and epoch boundary blocks. On disk and on the wire a block is `[1, main block]` or
+/// `[0, boundary block]`; the types here are the second element.
+namespace pallas.primitives.byron
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SlotId {
+    pub epoch: u64
+    /// Slot within the epoch. The node does not check it against the epoch's length.
+    pub slot: u64
+}
+
+impl pallas.codec.Cbor for SlotId {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.epoch)
+        e.u64(x.slot)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let epoch = d.u64(data)?
+        let slot = d.u64(data)?
+        SlotId { epoch, slot }
+    }
+}
+
+/// `[u64]`: the number of main blocks up to and including this one.
+priv fn difficulty(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { pallas.codec.Error } {
+    record(mut d, data, 1)?
+    d.u64(data)?
+}
+
+/// `[transaction count, Merkle root of the transactions, hash of the witnesses]`
+@derive(Copy, Eq, Show)
+pub struct TxProof {
+    pub number: u32
+    pub root: pallas.crypto.Hash32
+    pub witnesses_hash: pallas.crypto.Hash32
+}
+
+impl pallas.codec.Cbor for TxProof {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        put(mut e, x.number)
+        put(mut e, x.root)
+        put(mut e, x.witnesses_hash)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let number: u32 = next(mut d, data)?
+        let root = hash32(mut d, data)?
+        let witnesses_hash = hash32(mut d, data)?
+        TxProof { number, root, witnesses_hash }
+    }
+}
+
+/// The hashes that tie a header to its body.
+@derive(Eq, Show)
+pub struct BlockProof {
+    pub tx_proof: TxProof
+    pub ssc_proof: SscProof
+    pub dlg_proof: pallas.crypto.Hash32
+    pub upd_proof: pallas.crypto.Hash32
+}
+
+impl pallas.codec.Cbor for BlockProof {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.tx_proof)
+        put(mut e, x.ssc_proof)
+        put(mut e, x.dlg_proof)
+        put(mut e, x.upd_proof)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let tx_proof: TxProof = next(mut d, data)?
+        let ssc_proof: SscProof = next(mut d, data)?
+        let dlg_proof = hash32(mut d, data)?
+        let upd_proof = hash32(mut d, data)?
+        BlockProof { tx_proof, ssc_proof: move ssc_proof, dlg_proof, upd_proof }
+    }
+}
+
+/// The signature of a block by a slot leader or its delegate.
+@derive(Eq, Show)
+pub enum BlockSig {
+    /// `[0, signature]`. In the CDDL only: the node refuses it, and no block holds one.
+    Signature(ByteVec)
+    /// `[1, [lwdlg, signature]]`. In the CDDL only, like `Signature`.
+    LwdlgSig(Lwdlg, ByteVec)
+    /// `[2, [dlg, signature]]`
+    DlgSig(Dlg, ByteVec)
+}
+
+impl pallas.codec.Cbor for BlockSig {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        match x {
+            .Signature(signature) => {
+                e.u64(0)
+                put(mut e, signature)
+            }
+            .LwdlgSig(certificate, signature) => {
+                e.u64(1)
+                e.array(2)
+                put(mut e, certificate)
+                put(mut e, signature)
+            }
+            .DlgSig(certificate, signature) => {
+                e.u64(2)
+                e.array(2)
+                put(mut e, certificate)
+                put(mut e, signature)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        record(mut d, data, 2)?
+        let variant = d.u8(data)?
+        match variant {
+            0 => .Signature(signature(mut d, data)?)
+            1 => {
+                record(mut d, data, 2)?
+                let certificate: Lwdlg = next(mut d, data)?
+                .LwdlgSig(move certificate, signature(mut d, data)?)
+            }
+            2 => {
+                record(mut d, data, 2)?
+                let certificate: Dlg = next(mut d, data)?
+                .DlgSig(move certificate, signature(mut d, data)?)
+            }
+            _ => fail start.error("unknown variant $variant for a block signature")
+        }
+    }
+}
+
+/// `[slot, leader key, difficulty, signature]`
+@derive(Eq, Show)
+pub struct BlockCons {
+    pub slot: SlotId
+    /// The genesis key the block is made for.
+    pub leader: ByteVec
+    pub difficulty: u64
+    pub signature: BlockSig
+}
+
+impl pallas.codec.Cbor for BlockCons {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.slot)
+        put(mut e, x.leader)
+        e.array(1)
+        e.u64(x.difficulty)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let slot: SlotId = next(mut d, data)?
+        let leader = pub_key(mut d, data)?
+        let difficulty = difficulty(mut d, data)?
+        let signature: BlockSig = next(mut d, data)?
+        BlockCons { slot, leader: move leader, difficulty, signature: move signature }
+    }
+}
+
+/// `[block version, software version, attributes, extra proof]`. The attributes, always empty, are
+/// checked and not kept; the node takes any byte string as the proof.
+@derive(Eq, Show)
+pub struct BlockHeadEx {
+    pub block_version: BVer
+    pub software_version: SoftwareVersion
+    pub extra_proof: ByteVec
+}
+
+impl pallas.codec.Cbor for BlockHeadEx {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.block_version)
+        put(mut e, x.software_version)
+        e.map(0)
+        put(mut e, x.extra_proof)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let block_version: BVer = next(mut d, data)?
+        let software_version: SoftwareVersion = next(mut d, data)?
+        no_attributes(mut d, data)?
+        let extra_proof: ByteVec = next(mut d, data)?
+        BlockHeadEx { block_version, software_version: move software_version, extra_proof: move extra_proof }
+    }
+}
+
+/// The header of a main block. Its hash is over `[1, header]`.
+@derive(Eq, Show)
+pub struct BlockHead {
+    pub protocol_magic: u32
+    pub prev_block: pallas.crypto.Hash32
+    pub body_proof: BlockProof
+    pub consensus_data: BlockCons
+    pub extra_data: BlockHeadEx
+}
+
+impl pallas.codec.Cbor for BlockHead {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(5)
+        put(mut e, x.protocol_magic)
+        put(mut e, x.prev_block)
+        put(mut e, x.body_proof)
+        put(mut e, x.consensus_data)
+        put(mut e, x.extra_data)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 5)?
+        let protocol_magic: u32 = next(mut d, data)?
+        let prev_block = hash32(mut d, data)?
+        let body_proof: BlockProof = next(mut d, data)?
+        let consensus_data: BlockCons = next(mut d, data)?
+        let extra_data: BlockHeadEx = next(mut d, data)?
+        BlockHead {
+            protocol_magic
+            prev_block
+            body_proof: move body_proof
+            consensus_data: move consensus_data
+            extra_data: move extra_data
+        }
+    }
+}
+
+/// `[* dlg]`: the delegation certificates of a block.
+@derive(Eq, Show)
+pub struct DlgPayload {
+    pub items: Vec<Dlg>
+}
+
+impl pallas.codec.Cbor for DlgPayload {
+    fn encode(x: Self, mut e: cbor.Encoder) { put_list(mut e, x.items) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        DlgPayload { items: list(mut d, data)? }
+    }
+}
+
+/// The payloads a header's proofs are over keep their raw bytes: `dlg_proof` and `upd_proof` are
+/// their hashes.
+@derive(Eq, Show)
+pub struct BlockBody {
+    pub tx_payload: Vec<TxPayload>
+    pub ssc_payload: pallas.codec.KeepRaw<Ssc>
+    pub dlg_payload: pallas.codec.KeepRaw<DlgPayload>
+    pub upd_payload: pallas.codec.KeepRaw<Up>
+}
+
+impl pallas.codec.Cbor for BlockBody {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put_list(mut e, x.tx_payload)
+        put(mut e, x.ssc_payload)
+        put(mut e, x.dlg_payload)
+        put(mut e, x.upd_payload)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let tx_payload: Vec<TxPayload> = list(mut d, data)?
+        let ssc_payload: pallas.codec.KeepRaw<Ssc> = next(mut d, data)?
+        let dlg_payload: pallas.codec.KeepRaw<DlgPayload> = next(mut d, data)?
+        let upd_payload: pallas.codec.KeepRaw<Up> = next(mut d, data)?
+        BlockBody {
+            tx_payload: move tx_payload
+            ssc_payload: move ssc_payload
+            dlg_payload: move dlg_payload
+            upd_payload: move upd_payload
+        }
+    }
+}
+
+/// A main block. Its extra data, always `[{}]`, is checked and not kept.
+@derive(Eq, Show)
+pub struct Block {
+    pub header: pallas.codec.KeepRaw<BlockHead>
+    pub body: BlockBody
+}
+
+impl pallas.codec.Cbor for Block {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        put(mut e, x.header)
+        put(mut e, x.body)
+        e.array(1)
+        e.map(0)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let header: pallas.codec.KeepRaw<BlockHead> = next(mut d, data)?
+        let body: BlockBody = next(mut d, data)?
+        record(mut d, data, 1)?
+        no_attributes(mut d, data)?
+        Block { header: move header, body: move body }
+    }
+}
+
+/// `[epoch, difficulty]`
+@derive(Copy, Eq, Show)
+pub struct EbbCons {
+    pub epoch_id: u64
+    pub difficulty: u64
+}
+
+impl pallas.codec.Cbor for EbbCons {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.epoch_id)
+        e.array(1)
+        e.u64(x.difficulty)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let epoch_id = d.u64(data)?
+        let difficulty = difficulty(mut d, data)?
+        EbbCons { epoch_id, difficulty }
+    }
+}
+
+/// The header of an epoch boundary block. Its hash is over `[0, header]`.
+@derive(Eq, Show)
+pub struct EbbHead {
+    /// Signed 32 bits here, unsigned in `BlockHead`: so the node reads them.
+    pub protocol_magic: i32
+    pub prev_block: pallas.crypto.Hash32
+    /// The node takes any byte string.
+    pub body_proof: ByteVec
+    pub consensus_data: EbbCons
+    pub extra_data: Attributes
+}
+
+impl pallas.codec.Cbor for EbbHead {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(5)
+        e.i64(x.protocol_magic.to_i64())
+        put(mut e, x.prev_block)
+        put(mut e, x.body_proof)
+        put(mut e, x.consensus_data)
+        e.array(1)
+        put(mut e, x.extra_data)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 5)?
+        let start = d
+        let magic = d.i64(data)?
+        if magic < std.i32.MIN.to_i64() || magic > std.i32.MAX.to_i64() {
+            fail start.error("protocol magic out of range")
+        }
+        let prev_block = hash32(mut d, data)?
+        let body_proof: ByteVec = next(mut d, data)?
+        let consensus_data: EbbCons = next(mut d, data)?
+        record(mut d, data, 1)?
+        let extra_data: Attributes = next(mut d, data)?
+        EbbHead {
+            protocol_magic: magic.to_i32()
+            prev_block
+            body_proof: move body_proof
+            consensus_data
+            extra_data: move extra_data
+        }
+    }
+}
+
+/// An epoch boundary block: the slot leaders of an epoch, which the node no longer reads.
+@derive(Eq, Show)
+pub struct EbBlock {
+    pub header: pallas.codec.KeepRaw<EbbHead>
+    /// Stakeholder ids. The node takes byte strings of any length.
+    pub body: Vec<ByteVec>
+    pub extra: Attributes
+}
+
+impl pallas.codec.Cbor for EbBlock {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        put(mut e, x.header)
+        put_list(mut e, x.body)
+        e.array(1)
+        put(mut e, x.extra)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let header: pallas.codec.KeepRaw<EbbHead> = next(mut d, data)?
+        let body: Vec<ByteVec> = list(mut d, data)?
+        record(mut d, data, 1)?
+        let extra = loose_attributes(mut d, data)?
+        EbBlock { header: move header, body: move body, extra: move extra }
+    }
+}

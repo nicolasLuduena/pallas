@@ -1,0 +1,189 @@
+/// Byron ledger types.
+///
+/// Decoders here take what the node's Byron decoders take (`cardano-ledger-byron`, protocol version
+/// 1), which is far stricter than later eras: definite records of an exact size, strings of definite
+/// length, lists always indefinite, sequences and maps always definite. The node still reads the
+/// whole Byron chain with those decoders, so no block on it needs more. A field's list form is fixed,
+/// so lists are plain `Vec`s and nothing about them is lost.
+namespace pallas.primitives.byron
+
+/// A byte string of definite length: keys, signatures and other opaque values.
+@derive(Eq, Ord, Hash)
+pub struct ByteVec {
+    pub inner: Vec<u8>
+}
+
+pub fn ByteVec.of(data: [u8]) -> ByteVec { ByteVec { inner: std.slice.to_vec(data) } }
+pub fn ByteVec.len(b: ByteVec) -> u64 { b.inner.len() }
+pub fn ByteVec.view_of(b: ByteVec) -> [u8] { b.inner.view_of() }
+pub fn ByteVec.into_vec(move b: ByteVec) -> Vec<u8> { match move b { ByteVec { inner } => inner } }
+pub fn ByteVec.to_hex(b: ByteVec) -> str { std.enc.hex_str(b.inner) }
+
+/// Lowercase hex.
+impl std.Show for ByteVec {
+    fn show(x: Self, mut s: str) { s.push(x.to_hex()) }
+}
+
+impl pallas.codec.Cbor for ByteVec {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.inner) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        ByteVec.of(d.definite_bytes(data)?)
+    }
+}
+
+/// Reads the header of a record of `n` fields; the fields follow.
+priv fn record(mut d: pallas.codec.Decoder, data: [u8], n: u64) fails { pallas.codec.Error } {
+    let start = d
+    if d.array(data)? != .Some(n) { fail start.error("expected a definite array of $n") }
+}
+
+/// Reads the next field, or element, or key.
+priv fn next<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> T fails { pallas.codec.Error } {
+    T.decode(mut d, data)?
+}
+
+priv fn put<T: pallas.codec.Cbor>(mut e: cbor.Encoder, x: T) { T.encode(x, mut e) }
+
+/// A definite byte string of exactly `size` bytes.
+priv fn sized(mut d: pallas.codec.Decoder, data: [u8], size: u64) -> ByteVec fails { pallas.codec.Error } {
+    let start = d
+    let bytes = ByteVec.decode(mut d, data)?
+    if bytes.len() != size { fail start.error("expected $size bytes") }
+    bytes
+}
+
+/// An extended verification key: 32 bytes of key and 32 of chain code, under the shortest header
+/// (`decCBORXPub`).
+priv fn pub_key(mut d: pallas.codec.Decoder, data: [u8]) -> ByteVec fails { pallas.codec.Error } {
+    let start = d
+    let key = sized(mut d, data, 64)?
+    if d.at() - start.at() != 66 { fail start.error("key with a header longer than needed") }
+    key
+}
+
+priv fn signature(mut d: pallas.codec.Decoder, data: [u8]) -> ByteVec fails { pallas.codec.Error } {
+    sized(mut d, data, 64)?
+}
+
+priv fn hash32(mut d: pallas.codec.Decoder, data: [u8]) -> pallas.crypto.Hash32 fails { pallas.codec.Error } {
+    let start = d
+    pallas.crypto.Hash32.from_slice(d.definite_bytes(data)?) catch {
+        pallas.codec.Error { .. } => fail start.error("expected a hash of 32 bytes")
+    }
+}
+
+priv fn text(mut d: pallas.codec.Decoder, data: [u8]) -> str fails { pallas.codec.Error } {
+    if d.at() < data.len() && data[d.at()] == 0x7f { fail d.error("expected a text of definite length") }
+    d.text(data)?
+}
+
+/// `[* T]`, always indefinite (`decodeListWith`).
+priv fn list<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<T> fails { pallas.codec.Error } {
+    let start = d
+    if !(d.array(data)? is .None) { fail start.error("expected an indefinite array") }
+    let out: Vec<T> = []
+    while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
+    d.skip(data)?
+    out
+}
+
+priv fn put_list<T: pallas.codec.Cbor>(mut e: cbor.Encoder, xs: Vec<T>) {
+    e.begin_array()
+    for x in xs { T.encode(x, mut e) }
+    e.end_indef()
+}
+
+/// `[+ T]`, always indefinite (`decodeNonEmptyList`).
+priv fn non_empty_list<T: pallas.codec.Cbor>(
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> Vec<T> fails { pallas.codec.Error } {
+    let start = d
+    let xs: Vec<T> = list(mut d, data)?
+    if xs.is_empty() { fail start.error("expected a non-empty array") }
+    xs
+}
+
+/// `[* T]`, always definite (`decodeVector`, and `dropSet` after its tag).
+priv fn sequence<T: pallas.codec.Cbor>(
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> Vec<T> fails { pallas.codec.Error } {
+    let start = d
+    let .Some(n) = d.array(data)? else { fail start.error("expected a definite array") }
+    let out: Vec<T> = []
+    for _ in 0..n { out.push(T.decode(mut d, data)?) }
+    out
+}
+
+priv fn put_sequence<T: pallas.codec.Cbor>(mut e: cbor.Encoder, xs: Vec<T>) {
+    e.array(xs.len())
+    for x in xs { T.encode(x, mut e) }
+}
+
+/// The number of entries of a map, which is always definite.
+priv fn map_len(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { pallas.codec.Error } {
+    let start = d
+    let .Some(n) = d.map(data)? else { fail start.error("expected a definite map") }
+    n
+}
+
+/// Attributes that must be there and must be empty (`dropEmptyAttributes`).
+priv fn no_attributes(mut d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    let start = d
+    if map_len(mut d, data)? != 0 { fail start.error("expected empty attributes") }
+}
+
+/// Extension fields: opaque values under one-byte keys.
+///
+/// Epoch boundary blocks of test networks that start past epoch 0 carry `{255: "Genesis"}`.
+@derive(Eq, Show)
+pub struct Attributes {
+    pub entries: Vec<(u8, ByteVec)>
+}
+
+pub fn Attributes.empty() -> Attributes { Attributes { entries: [] } }
+
+/// The value under `key`.
+pub fn Attributes.get_view(x: Attributes, key: u8) -> Option<view ByteVec> from { x } {
+    for i in 0..x.entries.len() {
+        if x.entries[i].0 == key { return .Some(x.entries[i].1) }
+    }
+    .None
+}
+
+/// Attributes with keys in any order and possibly repeated (`dropAttributes`).
+priv fn loose_attributes(mut d: pallas.codec.Decoder, data: [u8]) -> Attributes fails { pallas.codec.Error } {
+    let n = map_len(mut d, data)?
+    let entries: Vec<(u8, ByteVec)> = []
+    for _ in 0..n {
+        let key = d.u8(data)?
+        let value = ByteVec.decode(mut d, data)?
+        entries.push((key, move value))
+    }
+    Attributes { entries: move entries }
+}
+
+impl pallas.codec.Cbor for Attributes {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(x.entries.len())
+        for entry in x.entries {
+            e.u64(entry.0.to_u64())
+            e.bytes(entry.1.inner)
+        }
+    }
+    /// Keys must ascend (`decodeMapSkel`).
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let x = loose_attributes(mut d, data)?
+        for i in 1..x.entries.len() {
+            if x.entries[i - 1].0 >= x.entries[i].0 { fail start.error("attribute keys out of order") }
+        }
+        x
+    }
+}
+
+/// `#6.24(bytes)`: an encoded item nobody here can read.
+pub fn encoded_cbor(data: [u8]) -> pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24> {
+    pallas.codec.TagWrap { inner: ByteVec.of(data) }
+}

@@ -4,7 +4,7 @@ Ledger paths are relative to `libs/` in `cardano-ledger` at `03f4706`, with `cor
 `cardano-ledger-core/src/Cardano/Ledger/` and `binary/` for
 `cardano-ledger-binary/src/Cardano/Ledger/Binary/`.
 
-None of the ledger rules below depends on the protocol version, so they hold for old blocks too.
+No ledger rule listed here depends on the protocol version, so they hold for old blocks too.
 
 ## Following the ledger
 
@@ -19,6 +19,42 @@ None of the ledger rules below depends on the protocol version, so they hold for
 | `Relay` port | 32 bits | 16 bits, `core/BaseTypes.hs:700` `Port` | `u16` | "a relay refuses ports, addresses and variants the ledger refuses" |
 | `Relay` addresses | any length | 4 and 16 bytes, `binary/Decoding/DecCBOR.hs:245` | as the ledger | same |
 | `Nonce` | `[0, hash]` and `[1]` are read | refused, `core/BaseTypes.hs:580` | refused | "a nonce is neutral or a hash" |
+
+## Byron
+
+The node reads every Byron block, on any network, with the decoders of `cardano-ledger-byron` at
+protocol version 1, so we take what they take. `byron.cddl` says less. Paths are relative to
+`eras/byron/ledger/impl/src/Cardano/Chain/`; `binary/` is as above. Tests are in
+`byron/rules_tests.blood`, and `byron/damage_tests.blood` accounts for every difference from Rust
+Pallas over 8048 damaged values.
+
+| Item | Pallas | Node | Test |
+|---|---|---|---|
+| Records | any length form; extra elements skipped | definite and exact, `binary/Decoding/Decoder.hs:1357` `enforceSize` | "records are definite and exact" |
+| Lists: inputs, outputs, transactions, certificates, votes, leaders, shares | either form | indefinite, `Decoder.hs:550` `decodeListWith`, `binary/Decoding/Drop.hs` `dropList` | "transactions hold inputs and outputs in indefinite arrays", "votes and certificates are indefinite arrays" |
+| Witness lists | either form | definite, `Decoder.hs:1126` `decodeVector` | "witnesses are a definite array of keys and signatures of fixed sizes" |
+| Maps | either form, any order | definite and ascending, `Decoder.hs:722` `decodeMapSkel`; seed maps in any order, `Drop.hs` `dropMap` | "attributes are bytes under ascending one-byte keys", "an update proposal has no attributes and sorted systems" |
+| Hashes and text | either form | definite, `Decoder.hs:354`, `:1551` | "strings are definite", "hashes have 32 bytes" |
+| Inputs and outputs | may be empty | not empty, `Decoder.hs:541` `decodeNonEmptyList` | "transactions hold inputs and outputs in indefinite arrays" |
+| `Attributes` | any item, skipped, written back as `{}` | a map of bytes under one-byte keys, `Common/Attributes.hs:213`; empty in main blocks, their headers and proposals, `:241` `dropEmptyAttributes` | "attributes are bytes under ascending one-byte keys", "the extra data of main blocks is empty" |
+| Boundary blocks' attributes | lost when re-encoded | `{255: "Genesis"}` marks a chain that starts late, `Block/Boundary.hs:61`; order is free in the body, `:81` | "a boundary block keeps extra attributes in any order" |
+| Address checksum | not checked | must match, `Common/CBOR.hs:125` `decodeCrcProtected` | "an address must match its checksum" |
+| `TxOut.amount` | any `u64` | at most 45e15, `Common/Lovelace.hs:107` | "amounts stop at the lovelace there is" |
+| `TxIn` index | 32 bits | 16 bits, `UTxO/Tx.hs:143` | "an input points at a 16-bit index inside tag 24" |
+| Keys and signatures | any length | 64 bytes, redeem keys 32, `eras/byron/crypto/src/Cardano/Crypto/Signing/`; the length of an extended key in its shortest form, `VerificationKey.hs:97` | "witnesses are a definite array of keys and signatures of fixed sizes" |
+| Sizes and durations of `BVerMod`, `TxSizeLinear` | `u64`, `i64` | integers of any size, `Update/ProtocolParametersUpdate.hs:35`, `Common/TxSizeLinear.hs`: here `BigInt` | "parameter updates hold naturals of any size, and portions up to one" |
+| Portions | any `u64` | at most 1e15, `Common/LovelacePortion.hs:78` | same |
+| Tag of a seed set | any, written back as 258 | any, `Drop.hs` `dropSet`: kept here | "seed sets keep any tag, and their lists have one form" |
+| `EbbHead.protocol_magic` | `u32` | signed 32 bits, `Block/Header.hs:617` `dropInt32` | "a boundary block's protocol magic is signed" |
+| Fields the node drops: leader ids, `extra_proof`, the boundary `body_proof`, seed hashes, three of the four `UpData` hashes | hashes | byte strings of any length, `Drop.hs:28` `dropBytes`: here `ByteVec` | "a boundary block keeps extra attributes in any order", "an update proposal has no attributes and sorted systems" |
+| `TxIn.Other`, `Twit.Other`, `TxFeePol.Other` | bare bytes | refused; the CDDL has `encoded-cbor`, tag 24 over bytes, which is what we read | "forms only the CDDL has are read and kept" |
+
+Read but refused by the node, because the CDDL and Pallas have them: the `Other` forms above,
+`Twit.ScriptWitness` (`UTxO/TxWitness.hs:118`), `BlockSig.Signature` and `BlockSig.LwdlgSig`
+(`Block/Header.hs:691`). A validator must refuse them.
+
+Not checked here: what is inside an address (`pallas_addresses` reads it), and that the fee
+coefficients round to a valid amount (`Common/TxSizeLinear.hs`).
 
 ## Lenient like Pallas
 
@@ -35,3 +71,8 @@ None of the ledger rules below depends on the protocol version, so they hold for
 - `Nonce` is an enum. Rust has a variant tag beside an optional hash, which can disagree.
 - `VrfCert` names its fields `output` and `proof`.
 - Serde impls are not ported.
+- Byron: tuples are structs with named fields (`SlotId`, `BVer`, `TxProof`, `SscComm`, ...), lists are
+  plain `Vec`s since each has one form, `ZeroOrOneArray<T>` is `Option<T>`, `[u64]` difficulties are
+  `u64`, and attributes that must be empty are checked and not kept.
+- Byron: `BlockBody.ssc_payload`, `dlg_payload` and `upd_payload` are `KeepRaw`, because the header
+  proofs are hashes of their bytes.

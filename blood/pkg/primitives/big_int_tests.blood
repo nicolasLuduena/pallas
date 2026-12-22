@@ -1,0 +1,92 @@
+namespace pallas.primitives
+
+priv fn big_u(hex: str) -> BigInt { .BigUInt(BoundedBytes.of(from_hex(hex))) }
+priv fn big_n(hex: str) -> BigInt { .BigNInt(BoundedBytes.of(from_hex(hex))) }
+
+test "bounded bytes chunk at 64 bytes" {
+    let a = "aa".repeat(64)
+    let b = "bb".repeat(64)
+    // plutus-core's `encodeBs`: definite up to 64 bytes, chunks of 64 above.
+    check_exact<BoundedBytes>("5840$a")
+    check_exact<BoundedBytes>("5f5840${a}41bbff")
+    check_exact<BoundedBytes>("5f5840${a}5840${b}ff")
+    check_exact<BoundedBytes>("5f5840${a}5840${b}41ccff")
+    assert pallas.codec.to_vec(BoundedBytes.of(from_hex("${a}bb"))) == from_hex("5f5840${a}41bbff")
+    // Other chunkings are read and written in that form.
+    assert reencode<BoundedBytes>(from_hex("5f41aa40ff"))? == "41aa"
+    assert reencode<BoundedBytes>(from_hex("5f40ff"))? == "40"
+    assert reencode<BoundedBytes>(from_hex("5841${a}bb"))? == "5f5840${a}41bbff"
+    assert reencode<BoundedBytes>(from_hex("5f5820${a[0..64]}5821${a[0..64]}bbff"))? == "5f5840${a}41bbff"
+    check_refuses_other_types<BoundedBytes>(["40", "5fff"])
+    // A chunk of text, and a nested indefinite string.
+    assert refuses<BoundedBytes>(from_hex("5f6161ff"))
+    assert refuses<BoundedBytes>(from_hex("5f5f40ffff"))
+}
+
+test "big integers keep the form they were written in" {
+    for hex in ["00", "17", "1bffffffffffffffff", "20", "3bffffffffffffffff", "c240", "c24100", "c2420001",
+        "c249010000000000000000", "c340", "c349010000000000000000"] {
+        check_exact<BigInt>(hex)
+    }
+    let long = "c25f5840${"01".repeat(64)}4101ff"
+    check_exact<BigInt>(long)
+    check_refuses_other_types<BigInt>(["00", "20"])
+    for hex in ["c140", "c440", "c200", "c26161", "d81e820102"] { assert refuses<BigInt>(from_hex(hex)) }
+}
+
+test "big integers convert when they fit" {
+    assert BigInt.from_u64(std.u64.MAX).to_u64() == .Some(std.u64.MAX)
+    assert BigInt.from_i64(-5).to_i64() == .Some(-5)
+    assert BigInt.from_i64(-5).to_u64() == .None
+    assert big_u("").to_u64() == .Some(0)
+    assert big_u("0000000000000000000102").to_u64() == .Some(258)
+    assert big_u("ffffffffffffffff").to_u64() == .Some(std.u64.MAX)
+    assert big_u("010000000000000000").to_u64() == .None
+    assert big_u("ffffffffffffffff").to_i64() == .None
+    // Tag 3 over n is -1 - n (RFC 8949, 3.4.3).
+    assert big_n("").to_i64() == .Some(-1)
+    assert big_n("04").to_i64() == .Some(-5)
+    assert big_n("7fffffffffffffff").to_i64() == .Some(std.i64.MIN)
+    assert big_n("8000000000000000").to_i64() == .None
+    assert big_n("04").to_u64() == .None
+}
+
+test "big integers show their value" {
+    assert std.text.show(BigInt.from_i64(-42)) == "-42"
+    assert std.text.show(big_u("002a")) == "42"
+    assert std.text.show(big_n("29")) == "-42"
+    assert std.text.show(big_u("010000000000000000")) == "0x010000000000000000"
+    assert std.text.show(big_n("010000000000000000")) == "-1 - 0x010000000000000000"
+}
+
+test "big integers order by value whatever their form" {
+    // Ascending; entries on one line are equal.
+    let ranks: Vec<Vec<BigInt>> = [
+        [big_n("020000000000000000")]
+        [big_n("010000000000000000")]
+        [big_n("ffffffffffffffff"), pallas.codec.decode<BigInt>(from_hex("3bffffffffffffffff"))?]
+        [big_n("0eff"), BigInt.from_i64(-3840)]
+        [BigInt.from_i64(-42), big_n("29"), big_n("0029")]
+        [BigInt.from_i64(-2), big_n("01")]
+        [BigInt.from_i64(-1), big_n("00"), big_n("")]
+        [BigInt.from_u64(0), big_u("00"), big_u("")]
+        [BigInt.from_u64(1), big_u("000001")]
+        [BigInt.from_u64(14), big_u("0e")]
+        [BigInt.from_u64(42), big_u("2a")]
+        [big_u("0eff"), BigInt.from_u64(3839)]
+        [big_u("ffffffffffffffff"), BigInt.from_u64(std.u64.MAX)]
+        [big_u("010000000000000000")]
+        [big_u("010000000000000001")]
+        [big_u("020000000000000000")]
+    ]
+    for i in 0..ranks.len() {
+        for j in 0..ranks.len() {
+            for a in ranks[i] {
+                for b in ranks[j] {
+                    assert std.Ord.cmp(a, b) == i.cmp(j)
+                    assert (a == b) == (i == j)
+                }
+            }
+        }
+    }
+}

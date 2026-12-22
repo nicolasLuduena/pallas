@@ -44,7 +44,40 @@
 | test `a_credential_with_extra_elements_reads_to_the_end_of_its_array` | reversed, as the ledger refuses it: same test |
 | test `a_credential_without_its_hash_or_with_an_unknown_index_is_refused` | "a credential without its hash or with an unknown index is refused" |
 
+## `src/byron/model.rs`
+
+All in `byron/`: `wire.blood`, `tx.blood`, `ssc.blood`, `update.blood`, `block.blood`.
+
+| Rust | State |
+|---|---|
+| `Blake2b256`, `TxId`, `BlockId`, `UpdId`, `ByronHash` | `pallas.crypto.Hash32` |
+| `Blake2b224`, `AddressId`, `StakeholderId` | `ByteVec`: the node drops these fields without checking their size |
+| `PubKey`, `Signature`, `VssPubKey`, `VssSec`, `VssDec` | `ByteVec` |
+| `EpochId` | `u64` |
+| `SlotId`, `Address`, `TxOut`, `TxIn`, `Tx`, `Twit`, `Ssc`, `SscProof`, `Dlg`, `Lwdlg`, `TxFeePol`, `BVerMod`, `UpProp`, `UpVote`, `Up`, `BlockSig`, `BlockCons`, `BlockHeadEx`, `BlockProof`, `BlockHead`, `TxPayload`, `BlockBody`, `EbbCons`, `EbbHead`, `Block`, `EbBlock` | ported |
+| `UpProp.from` | ported as `from_key`: `from` is a keyword |
+| `Attributes` | replaced: keeps its entries |
+| `(TxId, u32)` in `TxIn` | `OutputRef` |
+| `(PubKey, Signature)` in `Twit` | `KeySignature`, `RedeemSignature` |
+| `ValidatorScript`, `RedeemerScript` | `Script`, in `ScriptPair` |
+| `TxProof`, `BVer`, `UpData`, `SscComm`, `SscCert`, `VssProof` | ported as structs; `Commitment` is the middle of `SscComm` |
+| `VssEnc` | `Shares` |
+| `SscComms`, `SscCerts` | `SscSet<SscComm>`, `SscSet<SscCert>` |
+| `SscOpens`, `SscShares` | `SscMap<ByteVec, ByteVec>`, `SscMap<ByteVec, SscMap<ByteVec, Shares>>` |
+| `DlgSig`, `LwdlgSig` | the payloads of `BlockSig.DlgSig` and `.LwdlgSig` |
+| `(String, u32)` | `SoftwareVersion` |
+| `Difficulty` | `u64` |
+| `Witnesses` | ported as a struct |
+| `MintedTxPayload`, `MintedBlockBody`, `MintedBlock`, `MintedEbBlock` | not ported: deprecated aliases |
+
+| Rust test | Here |
+|---|---|
+| `boundary_block_isomorphic_decoding_encoding` | "boundary block isomorphic decoding encoding" |
+| `main_block_isomorphic_decoding_encoding` | "main block isomorphic decoding encoding" |
+| `header_isomorphic_decoding_encoding` | "header isomorphic decoding encoding" |
+| `byron_transaction_hash_works` (`pallas-traverse/src/hashes.rs`) | "block hashes and transaction ids match Rust Pallas" |
+
 ## Not started
 
-`src/plutus_data.rs`, `src/metadatum.rs`, `src/native_script.rs`, `src/byron/`,
+`src/plutus_data.rs`, `src/metadatum.rs`, `src/native_script.rs`,
 `tests/decode_depth_cap.rs`, `tests/deep_drop.rs`, and the later eras.

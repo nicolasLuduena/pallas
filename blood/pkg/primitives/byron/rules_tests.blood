@@ -1,0 +1,217 @@
+/// One test for each rule the node applies when it decodes Byron values, and each value the CDDL
+/// allows beyond them. `DEVIATIONS.md` gives the ledger source of each.
+namespace pallas.primitives.byron
+
+priv fn message<T: pallas.codec.Cbor>(input: [u8]) -> str {
+    let result = try pallas.codec.decode_full<T>(input)
+    match result { .Ok(_) => "decoded", .Err(e) => e.msg.clone() }
+}
+
+priv fn check<T: pallas.codec.Cbor>(hex: str, expected: str) {
+    let got = message<T>(from_hex(hex))
+    if got != expected { dbg((hex.clone(), got.clone(), expected.clone())) }
+    assert got == expected
+    if expected == "decoded" { assert is_exact<T>(from_hex(hex)) }
+}
+
+test "records are definite and exact" {
+    check<SlotId>("820102", "decoded")
+    check<SlotId>("9f0102ff", "expected a definite array of 2")
+    check<SlotId>("8101", "expected a definite array of 2")
+    check<SlotId>("83010203", "expected a definite array of 2")
+    check<EbbCons>("82018102", "decoded")
+    check<EbbCons>("82019f02ff", "expected a definite array of 1")
+    check<EbbCons>("8201820203", "expected a definite array of 1")
+    check<BVer>("83010203", "decoded")
+    check<BVer>("8319ffff19ffff18ff", "decoded")
+    check<BVer>("831a000100000203", "integer out of range")
+    check<BVer>("831901001a0001000003", "integer out of range")
+    check<BVer>("830102190100", "integer out of range")
+}
+
+test "strings are definite" {
+    check<ByteVec>("4101", "decoded")
+    assert refuses<ByteVec>(from_hex("5f4101ff"))
+    check<SoftwareVersion>("8261611affffffff", "decoded")
+    check<SoftwareVersion>("827f6161ff01", "expected a text of definite length")
+    check<SoftwareVersion>("8261611b0000000100000000", "integer out of range")
+}
+
+test "hashes have 32 bytes" {
+    let hash = "ab".repeat(32)
+    check<TxProof>("83015820${hash}5820$hash", "decoded")
+    check<TxProof>("8301581f${hash[2..]}5820$hash", "expected a hash of 32 bytes")
+    check<TxProof>("83015820${hash}5821${hash}ab", "expected a hash of 32 bytes")
+    assert refuses<TxProof>(from_hex("83015f5820${hash}ff5820$hash"))
+}
+
+test "attributes are bytes under ascending one-byte keys" {
+    check<Attributes>("a0", "decoded")
+    check<Attributes>("a118ff4747656e65736973", "decoded")
+    check<Attributes>("a200410118ff40", "decoded")
+    check<Attributes>("a202400140", "attribute keys out of order")
+    check<Attributes>("a201400140", "attribute keys out of order")
+    check<Attributes>("a119010040", "integer out of range")
+    check<Attributes>("bfff", "expected a definite map")
+    assert refuses<Attributes>(from_hex("a10000"))
+    assert refuses<Attributes>(from_hex("a1005f40ff"))
+    let genesis = pallas.codec.decode<Attributes>(from_hex("a200410118ff4747656e65736973"))?
+    let .Some(value) = genesis.get_view(255) else {
+        assert false
+        return
+    }
+    assert value.view_of() == std.bytes.of_str("Genesis")
+    assert genesis.get_view(1) is .None
+}
+
+test "a boundary block keeps extra attributes in any order" {
+    let hash = "ab".repeat(32)
+    let head = "85015820${hash}41008200810081a118ff4747656e65736973"
+    check<EbbHead>(head, "decoded")
+    check<EbBlock>("83${head}9f4100ff81a202400140", "decoded")
+    check<EbBlock>("83${head}9f4100ff81a201400140", "decoded")
+    // The header's must ascend.
+    check<EbbHead>("85015820${hash}41008200810081a202400140", "attribute keys out of order")
+    // The leader list is indefinite, the extra data one attributes map.
+    check<EbBlock>("83${head}81410081a0", "expected an indefinite array")
+    check<EbBlock>("83${head}9fff80", "expected a definite array of 1")
+    check<EbBlock>("83${head}9fff9fa0ff", "expected a definite array of 1")
+}
+
+test "a boundary block's protocol magic is signed" {
+    let hash = "ab".repeat(32)
+    let tail = "5820${hash}41008200810081a0"
+    check<EbbHead>("851a7fffffff$tail", "decoded")
+    check<EbbHead>("851a80000000$tail", "protocol magic out of range")
+    check<EbbHead>("853a7fffffff$tail", "decoded")
+    check<EbbHead>("853a80000000$tail", "protocol magic out of range")
+}
+
+test "an address must match its checksum" {
+    // CRC-32 (IEEE) of "123456789" is cbf43926, the check value of the algorithm's catalogue entry.
+    check<Address>("82d818493132333435363738391acbf43926", "decoded")
+    check<Address>("82d818493132333435363738391acbf43927", "address checksum does not match")
+    check<Address>("82d817493132333435363738391acbf43926", "expected tag 24, found 23")
+    assert Address.of("123456789").crc == 0xcbf4_3926
+}
+
+test "amounts stop at the lovelace there is" {
+    let address = "82d818493132333435363738391acbf43926"
+    check<TxOut>("82${address}1b009fdf42f6e48000", "decoded")
+    check<TxOut>("82${address}1b009fdf42f6e48001", "amount above the maximum of lovelace")
+    assert MAX_LOVELACE == 0x9f_df42_f6e4_8000
+}
+
+test "an input points at a 16-bit index inside tag 24" {
+    let id = "5820${"ab".repeat(32)}"
+    check<TxIn>("8200d818582482${id}00", "decoded")
+    check<TxIn>("8200d818582682${id}19ffff", "decoded")
+    check<TxIn>("8200d818582882${id}1a00010000", "integer out of range")
+    check<TxIn>("8200d818582582${id}0000", "trailing bytes")
+    check<TxIn>("8200d81758248200", "expected tag 24, found 23")
+    assert refuses<TxIn>(from_hex("820082${id}00"))
+}
+
+test "transactions hold inputs and outputs in indefinite arrays" {
+    let input = "8200d8185824825820${"ab".repeat(32)}00"
+    let output = "8282d818493132333435363738391acbf4392601"
+    check<Tx>("839f${input}ff9f${output}ffa0", "decoded")
+    check<Tx>("8381${input}9f${output}ffa0", "expected an indefinite array")
+    check<Tx>("839f${input}ff81${output}a0", "expected an indefinite array")
+    check<Tx>("839fff9f${output}ffa0", "expected a non-empty array")
+    check<Tx>("839f${input}ff9fffa0", "expected a non-empty array")
+}
+
+test "witnesses are a definite array of keys and signatures of fixed sizes" {
+    let bytes = "ab".repeat(64)
+    let key = "5840$bytes"
+    check<Witnesses>("80", "decoded")
+    check<Witnesses>("9fff", "expected a definite array")
+    check<Twit>("8200d818588582${key}$key", "decoded")
+    check<Twit>("8200d818588482583f${bytes[2..]}$key", "expected 64 bytes")
+    check<Twit>("8200d818588482${key}583f${bytes[2..]}", "expected 64 bytes")
+    // The key's length must be written in its shortest form, the signature's need not.
+    check<Twit>("8200d818588682590040${bytes}$key", "key with a header longer than needed")
+    assert !refuses<Twit>(from_hex("8200d818588682${key}590040$bytes"))
+    let redeem = "5820${bytes[0..64]}"
+    check<Twit>("8202d818586582${redeem}$key", "decoded")
+    check<Twit>("8202d818588582${key}$key", "expected 32 bytes")
+}
+
+test "forms only the CDDL has are read and kept" {
+    check<TxIn>("8201d8184100", "decoded")
+    assert refuses<TxIn>(from_hex("820141ff"))
+    check<Twit>("8201d8184982820141aa820241bb", "decoded")
+    check<Twit>("8203d8184100", "decoded")
+    check<TxFeePol>("8201d8184100", "decoded")
+    let signature = "5840${"cd".repeat(64)}"
+    let key = "5840${"ab".repeat(64)}"
+    check<BlockSig>("8200$signature", "decoded")
+    check<BlockSig>("82018284820102${key}${key}${signature}$signature", "decoded")
+    check<BlockSig>("8203$signature", "unknown variant 3 for a block signature")
+}
+
+test "seed sets keep any tag, and their lists have one form" {
+    check<SscSet<SscCert>>("d9010280", "decoded")
+    check<SscSet<SscCert>>("d8ff80", "decoded")
+    check<SscSet<SscCert>>("d901029fff", "expected a definite array")
+    check<Shares>("9f41aaff", "decoded")
+    check<Shares>("8141aa", "expected an indefinite array")
+    // Map keys in any order, and repeated.
+    check<SscMap<ByteVec, ByteVec>>("a341024041014041014100", "decoded")
+    check<SscMap<ByteVec, ByteVec>>("bfff", "expected a definite map")
+    check<Ssc>("8203d9010280", "decoded")
+    check<Ssc>("8303d9010280d9010280", "expected a definite array of 2")
+    check<Ssc>("8201a0", "expected a definite array of 3")
+    check<Ssc>("8304a0d9010280", "unknown variant 4 for a seed payload")
+    check<SscProof>("82034100", "decoded")
+    check<SscProof>("830441004100", "unknown variant 4 for a seed proof")
+}
+
+test "parameter updates hold naturals of any size, and portions up to one" {
+    let none = "80".repeat(13)
+    let absent = "8e80$none"
+    check<BVerMod>(absent, "decoded")
+    // The slot duration, second of the fourteen, as a small and a big integer.
+    check<BVerMod>("8e8081194e20${none[0..24]}", "decoded")
+    check<BVerMod>("8e8081c249010000000000000000${none[0..24]}", "decoded")
+    check<BVerMod>("8e808120${none[0..24]}", "expected a natural number")
+    check<BVerMod>("8e8081c34101${none[0..24]}", "expected a natural number")
+    check<BVerMod>("8e80820102${none[0..24]}", "expected a definite array of zero or one element")
+    check<BVerMod>("8e809f01ff${none[0..24]}", "expected a definite array of zero or one element")
+    // The MPC threshold, seventh.
+    check<BVerMod>("8e808080808080811b00038d7ea4c68000${none[0..14]}", "decoded")
+    check<BVerMod>("8e808080808080811b00038d7ea4c68001${none[0..14]}", "portion above 1e15")
+    check<SoftForkRule>("8300001b00038d7ea4c68001", "portion above 1e15")
+    assert PORTION_DENOMINATOR == 0x3_8d7e_a4c6_8000
+}
+
+test "an update proposal has no attributes and sorted systems" {
+    let key = "5840${"ab".repeat(64)}"
+    let hash = "5820${"cd".repeat(32)}"
+    let installer = "844100${hash}40${hash}"
+    let head = "87830000008e${"80".repeat(14)}82616101"
+    check<UpProp>("${head}a26161${installer}6162${installer}a0${key}$key", "decoded")
+    check<UpProp>("${head}a26162${installer}6161${installer}a0${key}$key", "system tags out of order")
+    check<UpProp>("${head}a26161${installer}6161${installer}a0${key}$key", "system tags out of order")
+    check<UpProp>("${head}a0a10040${key}$key", "expected empty attributes")
+    check<UpData>("8441005821${"cd".repeat(33)}4040", "expected a hash of 32 bytes")
+}
+
+test "votes and certificates are indefinite arrays" {
+    check<Up>("82809fff", "decoded")
+    check<Up>("828080", "expected an indefinite array")
+    check<DlgPayload>("9fff", "decoded")
+    check<DlgPayload>("80", "expected an indefinite array")
+}
+
+test "the extra data of main blocks is empty" {
+    provide { std.sys.Host } {
+        let hex = std.enc.hex_str(block_file("byron1.block")?)
+        assert hex.ends_with("81a0")
+        let body: view str = hex[0..hex.len() - 4]
+        check<(u16, Block)>("${body}81a10040", "expected empty attributes")
+        check<(u16, Block)>("${body}80", "expected a definite array of 1")
+        check<(u16, Block)>("${body}9fa0ff", "expected a definite array of 1")
+    }
+}

@@ -316,7 +316,7 @@ fn byron_hashes(test_data: &Path) -> String {
 fn byron_golden(ledger: &Path) -> String {
     let root = ledger.join("eras/byron/ledger/impl/golden/cbor");
     let mut lines = Vec::new();
-    for dir in ["block", "common", "delegation", "ssc", "update", "utxo"] {
+    for dir in ["block", "common", "delegation", "slotting", "ssc", "update", "utxo"] {
         for entry in fs::read_dir(root.join(dir)).unwrap() {
             let path = entry.unwrap().path();
             let text = fs::read_to_string(&path).unwrap();
@@ -335,29 +335,75 @@ fn byron_golden(ledger: &Path) -> String {
     lines.concat()
 }
 
-/// Whether Pallas's Byron types read each golden file, and the re-encoding if it differs.
-fn report_golden(golden: &str) {
-    fn check<T: for<'b> Decode<'b, ()> + Encode<()>>(name: &str, bytes: &[u8]) {
-        let line = codec_line::<T>(bytes);
-        let (input, output) = line.trim().split_once(' ').unwrap();
-        eprintln!("{name}: {}", if output == "!" { "refused" } else if input == output { "same" } else { "differs" });
-    }
-    for line in golden.lines() {
-        let (name, hex) = line.split_once(' ').unwrap();
-        let bytes = hex::decode(hex).unwrap();
-        match name {
-            n if n.starts_with("ssc/SscPayload") => check::<byron::Ssc>(n, &bytes),
-            n if n.starts_with("ssc/SscProof") => check::<byron::SscProof>(n, &bytes),
-            "ssc/VssCertificate" => check::<byron::SscCert>(name, &bytes),
-            "update/Payload" => check::<byron::Up>(name, &bytes),
-            "update/Vote" => check::<byron::UpVote>(name, &bytes),
-            "utxo/Tx" => check::<byron::Tx>(name, &bytes),
-            "block/Header" => check::<byron::BlockHead>(name, &bytes),
-            "block/BoundaryBlockHeader" => check::<byron::EbbHead>(name, &bytes),
-            "common/TxFeePolicy_Linear" => check::<byron::TxFeePol>(name, &bytes),
-            _ => {}
+/// A function that says what Pallas makes of bytes read as `$t`: `!` when it does not read all of
+/// them, `=` when they re-encode to themselves, and otherwise the start of the hash of the
+/// re-encoding. A macro because some of the types borrow from the input.
+macro_rules! outcome {
+    ($t:ty) => {
+        |bytes: &[u8]| -> String {
+            let mut d = minicbor::Decoder::new(bytes);
+            match d.decode::<$t>() {
+                Ok(value) if d.position() == bytes.len() => {
+                    let again = minicbor::to_vec(&value).unwrap();
+                    if again == bytes { "=".into() } else { hex::encode(&Hasher::<256>::hash(&again)[..8]) }
+                }
+                _ => "!".into(),
+            }
+        }
+    };
+}
+
+/// `<sample> <offset> <new byte> <outcome>` for damage to single bytes of a real value, aimed at
+/// item headers: the next types, lengths and length forms. Samples above `cap` lines are thinned.
+fn damage(r: &mut Rng, outcome: fn(&[u8]) -> String, name: &str, sample: &[u8], cap: u64) -> String {
+    assert_eq!(outcome(sample), "=", "{name}");
+    let mut text = String::new();
+    let total = sample.len() as u64 * 6;
+    for (at, &old) in sample.iter().enumerate() {
+        for new in [old ^ 0x20, old ^ 0x80, old | 0x1f, old.wrapping_add(1), old.wrapping_sub(1), r.next() as u8] {
+            let keep = total <= cap || r.below(total) < cap;
+            if new == old || !keep {
+                continue;
+            }
+            let mut bytes = sample.to_vec();
+            bytes[at] = new;
+            // Most damage falls inside opaque strings and changes nothing: one in eight is enough.
+            let result = outcome(&bytes);
+            if result != "=" || total < 1000 || r.one_in(8) {
+                writeln!(text, "{name} {at} {new} {result}").unwrap();
+            }
         }
     }
+    text
+}
+
+/// Damage to one sample of each Byron payload; the names are those of the golden file or `test_data`.
+fn byron_damage(golden: &str, test_data: &Path) -> String {
+    let mut r = Rng(0xB1011);
+    let find = |name: &str| {
+        let line = golden.lines().find(|x| x.split(' ').next() == Some(name)).unwrap();
+        hex::decode(line.split(' ').nth(1).unwrap()).unwrap()
+    };
+    let read = |name: &str| hex::decode(fs::read_to_string(test_data.join(name)).unwrap().trim()).unwrap();
+    [
+        damage(&mut r, outcome!(byron::BlockHead), "byron1.header", &read("byron1.header"), 4000),
+        damage(&mut r, outcome!(byron::TxPayload), "byron1.tx", &read("byron1.tx"), 4000),
+        damage(&mut r, outcome!(byron::TxPayload), "byron2.tx", &read("byron2.tx"), 4000),
+        damage(&mut r, outcome!((u16, byron::Block)), "byron1.block", &read("byron1.block"), 4000),
+        damage(&mut r, outcome!((u16, byron::Block)), "byron4.block", &read("byron4.block"), 4000),
+        damage(&mut r, outcome!((u16, byron::EbBlock)), "genesis.block", &read("genesis.block"), 400),
+        damage(&mut r, outcome!(byron::EbbHead), "block/BoundaryBlockHeader", &find("block/BoundaryBlockHeader"), 4000),
+        damage(&mut r, outcome!(byron::Ssc), "ssc/SscPayload_CertificatesPayload", &find("ssc/SscPayload_CertificatesPayload"), 2000),
+        damage(&mut r, outcome!(byron::Ssc), "ssc/SscPayload_CommitmentsPayload", &find("ssc/SscPayload_CommitmentsPayload"), 4000),
+        damage(&mut r, outcome!(byron::Ssc), "ssc/SscPayload_OpeningsPayload", &find("ssc/SscPayload_OpeningsPayload"), 2000),
+        damage(&mut r, outcome!(byron::Ssc), "ssc/SscPayload_SharesPayload", &find("ssc/SscPayload_SharesPayload"), 2000),
+        damage(&mut r, outcome!(byron::SscProof), "ssc/SscProof_CertificatesProof", &find("ssc/SscProof_CertificatesProof"), 2000),
+        damage(&mut r, outcome!(byron::SscProof), "ssc/SscProof_SharesProof", &find("ssc/SscProof_SharesProof"), 2000),
+        damage(&mut r, outcome!(byron::Dlg), "delegation/Certificate", &find("delegation/Certificate"), 2000),
+        damage(&mut r, outcome!(byron::Up), "update/Payload", &find("update/Payload"), 7000),
+        damage(&mut r, outcome!(byron::UpVote), "update/Vote", &find("update/Vote"), 2000),
+    ]
+    .concat()
 }
 
 fn main() {
@@ -381,5 +427,5 @@ fn main() {
     save("byron_hashes.txt", &byron_hashes(Path::new("../../../test_data")));
     let golden = byron_golden(Path::new(&ledger));
     save("byron_golden.txt", &golden);
-    report_golden(&golden);
+    save("byron_damage.txt", &byron_damage(&golden, Path::new("../../../test_data")));
 }

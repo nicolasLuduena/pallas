@@ -1,0 +1,297 @@
+namespace pallas.primitives.byron
+
+/// An address and the CRC-32 that protects it. The payload is the encoded
+/// `[address root, attributes, type]`, which `pallas_addresses` reads.
+@derive(Eq, Ord, Show)
+pub struct Address {
+    pub payload: pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>
+    pub crc: u32
+}
+
+/// An address over `payload`, with its checksum.
+pub fn Address.of(payload: [u8]) -> Address {
+    Address { payload: encoded_cbor(payload), crc: std.hash.crc32(payload) }
+}
+
+impl pallas.codec.Cbor for Address {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.payload)
+        put(mut e, x.crc)
+    }
+    /// The checksum must match (`decodeCrcProtected`).
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let payload: pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24> = next(mut d, data)?
+        let start = d
+        let crc: u32 = next(mut d, data)?
+        if crc != std.hash.crc32(payload.inner.inner) { fail start.error("address checksum does not match") }
+        Address { payload: move payload, crc }
+    }
+}
+
+/// All the lovelace there can be.
+pub const MAX_LOVELACE: u64 = 45_000_000_000_000_000
+
+@derive(Eq, Show)
+pub struct TxOut {
+    pub address: Address
+    pub amount: u64
+}
+
+impl pallas.codec.Cbor for TxOut {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.address)
+        e.u64(x.amount)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let address: Address = next(mut d, data)?
+        let start = d
+        let amount = d.u64(data)?
+        if amount > MAX_LOVELACE { fail start.error("amount above the maximum of lovelace") }
+        TxOut { address: move address, amount }
+    }
+}
+
+/// An output of an earlier transaction: `[txid, index]`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct OutputRef {
+    pub tx_id: pallas.crypto.Hash32
+    pub index: u16
+}
+
+impl pallas.codec.Cbor for OutputRef {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.tx_id)
+        put(mut e, x.index)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let tx_id = hash32(mut d, data)?
+        let index: u16 = next(mut d, data)?
+        OutputRef { tx_id, index }
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub enum TxIn {
+    /// `[0, #6.24(bytes .cbor [txid, index])]`
+    Variant0(pallas.codec.CborWrap<OutputRef>)
+    /// `[1..255, encoded-cbor]`. In the CDDL only: the node refuses it, and no block holds one.
+    Other(u8, pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>)
+}
+
+impl pallas.codec.Cbor for TxIn {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        match x {
+            .Variant0(output) => {
+                e.u64(0)
+                put(mut e, output)
+            }
+            .Other(variant, raw) => {
+                put(mut e, variant)
+                put(mut e, raw)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        match d.u8(data)? {
+            0 => .Variant0(next<pallas.codec.CborWrap<OutputRef>>(mut d, data)?)
+            variant => .Other(variant, next<pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>>(mut d, data)?)
+        }
+    }
+}
+
+/// `[[+ txin], [+ txout], attributes]`
+@derive(Eq, Show)
+pub struct Tx {
+    pub inputs: Vec<TxIn>
+    pub outputs: Vec<TxOut>
+    pub attributes: Attributes
+}
+
+impl pallas.codec.Cbor for Tx {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        put_list(mut e, x.inputs)
+        put_list(mut e, x.outputs)
+        put(mut e, x.attributes)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let inputs: Vec<TxIn> = non_empty_list(mut d, data)?
+        let outputs: Vec<TxOut> = non_empty_list(mut d, data)?
+        let attributes: Attributes = next(mut d, data)?
+        Tx { inputs: move inputs, outputs: move outputs, attributes: move attributes }
+    }
+}
+
+/// `[pubkey, signature]`, with a 64-byte extended key.
+@derive(Eq, Show)
+pub struct KeySignature {
+    pub key: ByteVec
+    pub signature: ByteVec
+}
+
+impl pallas.codec.Cbor for KeySignature {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.key)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let key = pub_key(mut d, data)?
+        let signature = signature(mut d, data)?
+        KeySignature { key: move key, signature: move signature }
+    }
+}
+
+/// `[redeem key, signature]`, with a plain 32-byte Ed25519 key.
+@derive(Eq, Show)
+pub struct RedeemSignature {
+    pub key: ByteVec
+    pub signature: ByteVec
+}
+
+impl pallas.codec.Cbor for RedeemSignature {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.key)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let key = sized(mut d, data, 32)?
+        let signature = sized(mut d, data, 64)?
+        RedeemSignature { key: move key, signature: move signature }
+    }
+}
+
+/// `[u16, bytes]`: a script of a language version.
+@derive(Eq, Show)
+pub struct Script {
+    pub version: u16
+    pub script: ByteVec
+}
+
+impl pallas.codec.Cbor for Script {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.version)
+        put(mut e, x.script)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let version: u16 = next(mut d, data)?
+        let script: ByteVec = next(mut d, data)?
+        Script { version, script: move script }
+    }
+}
+
+/// `[validator, redeemer]`
+@derive(Eq, Show)
+pub struct ScriptPair {
+    pub validator: Script
+    pub redeemer: Script
+}
+
+impl pallas.codec.Cbor for ScriptPair {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.validator)
+        put(mut e, x.redeemer)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let validator: Script = next(mut d, data)?
+        let redeemer: Script = next(mut d, data)?
+        ScriptPair { validator: move validator, redeemer: move redeemer }
+    }
+}
+
+/// The witness of one input.
+@derive(Eq, Show)
+pub enum Twit {
+    /// `[0, #6.24(bytes .cbor [pubkey, signature])]`
+    PkWitness(pallas.codec.CborWrap<KeySignature>)
+    /// `[1, #6.24(bytes .cbor [[u16, bytes], [u16, bytes]])]`. In the CDDL only: the node refuses it,
+    /// and no block holds one.
+    ScriptWitness(pallas.codec.CborWrap<ScriptPair>)
+    /// `[2, #6.24(bytes .cbor [redeem key, signature])]`
+    RedeemWitness(pallas.codec.CborWrap<RedeemSignature>)
+    /// `[3..255, encoded-cbor]`. In the CDDL only, like `ScriptWitness`.
+    Other(u8, pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>)
+}
+
+impl pallas.codec.Cbor for Twit {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        match x {
+            .PkWitness(witness) => {
+                e.u64(0)
+                put(mut e, witness)
+            }
+            .ScriptWitness(witness) => {
+                e.u64(1)
+                put(mut e, witness)
+            }
+            .RedeemWitness(witness) => {
+                e.u64(2)
+                put(mut e, witness)
+            }
+            .Other(variant, raw) => {
+                put(mut e, variant)
+                put(mut e, raw)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        match d.u8(data)? {
+            0 => .PkWitness(next<pallas.codec.CborWrap<KeySignature>>(mut d, data)?)
+            1 => .ScriptWitness(next<pallas.codec.CborWrap<ScriptPair>>(mut d, data)?)
+            2 => .RedeemWitness(next<pallas.codec.CborWrap<RedeemSignature>>(mut d, data)?)
+            variant => .Other(variant, next<pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>>(mut d, data)?)
+        }
+    }
+}
+
+/// `[* twit]`, one per input.
+@derive(Eq, Show)
+pub struct Witnesses {
+    pub items: Vec<Twit>
+}
+
+impl pallas.codec.Cbor for Witnesses {
+    fn encode(x: Self, mut e: cbor.Encoder) { put_sequence(mut e, x.items) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        Witnesses { items: sequence(mut d, data)? }
+    }
+}
+
+/// A transaction with its witnesses. The transaction id is the hash of `transaction`'s raw bytes.
+@derive(Eq, Show)
+pub struct TxPayload {
+    pub transaction: pallas.codec.KeepRaw<Tx>
+    pub witness: pallas.codec.KeepRaw<Witnesses>
+}
+
+impl pallas.codec.Cbor for TxPayload {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.transaction)
+        put(mut e, x.witness)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let transaction: pallas.codec.KeepRaw<Tx> = next(mut d, data)?
+        let witness: pallas.codec.KeepRaw<Witnesses> = next(mut d, data)?
+        TxPayload { transaction: move transaction, witness: move witness }
+    }
+}

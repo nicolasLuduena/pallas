@@ -1,0 +1,286 @@
+/// Shared seed computation. The node checks the shape of these values and then drops them, so every
+/// key, share, proof and hash is an opaque byte string.
+namespace pallas.primitives.byron
+
+/// `#6.258([* T])`. The node reads any tag here (`dropSet`), so the one written is kept.
+@derive(Eq, Show)
+pub struct SscSet<T> {
+    pub items: Vec<T>
+    pub tag: u64 = 258
+}
+
+impl<T: pallas.codec.Cbor> pallas.codec.Cbor for SscSet<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.tag(x.tag)
+        put_sequence(mut e, x.items)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let tag = d.tag(data)?
+        SscSet { items: sequence(mut d, data)?, tag }
+    }
+}
+
+/// `{* K => V}` in wire order; the node allows keys in any order and repeated (`dropMap`).
+@derive(Eq, Show)
+pub struct SscMap<K, V> {
+    pub entries: Vec<(K, V)>
+}
+
+impl<K: pallas.codec.Cbor, V: pallas.codec.Cbor> pallas.codec.Cbor for SscMap<K, V> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(x.entries.len())
+        for entry in x.entries {
+            K.encode(entry.0, mut e)
+            V.encode(entry.1, mut e)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let n = map_len(mut d, data)?
+        let entries: Vec<(K, V)> = []
+        for _ in 0..n {
+            let key = K.decode(mut d, data)?
+            let value = V.decode(mut d, data)?
+            entries.push((move key, move value))
+        }
+        SscMap { entries: move entries }
+    }
+}
+
+/// `[* bytes]`: the encrypted shares for one participant, or its decrypted ones.
+@derive(Eq, Show)
+pub struct Shares {
+    pub items: Vec<ByteVec>
+}
+
+impl pallas.codec.Cbor for Shares {
+    fn encode(x: Self, mut e: cbor.Encoder) { put_list(mut e, x.items) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        Shares { items: list(mut d, data)? }
+    }
+}
+
+/// `[bytes, bytes, bytes, [* bytes]]`
+@derive(Eq, Show)
+pub struct VssProof {
+    pub extra_gen: ByteVec
+    pub proof: ByteVec
+    pub parallel_proofs: ByteVec
+    pub commitments: Vec<ByteVec>
+}
+
+impl pallas.codec.Cbor for VssProof {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.extra_gen)
+        put(mut e, x.proof)
+        put(mut e, x.parallel_proofs)
+        put_list(mut e, x.commitments)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let extra_gen: ByteVec = next(mut d, data)?
+        let proof: ByteVec = next(mut d, data)?
+        let parallel_proofs: ByteVec = next(mut d, data)?
+        let commitments: Vec<ByteVec> = list(mut d, data)?
+        VssProof {
+            extra_gen: move extra_gen
+            proof: move proof
+            parallel_proofs: move parallel_proofs
+            commitments: move commitments
+        }
+    }
+}
+
+/// `[{* vsspubkey => vssenc}, vssproof]`
+@derive(Eq, Show)
+pub struct Commitment {
+    pub shares: SscMap<ByteVec, Shares>
+    pub proof: VssProof
+}
+
+impl pallas.codec.Cbor for Commitment {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.shares)
+        put(mut e, x.proof)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let shares: SscMap<ByteVec, Shares> = next(mut d, data)?
+        let proof: VssProof = next(mut d, data)?
+        Commitment { shares: move shares, proof: move proof }
+    }
+}
+
+/// `[pubkey, commitment, signature]`
+@derive(Eq, Show)
+pub struct SscComm {
+    pub key: ByteVec
+    pub commitment: Commitment
+    pub signature: ByteVec
+}
+
+impl pallas.codec.Cbor for SscComm {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        put(mut e, x.key)
+        put(mut e, x.commitment)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let key: ByteVec = next(mut d, data)?
+        let commitment: Commitment = next(mut d, data)?
+        let signature: ByteVec = next(mut d, data)?
+        SscComm { key: move key, commitment: move commitment, signature: move signature }
+    }
+}
+
+/// `[vsspubkey, epoch, signature, pubkey]`. `byron.cddl` puts the epoch third; the node and the chain
+/// have it second (`dropVssCertificate`).
+@derive(Eq, Show)
+pub struct SscCert {
+    pub vss_key: ByteVec
+    pub epoch: u64
+    pub signature: ByteVec
+    pub key: ByteVec
+}
+
+impl pallas.codec.Cbor for SscCert {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.vss_key)
+        e.u64(x.epoch)
+        put(mut e, x.signature)
+        put(mut e, x.key)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let vss_key: ByteVec = next(mut d, data)?
+        let epoch = d.u64(data)?
+        let signature: ByteVec = next(mut d, data)?
+        let key: ByteVec = next(mut d, data)?
+        SscCert { vss_key: move vss_key, epoch, signature: move signature, key: move key }
+    }
+}
+
+/// The seed payload of a block, by phase of the epoch.
+@derive(Eq, Show)
+pub enum Ssc {
+    /// Commitments and certificates.
+    Variant0(SscSet<SscComm>, SscSet<SscCert>)
+    /// Openings by stakeholder, and certificates.
+    Variant1(SscMap<ByteVec, ByteVec>, SscSet<SscCert>)
+    /// Shares by stakeholder and sender, and certificates.
+    Variant2(SscMap<ByteVec, SscMap<ByteVec, Shares>>, SscSet<SscCert>)
+    /// Certificates only.
+    Variant3(SscSet<SscCert>)
+}
+
+impl pallas.codec.Cbor for Ssc {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Variant0(commitments, certs) => {
+                e.array(3)
+                e.u64(0)
+                put(mut e, commitments)
+                put(mut e, certs)
+            }
+            .Variant1(openings, certs) => {
+                e.array(3)
+                e.u64(1)
+                put(mut e, openings)
+                put(mut e, certs)
+            }
+            .Variant2(shares, certs) => {
+                e.array(3)
+                e.u64(2)
+                put(mut e, shares)
+                put(mut e, certs)
+            }
+            .Variant3(certs) => {
+                e.array(2)
+                e.u64(3)
+                put(mut e, certs)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let variant = sum_header(mut d, data)?
+        match variant {
+            0 => {
+                let commitments: SscSet<SscComm> = next(mut d, data)?
+                let certs: SscSet<SscCert> = next(mut d, data)?
+                .Variant0(move commitments, move certs)
+            }
+            1 => {
+                let openings: SscMap<ByteVec, ByteVec> = next(mut d, data)?
+                let certs: SscSet<SscCert> = next(mut d, data)?
+                .Variant1(move openings, move certs)
+            }
+            2 => {
+                let shares: SscMap<ByteVec, SscMap<ByteVec, Shares>> = next(mut d, data)?
+                let certs: SscSet<SscCert> = next(mut d, data)?
+                .Variant2(move shares, move certs)
+            }
+            3 => .Variant3(next<SscSet<SscCert>>(mut d, data)?)
+            _ => fail start.error("unknown variant $variant for a seed payload")
+        }
+    }
+}
+
+/// The variant of an `Ssc` or `SscProof`, whose array holds two elements for variant 3 and three for
+/// the others.
+priv fn sum_header(mut d: pallas.codec.Decoder, data: [u8]) -> u8 fails { pallas.codec.Error } {
+    let start = d
+    let len = d.array(data)?
+    let variant = d.u8(data)?
+    let expected: u64 = if variant == 3 { 2 } else { 3 }
+    if len != .Some(expected) { fail start.error("expected a definite array of $expected") }
+    variant
+}
+
+/// The hashes that stand for an `Ssc` in a header.
+@derive(Eq, Show)
+pub enum SscProof {
+    Variant0(ByteVec, ByteVec)
+    Variant1(ByteVec, ByteVec)
+    Variant2(ByteVec, ByteVec)
+    Variant3(ByteVec)
+}
+
+impl pallas.codec.Cbor for SscProof {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Variant0(a, b) => put_proof(mut e, 0, a, b)
+            .Variant1(a, b) => put_proof(mut e, 1, a, b)
+            .Variant2(a, b) => put_proof(mut e, 2, a, b)
+            .Variant3(a) => {
+                e.array(2)
+                e.u64(3)
+                put(mut e, a)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let variant = sum_header(mut d, data)?
+        if variant > 3 { fail start.error("unknown variant $variant for a seed proof") }
+        let a: ByteVec = next(mut d, data)?
+        if variant == 3 { return .Variant3(move a) }
+        let b: ByteVec = next(mut d, data)?
+        match variant {
+            0 => .Variant0(move a, move b)
+            1 => .Variant1(move a, move b)
+            _ => .Variant2(move a, move b)
+        }
+    }
+}
+
+priv fn put_proof(mut e: cbor.Encoder, variant: u64, a: ByteVec, b: ByteVec) {
+    e.array(3)
+    e.u64(variant)
+    put(mut e, a)
+    put(mut e, b)
+}

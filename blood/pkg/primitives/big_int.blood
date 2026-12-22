@@ -1,0 +1,164 @@
+namespace pallas.primitives
+
+/// A byte string of Plutus data. Written as plutus-core writes it: definite up to 64 bytes, and
+/// above that indefinite, in chunks of 64.
+///
+/// Decoding takes either form with chunks of any size. plutus-core refuses a chunk above 64 bytes:
+/// see `check_plutus_data_limits`.
+@derive(Eq, Ord, Hash)
+pub struct BoundedBytes {
+    pub inner: Vec<u8>
+}
+
+priv const CHUNK_SIZE: u64 = 64
+
+pub fn BoundedBytes.of(data: [u8]) -> BoundedBytes { BoundedBytes { inner: std.slice.to_vec(data) } }
+pub fn BoundedBytes.len(b: BoundedBytes) -> u64 { b.inner.len() }
+pub fn BoundedBytes.is_empty(b: BoundedBytes) -> bool { b.inner.is_empty() }
+pub fn BoundedBytes.view_of(b: BoundedBytes) -> [u8] { b.inner.view_of() }
+pub fn BoundedBytes.into_vec(move b: BoundedBytes) -> Vec<u8> {
+    match move b { BoundedBytes { inner } => inner }
+}
+pub fn BoundedBytes.to_hex(b: BoundedBytes) -> str { std.enc.hex_str(b.inner) }
+pub fn BoundedBytes.from_hex(s: str) -> BoundedBytes fails { Malformed } {
+    BoundedBytes { inner: std.enc.hex_decode_vec(s)? }
+}
+
+/// Lowercase hex.
+impl std.Show for BoundedBytes {
+    fn show(x: Self, mut s: str) { s.push(x.to_hex()) }
+}
+
+impl pallas.codec.Cbor for BoundedBytes {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        let data = x.view_of()
+        if data.len() <= CHUNK_SIZE {
+            e.bytes(data)
+            return
+        }
+        e.begin_bytes()
+        let from: u64 = 0
+        while from < data.len() {
+            let to = std.num.min(from + CHUNK_SIZE, data.len())
+            e.bytes(data[from..to])
+            from = to
+        }
+        e.end_indef()
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        BoundedBytes { inner: d.bytes(data)? }
+    }
+}
+
+/// An integer of any size, in the form it was written:
+/// `int / #6.2(bounded_bytes) / #6.3(bounded_bytes)`.
+///
+/// Equality and order go by value, as in Haskell.
+pub enum BigInt {
+    Int(pallas.codec.Int)
+    /// The value `n`, big-endian.
+    BigUInt(BoundedBytes)
+    /// The value `-1 - n`, with `n` big-endian.
+    BigNInt(BoundedBytes)
+}
+
+pub fn BigInt.from_u64(n: u64) -> BigInt { .Int(pallas.codec.Int.from_u64(n)) }
+pub fn BigInt.from_i64(n: i64) -> BigInt { .Int(pallas.codec.Int.from_i64(n)) }
+
+/// Whether the value is below zero.
+pub fn BigInt.is_negative(x: BigInt) -> bool {
+    match x {
+        .Int(i) => i.negative
+        .BigUInt(_) => false
+        .BigNInt(_) => true
+    }
+}
+
+/// The value as `n`, or `-1 - n` when negative; `.None` when `n` needs more than 64 bits.
+pub fn BigInt.to_int(x: BigInt) -> Option<pallas.codec.Int> {
+    if x is .Int(i) { return .Some(i) }
+    let bytes = x.magnitude()
+    if bytes.len() > 8 { return .None }
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    .Some(pallas.codec.Int { negative: x.is_negative(), n })
+}
+
+/// `.None` when out of range.
+pub fn BigInt.to_u64(x: BigInt) -> Option<u64> {
+    match x.to_int() { .Some(i) => i.to_u64(), .None => .None }
+}
+
+/// `.None` when out of range.
+pub fn BigInt.to_i64(x: BigInt) -> Option<i64> {
+    match x.to_int() { .Some(i) => i.to_i64(), .None => .None }
+}
+
+/// `n` of the wire form, big-endian without leading zeros.
+priv fn BigInt.magnitude(x: BigInt) -> Vec<u8> {
+    let bytes: Vec<u8> = match x {
+        .Int(i) => {
+            let out: Vec<u8> = []
+            for k in 0..8 { out.push((i.n >> (56 - 8 * k)).to_u8()) }
+            out
+        }
+        .BigUInt(b) => b.inner.clone()
+        .BigNInt(b) => b.inner.clone()
+    }
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    std.slice.to_vec(bytes.view_of()[zeros..])
+}
+
+impl std.Ord for BigInt {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let negative = a.is_negative()
+        if negative != b.is_negative() { return if negative { .Less } else { .Greater } }
+        let x = a.magnitude()
+        let y = b.magnitude()
+        let by_size = if x.len() == y.len() { x.cmp(y) } else { x.len().cmp(y.len()) }
+        if negative { by_size.reverse() } else { by_size }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Eq for BigInt {
+    fn eq(a: Self, b: Self) -> bool { std.Ord.cmp(a, b) is .Equal }
+}
+
+/// Decimal when `n` fits 64 bits, otherwise the wire form in hex.
+impl std.Show for BigInt {
+    fn show(x: Self, mut s: str) {
+        if x.to_int() is .Some(i) {
+            std.Show.show(i, mut s)
+            return
+        }
+        s.push(if x.is_negative() { "-1 - 0x" } else { "0x" })
+        s.push(std.enc.hex_str(x.magnitude()))
+    }
+}
+
+impl pallas.codec.Cbor for BigInt {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Int(i) => pallas.codec.Cbor.encode(i, mut e)
+            .BigUInt(b) => {
+                e.tag(2)
+                pallas.codec.Cbor.encode(b, mut e)
+            }
+            .BigNInt(b) => {
+                e.tag(3)
+                pallas.codec.Cbor.encode(b, mut e)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if !(d.peek(data)? is cbor.Kind.Tag) { return .Int(d.int(data)?) }
+        let start = d
+        match d.tag(data)? {
+            2 => .BigUInt(BoundedBytes.decode(mut d, data)?)
+            3 => .BigNInt(BoundedBytes.decode(mut d, data)?)
+            _ => fail start.error("expected tag 2 or 3 for a big integer")
+        }
+    }
+}

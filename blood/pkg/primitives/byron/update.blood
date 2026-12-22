@@ -1,0 +1,450 @@
+/// Delegation certificates and protocol updates.
+namespace pallas.primitives.byron
+
+/// A delegation certificate.
+@derive(Eq, Show)
+pub struct Dlg {
+    pub epoch: u64
+    pub issuer: ByteVec
+    pub delegate: ByteVec
+    pub certificate: ByteVec
+}
+
+impl pallas.codec.Cbor for Dlg {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        e.u64(x.epoch)
+        put(mut e, x.issuer)
+        put(mut e, x.delegate)
+        put(mut e, x.certificate)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let epoch = d.u64(data)?
+        let issuer = pub_key(mut d, data)?
+        let delegate = pub_key(mut d, data)?
+        let certificate = signature(mut d, data)?
+        Dlg { epoch, issuer: move issuer, delegate: move delegate, certificate: move certificate }
+    }
+}
+
+/// A delegation certificate for a range of epochs, both ends included. In the CDDL only, like the
+/// block signature that holds it.
+@derive(Eq, Show)
+pub struct Lwdlg {
+    pub epoch_range: (u64, u64)
+    pub issuer: ByteVec
+    pub delegate: ByteVec
+    pub certificate: ByteVec
+}
+
+impl pallas.codec.Cbor for Lwdlg {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        e.array(2)
+        e.u64(x.epoch_range.0)
+        e.u64(x.epoch_range.1)
+        put(mut e, x.issuer)
+        put(mut e, x.delegate)
+        put(mut e, x.certificate)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        record(mut d, data, 2)?
+        let first = d.u64(data)?
+        let last = d.u64(data)?
+        let issuer = pub_key(mut d, data)?
+        let delegate = pub_key(mut d, data)?
+        let certificate = signature(mut d, data)?
+        Lwdlg {
+            epoch_range: (first, last)
+            issuer: move issuer
+            delegate: move delegate
+            certificate: move certificate
+        }
+    }
+}
+
+/// A block version, `[major, minor, alt]`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BVer {
+    pub major: u16
+    pub minor: u16
+    pub alt: u8
+}
+
+impl pallas.codec.Cbor for BVer {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        put(mut e, x.major)
+        put(mut e, x.minor)
+        put(mut e, x.alt)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let major: u16 = next(mut d, data)?
+        let minor: u16 = next(mut d, data)?
+        let alt: u8 = next(mut d, data)?
+        BVer { major, minor, alt }
+    }
+}
+
+/// `[application name, number]`. The node checks the name (12 ASCII characters at most) when it
+/// applies an update, not when it decodes one.
+@derive(Eq, Show)
+pub struct SoftwareVersion {
+    pub name: str
+    pub number: u32
+}
+
+impl pallas.codec.Cbor for SoftwareVersion {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.text(x.name)
+        put(mut e, x.number)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let name = text(mut d, data)?
+        let number: u32 = next(mut d, data)?
+        SoftwareVersion { name: move name, number }
+    }
+}
+
+/// The two coefficients of the linear fee, in billionths of a lovelace.
+@derive(Eq, Show)
+pub struct TxSizeLinear {
+    pub summand: pallas.primitives.BigInt
+    pub multiplier: pallas.primitives.BigInt
+}
+
+impl pallas.codec.Cbor for TxSizeLinear {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.summand)
+        put(mut e, x.multiplier)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let summand: pallas.primitives.BigInt = next(mut d, data)?
+        let multiplier: pallas.primitives.BigInt = next(mut d, data)?
+        TxSizeLinear { summand: move summand, multiplier: move multiplier }
+    }
+}
+
+/// How fees are computed.
+@derive(Eq, Show)
+pub enum TxFeePol {
+    /// `[0, #6.24(bytes .cbor [bigint, bigint])]`
+    Variant0(pallas.codec.CborWrap<TxSizeLinear>)
+    /// `[1..255, encoded-cbor]`. In the CDDL only: the node refuses it, and no block holds one.
+    Other(u8, pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>)
+}
+
+impl pallas.codec.Cbor for TxFeePol {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        match x {
+            .Variant0(linear) => {
+                e.u64(0)
+                put(mut e, linear)
+            }
+            .Other(variant, raw) => {
+                put(mut e, variant)
+                put(mut e, raw)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        match d.u8(data)? {
+            0 => .Variant0(next<pallas.codec.CborWrap<TxSizeLinear>>(mut d, data)?)
+            variant => .Other(variant, next<pallas.codec.TagWrap<ByteVec, pallas.codec.Tag24>>(mut d, data)?)
+        }
+    }
+}
+
+/// `[initial, minimum, decrement]`, in portions of the stake (see `PORTION_DENOMINATOR`).
+@derive(Copy, Eq, Show)
+pub struct SoftForkRule {
+    pub init_thd: u64
+    pub min_thd: u64
+    pub thd_decrement: u64
+}
+
+/// Stake portions and thresholds count in units of 1e-15.
+pub const PORTION_DENOMINATOR: u64 = 1_000_000_000_000_000
+
+priv fn portion(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { pallas.codec.Error } {
+    let start = d
+    let n = d.u64(data)?
+    if n > PORTION_DENOMINATOR { fail start.error("portion above 1e15") }
+    n
+}
+
+impl pallas.codec.Cbor for SoftForkRule {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        e.u64(x.init_thd)
+        e.u64(x.min_thd)
+        e.u64(x.thd_decrement)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 3)?
+        let init_thd = portion(mut d, data)?
+        let min_thd = portion(mut d, data)?
+        let thd_decrement = portion(mut d, data)?
+        SoftForkRule { init_thd, min_thd, thd_decrement }
+    }
+}
+
+/// The protocol parameters a proposal changes; `.None` leaves one as it is.
+@derive(Eq, Show)
+pub struct BVerMod {
+    pub script_version: Option<u16>
+    /// Milliseconds.
+    pub slot_duration: Option<pallas.primitives.BigInt>
+    pub max_block_size: Option<pallas.primitives.BigInt>
+    pub max_header_size: Option<pallas.primitives.BigInt>
+    pub max_tx_size: Option<pallas.primitives.BigInt>
+    pub max_proposal_size: Option<pallas.primitives.BigInt>
+    pub mpc_thd: Option<u64>
+    pub heavy_del_thd: Option<u64>
+    pub update_vote_thd: Option<u64>
+    pub update_proposal_thd: Option<u64>
+    /// Slots until a proposal is decided by default.
+    pub update_implicit: Option<u64>
+    pub soft_fork_rule: Option<SoftForkRule>
+    pub tx_fee_policy: Option<TxFeePol>
+    pub unlock_stake_epoch: Option<u64>
+}
+
+/// Whether `[? T]` holds its value: a definite array of zero or one (`decodeMaybeExactLen`).
+priv fn holds_one(mut d: pallas.codec.Decoder, data: [u8]) -> bool fails { pallas.codec.Error } {
+    let start = d
+    match d.array(data)? {
+        .Some(0) => false
+        .Some(1) => true
+        _ => fail start.error("expected a definite array of zero or one element")
+    }
+}
+
+priv fn put_optional<T: pallas.codec.Cbor>(mut e: cbor.Encoder, x: Option<T>) {
+    match x {
+        .Some(v) => {
+            e.array(1)
+            T.encode(v, mut e)
+        }
+        .None => e.array(0)
+    }
+}
+
+priv fn optional<T: pallas.codec.Cbor>(
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> Option<T> fails { pallas.codec.Error } {
+    if holds_one(mut d, data)? { .Some(T.decode(mut d, data)?) } else { .None }
+}
+
+/// `[? bigint]` that must not be negative (`decodeNatural`).
+priv fn optional_natural(
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> Option<pallas.primitives.BigInt> fails { pallas.codec.Error } {
+    if !holds_one(mut d, data)? { return .None }
+    let start = d
+    let n: pallas.primitives.BigInt = next(mut d, data)?
+    if n.is_negative() { fail start.error("expected a natural number") }
+    .Some(move n)
+}
+
+priv fn optional_portion(
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> Option<u64> fails { pallas.codec.Error } {
+    if holds_one(mut d, data)? { .Some(portion(mut d, data)?) } else { .None }
+}
+
+impl pallas.codec.Cbor for BVerMod {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(14)
+        put_optional(mut e, x.script_version)
+        put_optional(mut e, x.slot_duration)
+        put_optional(mut e, x.max_block_size)
+        put_optional(mut e, x.max_header_size)
+        put_optional(mut e, x.max_tx_size)
+        put_optional(mut e, x.max_proposal_size)
+        put_optional(mut e, x.mpc_thd)
+        put_optional(mut e, x.heavy_del_thd)
+        put_optional(mut e, x.update_vote_thd)
+        put_optional(mut e, x.update_proposal_thd)
+        put_optional(mut e, x.update_implicit)
+        put_optional(mut e, x.soft_fork_rule)
+        put_optional(mut e, x.tx_fee_policy)
+        put_optional(mut e, x.unlock_stake_epoch)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 14)?
+        let script_version: Option<u16> = optional(mut d, data)?
+        let slot_duration = optional_natural(mut d, data)?
+        let max_block_size = optional_natural(mut d, data)?
+        let max_header_size = optional_natural(mut d, data)?
+        let max_tx_size = optional_natural(mut d, data)?
+        let max_proposal_size = optional_natural(mut d, data)?
+        let mpc_thd = optional_portion(mut d, data)?
+        let heavy_del_thd = optional_portion(mut d, data)?
+        let update_vote_thd = optional_portion(mut d, data)?
+        let update_proposal_thd = optional_portion(mut d, data)?
+        let update_implicit: Option<u64> = optional(mut d, data)?
+        let soft_fork_rule: Option<SoftForkRule> = optional(mut d, data)?
+        let tx_fee_policy: Option<TxFeePol> = optional(mut d, data)?
+        let unlock_stake_epoch: Option<u64> = optional(mut d, data)?
+        BVerMod {
+            script_version
+            slot_duration: move slot_duration
+            max_block_size: move max_block_size
+            max_header_size: move max_header_size
+            max_tx_size: move max_tx_size
+            max_proposal_size: move max_proposal_size
+            mpc_thd
+            heavy_del_thd
+            update_vote_thd
+            update_proposal_thd
+            update_implicit
+            soft_fork_rule
+            tx_fee_policy: move tx_fee_policy
+            unlock_stake_epoch
+        }
+    }
+}
+
+/// The hashes of an installer: `[diff, package, updater, metadata]`. The node reads only the package
+/// hash and takes byte strings of any length for the rest.
+@derive(Eq, Show)
+pub struct UpData {
+    pub app_diff: ByteVec
+    pub package: pallas.crypto.Hash32
+    pub updater: ByteVec
+    pub metadata: ByteVec
+}
+
+impl pallas.codec.Cbor for UpData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.app_diff)
+        put(mut e, x.package)
+        put(mut e, x.updater)
+        put(mut e, x.metadata)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let app_diff: ByteVec = next(mut d, data)?
+        let package = hash32(mut d, data)?
+        let updater: ByteVec = next(mut d, data)?
+        let metadata: ByteVec = next(mut d, data)?
+        UpData { app_diff: move app_diff, package, updater: move updater, metadata: move metadata }
+    }
+}
+
+/// A software or protocol update proposal. Its attributes, always empty, are checked and not kept.
+@derive(Eq, Show)
+pub struct UpProp {
+    pub block_version: BVer
+    pub block_version_mod: BVerMod
+    pub software_version: SoftwareVersion
+    /// Installers by system, in ascending order of its name.
+    pub data: Vec<(str, UpData)>
+    pub from_key: ByteVec
+    pub signature: ByteVec
+}
+
+impl pallas.codec.Cbor for UpProp {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(7)
+        put(mut e, x.block_version)
+        put(mut e, x.block_version_mod)
+        put(mut e, x.software_version)
+        e.map(x.data.len())
+        for entry in x.data {
+            e.text(entry.0)
+            put(mut e, entry.1)
+        }
+        e.map(0)
+        put(mut e, x.from_key)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 7)?
+        let block_version: BVer = next(mut d, data)?
+        let block_version_mod: BVerMod = next(mut d, data)?
+        let software_version: SoftwareVersion = next(mut d, data)?
+        let start = d
+        let n = map_len(mut d, data)?
+        let installers: Vec<(str, UpData)> = []
+        for i in 0..n {
+            let system = text(mut d, data)?
+            if i > 0 && installers[i - 1].0 >= system { fail start.error("system tags out of order") }
+            let hashes: UpData = next(mut d, data)?
+            installers.push((move system, move hashes))
+        }
+        no_attributes(mut d, data)?
+        let from_key = pub_key(mut d, data)?
+        let signature = signature(mut d, data)?
+        UpProp {
+            block_version
+            block_version_mod: move block_version_mod
+            software_version: move software_version
+            data: move installers
+            from_key: move from_key
+            signature: move signature
+        }
+    }
+}
+
+/// A vote for a proposal. The node ignores `vote`: a vote against counts as one in favour.
+@derive(Eq, Show)
+pub struct UpVote {
+    pub voter: ByteVec
+    pub proposal_id: pallas.crypto.Hash32
+    pub vote: bool
+    pub signature: ByteVec
+}
+
+impl pallas.codec.Cbor for UpVote {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.voter)
+        put(mut e, x.proposal_id)
+        e.bool(x.vote)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 4)?
+        let voter = pub_key(mut d, data)?
+        let proposal_id = hash32(mut d, data)?
+        let vote = d.bool(data)?
+        let signature = signature(mut d, data)?
+        UpVote { voter: move voter, proposal_id, vote, signature: move signature }
+    }
+}
+
+/// The update payload of a block.
+@derive(Eq, Show)
+pub struct Up {
+    pub proposal: Option<UpProp>
+    pub votes: Vec<UpVote>
+}
+
+impl pallas.codec.Cbor for Up {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put_optional(mut e, x.proposal)
+        put_list(mut e, x.votes)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        record(mut d, data, 2)?
+        let proposal: Option<UpProp> = optional(mut d, data)?
+        let votes: Vec<UpVote> = list(mut d, data)?
+        Up { proposal: move proposal, votes: move votes }
+    }
+}
