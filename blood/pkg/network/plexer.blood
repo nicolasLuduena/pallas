@@ -215,7 +215,7 @@ pub fn Plexer.send(mut p: Plexer, c: AgentChannel, payload: [u8]) needs { pallas
 pub fn Plexer.recv<M: pallas.codec.Cbor>(mut p: Plexer, c: AgentChannel) -> M needs { pallas.network.Io } fails { Error } {
     while true {
         if p.demux.take<M>(c.index)? is .Some(m) { return m }
-        p.wait_for_peer(c.index)?
+        wait_for_peer(mut p, c.index)?
     }
     fail .EmptyBearer
 }
@@ -260,7 +260,7 @@ priv fn Plexer.is_beat(p: Plexer, index: u64) -> bool {
 }
 
 /// One round of waiting for a message on `index`; fails once it is overdue.
-priv fn Plexer.wait_for_peer(mut p: Plexer, index: u64) needs { pallas.network.Io } fails { Error } {
+priv fn wait_for_peer(mut p: Plexer, index: u64) needs { pallas.network.Io } fails { Error } {
     if p.ended { fail .EmptyBearer }
     let by = p.due[index]
     let is_late = by is .Some(t) && std.sys.Clock.now() >= t
