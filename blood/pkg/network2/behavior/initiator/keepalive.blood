@@ -1,0 +1,44 @@
+/// Keeps connections alive and notices the dead ones.
+namespace pallas.network2
+
+/// How long a peer may take to answer a keep-alive, with a margin over the 10 seconds the node
+/// intends for that reply (`timeLimitsKeepAlive`).
+pub const DEFAULT_KEEPALIVE_TIMEOUT_NS: u64 = 30 * SECOND_NS
+
+/// A peer that has not answered in time counts as an errored connection and is disconnected, at
+/// the first housekeeping after the deadline.
+pub struct KeepaliveBehavior {
+    pub token: u16
+    pub timeout_ns: u64
+}
+
+pub fn KeepaliveBehavior.new() -> KeepaliveBehavior { KeepaliveBehavior { token: 0xffff, timeout_ns: DEFAULT_KEEPALIVE_TIMEOUT_NS } }
+
+/// Sends a keep-alive if the protocol allows one now.
+pub fn KeepaliveBehavior.send_keepalive(v: KeepaliveBehavior, pid: PeerId, peer: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    if peer.is_initialized() && peer.protocols.keepalive is .Client(_) { out.send(pid, .KeepAlive(.KeepAlive(v.token))) }
+}
+
+impl PeerVisitor for KeepaliveBehavior {
+    /// The state turns to `Server` once our keep-alive is sent: from then the peer owes an answer.
+    fn visit_outbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if state.protocols.keepalive is .Server(_) && state.keepalive_deadline is .None {
+            state.keepalive_deadline = .Some(now_ns.saturating_add(v.timeout_ns))
+        }
+    }
+
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if !(state.protocols.keepalive is .Server(_)) { state.keepalive_deadline = .None }
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        if state.protocols.keepalive is .Server(_) && state.keepalive_deadline is .Some(deadline) && now_ns >= deadline {
+            state.keepalive_deadline = .None
+            fail_connection(mut state)
+            out.disconnect(pid)
+            return
+        }
+        let _ = state.try_send_request(pid, .KeepAlive(.KeepAlive(v.token)), mut out)
+    }
+}

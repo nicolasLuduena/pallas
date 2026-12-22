@@ -1,0 +1,76 @@
+/// Answers handshakes the way the node does: the highest version both sides speak.
+namespace pallas.network2
+
+/// A peer that has not completed the handshake in time counts as an errored connection and is
+/// disconnected, at the first housekeeping after the deadline.
+pub struct HandshakeResponder {
+    /// The versions to accept.
+    pub supported_version: handshake.VersionTable<handshake.n2n.VersionData>
+    pub timeout_ns: u64
+    pub completed: u64
+    pub refused: u64
+}
+
+pub fn HandshakeResponder.new(move supported_version: handshake.VersionTable<handshake.n2n.VersionData>) -> HandshakeResponder {
+    HandshakeResponder { supported_version: move supported_version, timeout_ns: DEFAULT_HANDSHAKE_TIMEOUT_NS, completed: 0, refused: 0 }
+}
+
+/// What to do about a proposal.
+priv enum Verdict {
+    Accept(u64, handshake.n2n.VersionData)
+    /// The peer only wants to know our versions.
+    Query
+    Refuse(handshake.RefuseReason)
+}
+
+/// Follows `acceptOrRefuse` of ouroboros-network.
+priv fn judge(ours: handshake.VersionTable<handshake.n2n.VersionData>, proposed: handshake.VersionTable<handshake.n2n.VersionData>) -> Verdict {
+    let best: Option<u64> = .None
+    for v in ours.versions() {
+        if proposed.get(v) is .Some(_) || proposed.offers_undecoded(v) { best = .Some(v) }
+    }
+    let .Some(version) = best else { return .Refuse(.VersionMismatch(ours.versions())) }
+    if proposed.get(version) is .Some(theirs) && ours.get(version) is .Some(mine) {
+        let .Some(agreed) = mine.agree(theirs) else { return .Refuse(.Refused(version, "network magic mismatch")) }
+        if agreed.query() ?? false { return .Query }
+        return .Accept(version, agreed)
+    }
+    .Refuse(.HandshakeDecodeError(version, "unreadable version data"))
+}
+
+impl ResponderPeerVisitor for HandshakeResponder {
+    fn visit_connected(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        state.handshake_deadline = .Some(now_ns.saturating_add(v.timeout_ns))
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if state.connection != ConnectionState.Connected { return }
+        if state.handshake_deadline is .Some(deadline) && now_ns >= deadline {
+            state.handshake_deadline = .None
+            state.connection = .Errored
+            state.error_count = state.error_count.saturating_add(1)
+            out.disconnect(pid)
+        }
+    }
+
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        let .Confirm(proposed) = state.protocols.handshake else { return }
+        match judge(v.supported_version, proposed) {
+            .Accept(version, agreed) => {
+                out.send(pid, .Handshake(.Accept(version, agreed)))
+                state.connection = .Initialized
+                v.completed = v.completed.saturating_add(1)
+                out.event(.PeerInitialized(pid.clone(), version, agreed))
+            }
+            .Query => {
+                out.send(pid, .Handshake(.QueryReply(v.supported_version.clone())))
+                out.disconnect(pid)
+            }
+            .Refuse(reason) => {
+                v.refused = v.refused.saturating_add(1)
+                out.send(pid, .Handshake(.Refuse(reason.clone())))
+                out.disconnect(pid)
+            }
+        }
+    }
+}

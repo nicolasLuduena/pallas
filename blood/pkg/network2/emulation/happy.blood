@@ -1,0 +1,70 @@
+/// Peers that accept every connection and answer every mini-protocol but chain-sync and
+/// tx-submission, which they do not model: those disconnect.
+namespace pallas.network2
+
+pub struct HappyRules {
+    priv rng: std.rand.Rng
+    /// One keep-alive in this many is answered by disconnecting. 0 for none.
+    pub drop_one_in: u64
+}
+
+pub fn HappyRules.new(seed: u64) -> HappyRules { HappyRules { rng: std.rand.seeded(seed), drop_one_in: 10 } }
+
+/// An emulator of happy peers.
+pub fn happy_emulator(seed: u64) -> Emulator<AnyMessage, HappyRules> { Emulator.new(HappyRules.new(seed)) }
+
+/// Accepts the highest version offered, with peer sharing on.
+priv fn happy_handshake(m: handshake.Message<handshake.n2n.VersionData>) -> Option<AnyMessage> {
+    let .Propose(table) = m else { return .None }
+    let entries = table.entries()
+    if entries.len() == 0 { return .None }
+    let version = entries[entries.len() - 1].version
+    let d = entries[entries.len() - 1].data
+    let query = d.query() ?? false
+    let data = handshake.n2n.VersionData { extra: .PeerSharing { peer_sharing: 1, query }, ..d }
+    .Some(.Handshake(.Accept(version, data)))
+}
+
+impl Rules<AnyMessage> for HappyRules {
+    fn reply_to(mut r: Self, pid: PeerId, msg: AnyMessage, jitter_ns: u64, mut queue: ReplyQueue<AnyMessage>) {
+        match msg {
+            .Handshake(m) => {
+                if happy_handshake(m) is .Some(answer) {
+                    queue.push_jittered_msg(pid, answer, jitter_ns)
+                } else {
+                    queue.push_jittered_disconnect(pid, jitter_ns)
+                }
+            }
+            .KeepAlive(.KeepAlive(token)) => {
+                if r.drop_one_in > 0 && r.rng.below(r.drop_one_in) == 0 {
+                    queue.push_jittered_disconnect(pid, jitter_ns)
+                } else {
+                    queue.push_jittered_msg(pid, .KeepAlive(.ResponseKeepAlive(token)), jitter_ns)
+                }
+            }
+            .PeerSharing(.ShareRequest(_)) => {
+                let peer = peersharing.PeerAddress.V4(std.sys.Ipv4Addr.from_octets([123, 123, 123, 123]), 9999)
+                queue.push_jittered_msg(pid, .PeerSharing(.SharePeers([peer])), jitter_ns)
+            }
+            .BlockFetch(.RequestRange(_)) => {
+                queue.push_jittered_msg(pid, .BlockFetch(.StartBatch), 0)
+                queue.push_jittered_msg(pid, .BlockFetch(.Block(b"abc")), SECOND_NS)
+                queue.push_jittered_msg(pid, .BlockFetch(.BatchDone), 2 * SECOND_NS)
+            }
+            .LeiosNotify(.RequestNext) => {
+                let hash: Vec<u8> = []
+                hash.resize_u8(32, 0xab)
+                queue.push_jittered_msg(pid, .LeiosNotify(.BlockOffer(.Specific(1, move hash), 3)), 0)
+            }
+            .LeiosNotify(.Quit) => queue.push_jittered_msg(pid, .LeiosNotify(.Done), 0)
+            .LeiosFetch(.BlockRequest(_)) => queue.push_jittered_msg(pid, .LeiosFetch(.Block(b"abc")), 0)
+            .LeiosFetch(.BlockTxsRequest(_, _)) => queue.push_jittered_msg(pid, .LeiosFetch(.BlockTxs([])), 0)
+            .LeiosFetch(.Done) => {}
+            .KeepAlive(_) | .PeerSharing(_) => queue.push_jittered_disconnect(pid, jitter_ns)
+            _ => queue.push_jittered_disconnect(pid, 0)
+        }
+    }
+
+    /// 0, 1 or 2 seconds.
+    fn jitter_ns(mut r: Self) -> u64 { r.rng.below(3) * SECOND_NS }
+}

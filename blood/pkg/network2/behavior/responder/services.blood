@@ -1,0 +1,93 @@
+/// The responder's side of each mini-protocol that only passes requests to the application, and
+/// of keep-alive, which it answers itself.
+namespace pallas.network2
+
+pub struct KeepaliveResponder {
+    /// Responses given so far.
+    pub responses: u64
+}
+
+impl ResponderPeerVisitor for KeepaliveResponder {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        if state.protocols.keepalive is .Server(cookie) {
+            v.responses = v.responses.saturating_add(1)
+            out.send(pid, .KeepAlive(.ResponseKeepAlive(cookie)))
+        }
+    }
+}
+
+pub struct ChainSyncResponder {
+    /// Header requests heard so far.
+    pub requests: u64
+}
+
+impl ResponderPeerVisitor for ChainSyncResponder {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        match state.protocols.chainsync {
+            .Intersect(points) => out.event(.IntersectionRequested(pid.clone(), points.clone()))
+            .CanAwait | .MustReply => {
+                v.requests = v.requests.saturating_add(1)
+                out.event(.NextHeaderRequested(pid.clone()))
+            }
+            .Idle(_) | .Done => {}
+        }
+    }
+}
+
+pub struct BlockFetchResponder {
+    /// Range requests heard so far.
+    pub requests: u64
+}
+
+impl ResponderPeerVisitor for BlockFetchResponder {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        if state.protocols.blockfetch is .Busy(range) {
+            v.requests = v.requests.saturating_add(1)
+            out.event(.BlockRangeRequested(pid.clone(), range.clone()))
+        }
+    }
+}
+
+pub struct PeerSharingResponder {
+    /// Requests heard so far.
+    pub requests: u64
+}
+
+impl ResponderPeerVisitor for PeerSharingResponder {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        if state.protocols.peersharing is .Busy(amount) {
+            v.requests = v.requests.saturating_add(1)
+            out.event(.PeersRequested(pid.clone(), amount))
+        }
+    }
+}
+
+pub struct LeiosNotifyResponder {}
+
+impl ResponderPeerVisitor for LeiosNotifyResponder {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        match state.protocols.leios_notify {
+            .Busy => out.event(.EbNotificationRequested(pid.clone()))
+            .Quit => out.send(pid, .LeiosNotify(.Done))
+            .Idle(_) | .Done => {}
+        }
+    }
+}
+
+pub struct LeiosFetchResponder {}
+
+impl ResponderPeerVisitor for LeiosFetchResponder {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() { return }
+        match state.protocols.leios_fetch {
+            .AwaitingBlock(point) => out.event(.EbRequested(pid.clone(), point.clone()))
+            .AwaitingBlockTxs(point, bitmaps) => out.event(.EbTxsRequested(pid.clone(), point.clone(), bitmaps.clone()))
+            .Idle(_) | .Done => {}
+        }
+    }
+}

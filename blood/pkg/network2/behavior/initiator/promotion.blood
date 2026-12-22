@@ -1,0 +1,96 @@
+/// Which peers are cold, warm, hot or banned.
+namespace pallas.network2
+
+@derive(Copy)
+pub struct PromotionConfig {
+    /// Cold, warm and hot peers together.
+    pub max_peers: u64 = 100
+    pub max_warm_peers: u64 = 50
+    pub max_hot_peers: u64 = 10
+    /// A peer with more errors than this is banned.
+    pub max_error_count: u32 = 1
+    /// Bans remembered; past it the oldest is forgotten.
+    pub max_banned_peers: u64 = 10_000
+}
+
+pub struct PromotionBehavior {
+    priv config: PromotionConfig
+    pub cold_peers: Set<PeerId>
+    pub warm_peers: Set<PeerId>
+    pub hot_peers: Set<PeerId>
+    pub banned_peers: BoundedPeers
+}
+
+pub fn PromotionBehavior.new(config: PromotionConfig) -> PromotionBehavior {
+    PromotionBehavior { config, cold_peers: Set.new(), warm_peers: Set.new(), hot_peers: Set.new(), banned_peers: BoundedPeers.new(config.max_banned_peers) }
+}
+
+pub fn PromotionBehavior.max_peers(p: PromotionBehavior) -> u64 { p.config.max_peers }
+
+/// Whether the peer is cold, warm or hot.
+pub fn PromotionBehavior.tracks(p: PromotionBehavior, pid: PeerId) -> bool {
+    p.cold_peers.contains(pid) || p.warm_peers.contains(pid) || p.hot_peers.contains(pid)
+}
+
+/// How many more peers fit.
+pub fn PromotionBehavior.peer_deficit(p: PromotionBehavior) -> u64 {
+    p.config.max_peers.saturating_sub(p.cold_peers.len() + p.warm_peers.len() + p.hot_peers.len())
+}
+
+pub fn PromotionBehavior.ban_peer(mut p: PromotionBehavior, pid: PeerId, mut peer: InitiatorState) {
+    p.hot_peers.remove(pid)
+    p.warm_peers.remove(pid)
+    p.cold_peers.remove(pid)
+    p.banned_peers.insert(pid)
+    peer.promotion = .Banned
+}
+
+/// Back to cold, unless banned.
+pub fn PromotionBehavior.demote_peer(mut p: PromotionBehavior, pid: PeerId, mut peer: InitiatorState) {
+    if p.banned_peers.contains(pid) { return }
+    p.hot_peers.remove(pid)
+    p.warm_peers.remove(pid)
+    p.cold_peers.insert(pid.clone())
+    peer.promotion = .Cold
+}
+
+/// Bans the peer if it misbehaved; else moves it one step up if there is room.
+pub fn PromotionBehavior.categorize_peer(mut p: PromotionBehavior, pid: PeerId, mut peer: InitiatorState) {
+    if (peer.violation || peer.error_count > p.config.max_error_count) && !p.banned_peers.contains(pid) {
+        p.ban_peer(pid, mut peer)
+        return
+    }
+    if p.warm_peers.len() < p.config.max_warm_peers && p.cold_peers.remove(pid) {
+        p.warm_peers.insert(pid.clone())
+        peer.promotion = .Warm
+        return
+    }
+    if p.hot_peers.len() < p.config.max_hot_peers && peer.is_initialized() && p.warm_peers.remove(pid) {
+        p.hot_peers.insert(pid.clone())
+        peer.promotion = .Hot
+    }
+}
+
+/// Tracks a new peer as cold if there is room and it is not banned.
+pub fn PromotionBehavior.on_peer_discovered(mut p: PromotionBehavior, pid: PeerId, mut state: InitiatorState) {
+    if p.banned_peers.contains(pid) || p.peer_deficit() == 0 { return }
+    p.cold_peers.insert(pid.clone())
+    state.promotion = .Cold
+}
+
+impl PeerVisitor for PromotionBehavior {
+    fn visit_discovered(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.on_peer_discovered(pid, mut state)
+    }
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.categorize_peer(pid, mut state)
+    }
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.categorize_peer(pid, mut state)
+    }
+    /// Gives the slot back: a disconnected peer starts over when it is included again.
+    fn visit_disconnected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        let _ = v.hot_peers.remove(pid)
+        let _ = v.warm_peers.remove(pid)
+    }
+}

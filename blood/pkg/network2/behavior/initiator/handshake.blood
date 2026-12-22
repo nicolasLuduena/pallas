@@ -1,0 +1,54 @@
+/// Performs the handshake on each new connection.
+namespace pallas.network2
+
+pub const SECOND_NS: u64 = 1_000_000_000
+
+/// How long a connected peer may take to complete the handshake, with a margin over the 10
+/// seconds the node allows for the reply (`timeLimitsHandshake`).
+pub const DEFAULT_HANDSHAKE_TIMEOUT_NS: u64 = 30 * SECOND_NS
+
+/// A peer that has not completed the handshake in time counts as an errored connection and is
+/// disconnected, at the first housekeeping after the deadline.
+pub struct HandshakeBehavior {
+    /// The versions to propose.
+    pub supported_version: handshake.VersionTable<handshake.n2n.VersionData>
+    pub timeout_ns: u64
+}
+
+pub fn HandshakeBehavior.new(move supported_version: handshake.VersionTable<handshake.n2n.VersionData>) -> HandshakeBehavior {
+    HandshakeBehavior { supported_version: move supported_version, timeout_ns: DEFAULT_HANDSHAKE_TIMEOUT_NS }
+}
+
+impl PeerVisitor for HandshakeBehavior {
+    fn visit_connected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        state.handshake_deadline = .Some(now_ns.saturating_add(v.timeout_ns))
+        out.send(pid, .Handshake(.Propose(v.supported_version.clone())))
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if state.connection != ConnectionState.Connected { return }
+        if state.handshake_deadline is .Some(deadline) && now_ns >= deadline {
+            state.handshake_deadline = .None
+            fail_connection(mut state)
+            out.disconnect(pid)
+        }
+    }
+
+    /// Takes the accepted version, combined with what was proposed for it as the node combines
+    /// them. Another network's magic is a violation.
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if state.connection != ConnectionState.Connected { return }
+        let .Done(.Accepted(version, theirs)) = state.protocols.handshake else { return }
+        let agreed = theirs
+        if v.supported_version.get(version) is .Some(ours) {
+            let .Some(both) = ours.agree(theirs) else {
+                state.violation = true
+                return
+            }
+            agreed = both
+        }
+        state.protocols.handshake = .Done(.Accepted(version, agreed))
+        state.connection = .Initialized
+        out.event(.PeerInitialized(pid.clone(), version, agreed))
+    }
+}

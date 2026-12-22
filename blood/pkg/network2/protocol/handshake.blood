@@ -24,6 +24,8 @@ pub struct VersionTable<D> {
 pub fn VersionTable.new<D>() -> VersionTable<D> { VersionTable { entries: [], undecoded: [] } }
 pub fn VersionTable.entries<D>(t: VersionTable<D>) -> [VersionEntry<D>] { t.entries.view_of() }
 pub fn VersionTable.undecoded<D>(t: VersionTable<D>) -> [u64] { t.undecoded.view_of() }
+/// Whether `version` was offered with data this port cannot read.
+pub fn VersionTable.offers_undecoded<D>(t: VersionTable<D>, version: u64) -> bool { t.undecoded.contains(version) }
 pub fn VersionTable.is_empty<D>(t: VersionTable<D>) -> bool { t.entries.is_empty() && t.undecoded.is_empty() }
 
 pub fn VersionTable.get<D>(t: VersionTable<D>, version: u64) -> Option<view D> {

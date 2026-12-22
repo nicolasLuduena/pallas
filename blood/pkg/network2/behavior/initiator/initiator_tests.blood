@@ -1,0 +1,853 @@
+/// The initiator's sub-behaviours working together.
+namespace pallas.network2
+
+priv fn io(mut b: InitiatorBehavior, move e: InterfaceEvent<AnyMessage>) { b.handle_io(move e, 0) }
+priv fn recv(mut b: InitiatorBehavior, pid: PeerId, move msgs: Vec<AnyMessage>) { b.handle_io(.Recv(pid.clone(), move msgs), 0) }
+priv fn sent(mut b: InitiatorBehavior, pid: PeerId, m: AnyMessage) { b.handle_io(.Sent(pid.clone(), m.clone()), 0) }
+priv fn run(mut b: InitiatorBehavior, move c: InitiatorCommand) { b.execute(move c, 0) }
+
+/// Runs one housekeeping and takes what it produced.
+priv fn housekept(mut b: InitiatorBehavior) -> Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> {
+    run(mut b, .Housekeeping)
+    drained(mut b)
+}
+
+priv fn housekept_twice(mut b: InitiatorBehavior) -> Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> {
+    run(mut b, .Housekeeping)
+    let outs = drained(mut b)
+    run(mut b, .Housekeeping)
+    outs.append_move(drained(mut b))
+    outs
+}
+
+priv fn connect(mut b: InitiatorBehavior, pid: PeerId) {
+    run(mut b, .IncludePeer(pid.clone()))
+    let _ = housekept(mut b)
+    io(mut b, .Connected(pid.clone()))
+    let _ = drained(mut b)
+}
+
+/// Completes the handshake on `version`; returns what the acceptance produced.
+priv fn shake(mut b: InitiatorBehavior, pid: PeerId, version: u64) -> Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> {
+    sent(mut b, pid, .Handshake(.Propose(one_version(version))))
+    let _ = drained(mut b)
+    recv(mut b, pid, [.Handshake(.Accept(version, mainnet_data()))])
+    drained(mut b)
+}
+
+priv fn state_of(b: InitiatorBehavior, pid: PeerId) -> view InitiatorState from { b } fails { std.NotFound } {
+    let .Some(s) = b.peers.get_view(pid) else { fail std.NotFound {} }
+    s
+}
+
+priv fn disconnected(mut b: InitiatorBehavior, pid: PeerId) -> Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> {
+    io(mut b, .Disconnected(pid.clone()))
+    drained(mut b)
+}
+
+priv fn range(n: u64) -> BlockRange { BlockRange { from: a_point(n, n.to_u8()), to: a_point(n + 1, n.to_u8() + 1) } }
+priv fn asks(m: AnyMessage, want: BlockRange) -> bool { m is .BlockFetch(.RequestRange(r)) && r == want }
+priv fn is_range(m: AnyMessage) -> bool { m is .BlockFetch(.RequestRange(_)) }
+priv fn is_keepalive(m: AnyMessage) -> bool { m is .KeepAlive(.KeepAlive(_)) }
+priv fn is_eb_request(m: AnyMessage) -> bool { m is .LeiosFetch(.BlockRequest(_)) }
+priv fn is_notify_next(m: AnyMessage) -> bool { m == AnyMessage.LeiosNotify(.RequestNext) }
+priv fn is_sync_next(m: AnyMessage) -> bool { m == AnyMessage.ChainSync(.RequestNext) }
+
+/// A keep-alive response nobody asked for.
+priv fn bad_message() -> AnyMessage { .KeepAlive(.ResponseKeepAlive(42)) }
+
+priv fn full_batch() -> Vec<AnyMessage> { [.BlockFetch(.StartBatch), .BlockFetch(.Block([0xbe, 0xbe])), .BlockFetch(.BatchDone)] }
+
+test "initiator: banned peer not reconnected" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(1)
+    connect(mut b, pid)
+    recv(mut b, pid, [bad_message()])
+    let _ = housekept(mut b)
+    let _ = disconnected(mut b, pid)
+    for _ in 0..10 { assert !has_connect_for(housekept(mut b), pid) }
+    // Including it again changes nothing.
+    run(mut b, .IncludePeer(pid.clone()))
+    for _ in 0..3 { assert !has_connect_for(housekept(mut b), pid) }
+}
+
+test "initiator: the BanPeer command outlives the connection" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(1)
+    connect(mut b, pid)
+    run(mut b, .BanPeer(pid.clone()))
+    assert has_disconnect_for(housekept(mut b), pid)
+    let _ = disconnected(mut b, pid)
+    run(mut b, .IncludePeer(pid.clone()))
+    assert !has_connect_for(housekept_twice(mut b), pid)
+}
+
+test "initiator: demote peer returns to cold" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(2)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    let _ = housekept(mut b)
+    assert b.promotion.hot_peers.contains(pid)
+    run(mut b, .DemotePeer(pid.clone()))
+    let _ = drained(mut b)
+    assert state_of(b, pid)?.promotion == PromotionTag.Cold
+    assert has_disconnect_for(housekept(mut b), pid)
+}
+
+test "initiator: a disconnected peer gives its hot slot back" {
+    let b = InitiatorBehavior.new()
+    b.promotion = PromotionBehavior.new(PromotionConfig { max_hot_peers: 1 })
+    connect(mut b, test_peer(1))
+    let _ = shake(mut b, test_peer(1), 13)
+    let _ = housekept(mut b)
+    assert b.promotion.hot_peers.contains(test_peer(1))
+    let _ = disconnected(mut b, test_peer(1))
+    assert !b.promotion.tracks(test_peer(1))
+    connect(mut b, test_peer(2))
+    let _ = shake(mut b, test_peer(2), 13)
+    let _ = housekept(mut b)
+    assert b.promotion.hot_peers.contains(test_peer(2))
+}
+
+test "initiator: error count persists across disconnect" {
+    let b = InitiatorBehavior.new()
+    b.promotion = PromotionBehavior.new(PromotionConfig { max_error_count: 2 })
+    let pid = test_peer(3)
+    run(mut b, .IncludePeer(pid.clone()))
+    let _ = housekept(mut b)
+    for _ in 0..2 {
+        io(mut b, .Error(pid.clone(), InterfaceError { text: "err" }))
+        let _ = housekept(mut b)
+        let _ = disconnected(mut b, pid)
+    }
+    assert !b.promotion.banned_peers.contains(pid)
+    io(mut b, .Error(pid.clone(), InterfaceError { text: "err" }))
+    let _ = housekept(mut b)
+    assert b.promotion.banned_peers.contains(pid)
+}
+
+test "initiator: full peer lifecycle include to chainsync" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(10)
+    run(mut b, .StartSync([.Origin]))
+    run(mut b, .IncludePeer(pid.clone()))
+    let outs = housekept(mut b)
+    assert b.promotion.warm_peers.contains(pid) && has_connect_for(outs, pid)
+    assert b.connection.connections == 1
+
+    io(mut b, .Connected(pid.clone()))
+    assert sends(drained(mut b), { m => m is .Handshake(.Propose(_)) }).len() == 1
+
+    assert events(shake(mut b, pid, 13)) == [InitiatorEvent.PeerInitialized(pid.clone(), 13, mainnet_data())]
+    let outs = housekept(mut b)
+    assert b.promotion.hot_peers.contains(pid)
+    assert sends_to(outs, pid, { m => m == AnyMessage.ChainSync(.FindIntersect([.Origin])) }).len() == 1
+}
+
+test "initiator: housekeeping promotes and connects in same pass" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(11)
+    run(mut b, .IncludePeer(pid.clone()))
+    let outs = housekept(mut b)
+    assert b.promotion.warm_peers.contains(pid) && has_connect_for(outs, pid)
+}
+
+test "initiator: discovery feeds into promotion" {
+    let b = InitiatorBehavior.new()
+    let seed = test_peer(12)
+    connect(mut b, seed)
+    let _ = shake(mut b, seed, 13)
+    let _ = housekept(mut b)
+    sent(mut b, seed, .PeerSharing(.ShareRequest(10)))
+    let _ = drained(mut b)
+    recv(mut b, seed, [.PeerSharing(.SharePeers([v4(192, 168, 1, 1, 3000), v4(192, 168, 1, 2, 3001)]))])
+    let _ = drained(mut b)
+    let _ = housekept(mut b)
+    assert b.peers.contains(PeerId { host: "192.168.1.1", port: 3000 })
+    assert b.peers.contains(PeerId { host: "192.168.1.2", port: 3001 })
+}
+
+test "initiator: violation bans and disconnects" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(13)
+    connect(mut b, pid)
+    recv(mut b, pid, [bad_message()])
+    let outs = housekept(mut b)
+    assert b.promotion.banned_peers.contains(pid) && has_disconnect_for(outs, pid)
+}
+
+test "initiator: blockfetch requires initialized and idle" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(14)
+    let r = far_range()
+    b.blockfetch.enqueue(r.clone())
+    connect(mut b, pid)
+    assert sends(housekept(mut b), { m => is_range(m) }).is_empty()
+    let got = sends_to(shake(mut b, pid, 13), pid, { m => is_range(m) })
+    assert got.len() == 1 && asks(got[0], r)
+    assert !state_of(b, pid)?.violation
+}
+
+test "initiator: leios notify and fetch flow" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(20)
+    let eb = a_point(7, 0xab)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    assert state_of(b, pid)?.supports_leios()
+    assert sends(housekept(mut b), { m => is_notify_next(m) }).len() == 1
+
+    sent(mut b, pid, .LeiosNotify(.RequestNext))
+    let _ = drained(mut b)
+    recv(mut b, pid, [.LeiosNotify(.BlockOffer(eb.clone(), 99))])
+    assert events(drained(mut b)) == [InitiatorEvent.EbNotification(pid.clone(), .BlockOffer(eb.clone(), 99))]
+
+    run(mut b, .FetchEb(pid.clone(), eb.clone()))
+    assert sends(housekept(mut b), { m => is_eb_request(m) }).len() == 1
+
+    sent(mut b, pid, .LeiosFetch(.BlockRequest(eb.clone())))
+    let _ = drained(mut b)
+    recv(mut b, pid, [.LeiosFetch(.Block([1, 2, 3]))])
+    let want = leiosfetch.Delivered { eb: eb.clone(), response: .Block([1, 2, 3]) }
+    assert events(drained(mut b)) == [InitiatorEvent.EbFetched(pid.clone(), want)]
+}
+
+test "initiator: leios transactions are fetched and delivered" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(20)
+    let bitmaps = leiosfetch.Bitmaps.all(2)?
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    run(mut b, .FetchEbTxs(pid.clone(), .Origin, bitmaps.clone()))
+    let asked = sends(drained(mut b), { m => m is .LeiosFetch(_) })
+    assert asked == [AnyMessage.LeiosFetch(.BlockTxsRequest(.Origin, bitmaps))]
+    sent(mut b, pid, asked[0])
+    recv(mut b, pid, [.LeiosFetch(.BlockTxs([[1], [2]]))])
+    let want = leiosfetch.Delivered { eb: .Origin, response: .BlockTxs([[1], [2]]) }
+    assert events(drained(mut b)) == [InitiatorEvent.EbFetched(pid.clone(), want)]
+}
+
+test "initiator: fetch command sends request without housekeeping" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(21)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    assert sends(housekept(mut b), { m => is_notify_next(m) }).len() == 1
+    run(mut b, .FetchEb(pid.clone(), a_point(7, 0xcd)))
+    let issued = drained(mut b)
+    assert sends(issued, { m => is_eb_request(m) }).len() == 1
+    assert sends(issued, { m => is_notify_next(m) }).is_empty()
+}
+
+test "initiator: eb request queued before the handshake is sent on accept" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(22)
+    let eb = a_point(7, 0xef)
+    connect(mut b, pid)
+    run(mut b, .FetchEb(pid.clone(), eb.clone()))
+    assert sends_to(drained(mut b), pid, { m => is_eb_request(m) }).is_empty()
+    let got = sends_to(shake(mut b, pid, 15), pid, { m => is_eb_request(m) })
+    assert got == [AnyMessage.LeiosFetch(.BlockRequest(eb))]
+    assert !state_of(b, pid)?.violation
+}
+
+test "initiator: blockfetch requests once until sent" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(40)
+    b.blockfetch.enqueue(range(1))
+    b.blockfetch.enqueue(range(3))
+    connect(mut b, pid)
+    let outs = shake(mut b, pid, 13)
+    outs.append_move(housekept_twice(mut b))
+    assert sends(outs, { m => is_range(m) }).len() == 1
+}
+
+test "initiator: leiosfetch requests once until sent" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(41)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    b.leiosfetch.enqueue(pid, .Block(a_point(7, 7)))
+    b.leiosfetch.enqueue(pid, .Block(a_point(8, 8)))
+    assert sends(housekept_twice(mut b), { m => is_eb_request(m) }).len() == 1
+}
+
+test "initiator: chainsync finds intersect once until sent" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(42)
+    run(mut b, .StartSync([.Origin]))
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    assert sends(housekept_twice(mut b), { m => m is .ChainSync(.FindIntersect(_)) }).len() == 1
+}
+
+test "initiator: keepalive requests once until sent" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(43)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    assert sends(housekept_twice(mut b), { m => is_keepalive(m) }).len() == 1
+}
+
+test "initiator: leiosnotify requests once until sent" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(44)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    assert sends(housekept_twice(mut b), { m => is_notify_next(m) }).len() == 1
+}
+
+test "initiator: peersharing requests once until sent" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(45)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    assert state_of(b, pid)?.supports_peer_sharing()
+    assert sends(housekept_twice(mut b), { m => m is .PeerSharing(.ShareRequest(_)) }).len() == 1
+}
+
+/// Connects both, completes the handshake with `pid` alone and gives it range 1.
+priv fn push_first_range_to(mut b: InitiatorBehavior, pid: PeerId, other: PeerId) needs { std.test.Asserts } {
+    connect(mut b, pid)
+    connect(mut b, other)
+    let _ = shake(mut b, pid, 13)
+    b.blockfetch.enqueue(range(1))
+    let got = sends_to(housekept(mut b), pid, { m => is_range(m) })
+    assert got.len() == 1 && asks(got[0], range(1))
+}
+
+priv fn ranges_requested_from(mut b: InitiatorBehavior, peer: PeerId) -> Vec<AnyMessage> {
+    let outs = shake(mut b, peer, 13)
+    outs.append_move(housekept(mut b))
+    sends_to(outs, peer, { m => is_range(m) })
+}
+
+priv fn first_asks(got: Vec<AnyMessage>, want: BlockRange) -> bool { !got.is_empty() && asks(got[0], want) }
+
+test "initiator: other range sent first keeps unsent range" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(46)
+    let other = test_peer(47)
+    push_first_range_to(mut b, pid, other)
+    b.blockfetch.request_block_batch(pid, range(5), mut b.outbound)
+    assert sends(drained(mut b), { m => asks(m, range(5)) }).len() == 1
+    sent(mut b, pid, .BlockFetch(.RequestRange(range(5))))
+    sent(mut b, pid, .BlockFetch(.RequestRange(range(1))))
+    assert sends_to(housekept(mut b), pid, { m => is_range(m) }).is_empty()
+    let _ = disconnected(mut b, pid)
+    assert first_asks(ranges_requested_from(mut b, other), range(1))
+}
+
+test "initiator: disconnect before sent requeues range" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(50)
+    let other = test_peer(51)
+    push_first_range_to(mut b, pid, other)
+    let _ = disconnected(mut b, pid)
+    assert first_asks(ranges_requested_from(mut b, other), range(1))
+}
+
+test "initiator: range requests go one to each idle peer" {
+    let b = InitiatorBehavior.new()
+    let one = test_peer(38)
+    let two = test_peer(39)
+    connect(mut b, one)
+    connect(mut b, two)
+    let _ = shake(mut b, one, 13)
+    let _ = shake(mut b, two, 13)
+    run(mut b, .RequestBlocks(range(1)))
+    run(mut b, .RequestBlocks(range(3)))
+    let outs = drained(mut b)
+    assert sends_to(outs, one, { m => is_range(m) }).len() == 1
+    assert sends_to(outs, two, { m => is_range(m) }).len() == 1
+}
+
+/// Asks for ranges 1 and 3 from one peer; range 1 is sent and range 3 waits.
+priv fn send_first_of_two_ranges(mut b: InitiatorBehavior, pid: PeerId) needs { std.test.Asserts } {
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    run(mut b, .RequestBlocks(range(1)))
+    run(mut b, .RequestBlocks(range(3)))
+    let first = sends_to(drained(mut b), pid, { m => is_range(m) })
+    assert first.len() == 1 && asks(first[0], range(1))
+    assert sends_to(housekept(mut b), pid, { m => is_range(m) }).is_empty()
+    sent(mut b, pid, first[0])
+}
+
+test "initiator: held range request is sent once the first is answered" {
+    let replies: Vec<Vec<AnyMessage>> = [[.BlockFetch(.NoBlocks)], full_batch()]
+    for reply in replies {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(43)
+        send_first_of_two_ranges(mut b, pid)
+        let last = reply.len() - 1
+        recv(mut b, pid, reply.slice(0, last))
+        assert sends_to(drained(mut b), pid, { m => is_range(m) }).is_empty()
+        recv(mut b, pid, [reply[last].clone()])
+        let next = sends_to(drained(mut b), pid, { m => is_range(m) })
+        assert next.len() == 1 && asks(next[0], range(3))
+        assert !state_of(b, pid)?.violation
+    }
+}
+
+/// Finishes the batch `pid` was sending, maybe drops it, and disconnects it. Returns how many
+/// ranges it was still sent, and which ones `other` is asked for next.
+priv fn finish_batch_then_disconnect(mut b: InitiatorBehavior, pid: PeerId, other: PeerId, move dropping: Option<InitiatorCommand>) -> (u64, Vec<AnyMessage>) needs { std.test.Asserts } {
+    recv(mut b, pid, full_batch())
+    let to_pid = sends_to(drained(mut b), pid, { m => is_range(m) })
+    // The interface writes a range pushed while the peer is still connected.
+    for m in to_pid { sent(mut b, pid, m) }
+    if move dropping is .Some(command) {
+        run(mut b, move command)
+        let _ = drained(mut b)
+    }
+    let outs = housekept(mut b)
+    assert has_disconnect_for(outs, pid)
+    let n = to_pid.len() + sends_to(outs, pid, { m => is_range(m) }).len()
+    let _ = disconnected(mut b, pid)
+    connect(mut b, other)
+    (n, ranges_requested_from(mut b, other))
+}
+
+test "initiator: range freed by a dropped peer goes to another peer" {
+    for dropped in [PromotionTag.Banned, .Cold] {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(54)
+        let other = test_peer(55)
+        send_first_of_two_ranges(mut b, pid)
+        if dropped == PromotionTag.Banned { recv(mut b, pid, [bad_message()]) } else { run(mut b, .DemotePeer(pid.clone())) }
+        let _ = drained(mut b)
+        assert state_of(b, pid)?.promotion == dropped
+        let (to_pid, requested) = finish_batch_then_disconnect(mut b, pid, other, .None)
+        let seen = false
+        for m in requested { if asks(m, range(3)) { seen = true } }
+        assert to_pid == 0 && seen
+    }
+}
+
+test "initiator: range written to a peer dropped after its batch goes to another peer" {
+    let pid = test_peer(66)
+    let other = test_peer(67)
+    for ban in [true, false] {
+        let b = InitiatorBehavior.new()
+        send_first_of_two_ranges(mut b, pid)
+        let dropping: InitiatorCommand = if ban { .BanPeer(pid.clone()) } else { .DemotePeer(pid.clone()) }
+        let (to_pid, requested) = finish_batch_then_disconnect(mut b, pid, other, .Some(move dropping))
+        assert to_pid == 1 && first_asks(requested, range(3))
+    }
+}
+
+test "initiator: range unanswered at disconnect goes to another peer" {
+    for received in [0u64, 2] {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(70)
+        let other = test_peer(71)
+        send_first_of_two_ranges(mut b, pid)
+        recv(mut b, pid, full_batch().slice(0, received))
+        let _ = drained(mut b)
+        let _ = disconnected(mut b, pid)
+        connect(mut b, other)
+        assert first_asks(ranges_requested_from(mut b, other), range(1))
+    }
+}
+
+test "initiator: range of a finished batch is not requested again" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(74)
+    let other = test_peer(75)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    run(mut b, .RequestBlocks(range(1)))
+    let first = sends_to(drained(mut b), pid, { m => is_range(m) })
+    assert first.len() == 1
+    sent(mut b, pid, first[0])
+    recv(mut b, pid, full_batch())
+    let _ = drained(mut b)
+    let _ = disconnected(mut b, pid)
+    run(mut b, .RequestBlocks(range(3)))
+    let _ = drained(mut b)
+    connect(mut b, other)
+    assert first_asks(ranges_requested_from(mut b, other), range(3))
+}
+
+test "initiator: range requeued at disconnect goes to one peer" {
+    for written in [false, true] {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(76)
+        connect(mut b, pid)
+        let _ = shake(mut b, pid, 13)
+        run(mut b, .RequestBlocks(range(1)))
+        let first = sends_to(drained(mut b), pid, { m => is_range(m) })
+        assert first.len() == 1
+        if written { sent(mut b, pid, first[0]) }
+        let _ = disconnected(mut b, pid)
+        connect(mut b, test_peer(77))
+        connect(mut b, test_peer(78))
+        let outs = shake(mut b, test_peer(77), 13)
+        outs.append_move(shake(mut b, test_peer(78), 13))
+        outs.append_move(housekept(mut b))
+        assert sends(outs, { m => asks(m, range(1)) }).len() == 1
+    }
+}
+
+test "initiator: range requeued at disconnect goes to an idle peer at once" {
+    for written in [false, true] {
+        let b = InitiatorBehavior.new()
+        connect(mut b, test_peer(84))
+        connect(mut b, test_peer(85))
+        let _ = shake(mut b, test_peer(84), 13)
+        let _ = shake(mut b, test_peer(85), 13)
+        run(mut b, .RequestBlocks(range(1)))
+        let outs = drained(mut b)
+        let first_busy = sends_to(outs, test_peer(84), { m => is_range(m) }).len() == 1
+        let pid = if first_busy { test_peer(84) } else { test_peer(85) }
+        let idle = if first_busy { test_peer(85) } else { test_peer(84) }
+        let first = sends_to(outs, pid, { m => is_range(m) })
+        assert first.len() == 1
+        if written {
+            sent(mut b, pid, first[0])
+            let _ = drained(mut b)
+        }
+        assert sends_to(disconnected(mut b, pid), idle, { m => is_range(m) }).len() == 1
+    }
+}
+
+test "initiator: requested ranges skip a banned peer" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(58)
+    let other = test_peer(59)
+    connect(mut b, pid)
+    connect(mut b, other)
+    let _ = shake(mut b, pid, 13)
+    let _ = shake(mut b, other, 13)
+    run(mut b, .BanPeer(pid.clone()))
+    let _ = drained(mut b)
+    run(mut b, .RequestBlocks(range(1)))
+    run(mut b, .RequestBlocks(range(3)))
+    let outs = drained(mut b)
+    assert sends_to(outs, pid, { m => is_range(m) }).is_empty()
+    assert sends_to(outs, other, { m => asks(m, range(1)) }).len() == 1
+}
+
+test "initiator: include peer on a live peer keeps its range" {
+    for (written, errored) in [(false, false), (true, false), (false, true), (true, true)] {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(80)
+        let other = test_peer(81)
+        connect(mut b, pid)
+        let _ = shake(mut b, pid, 13)
+        run(mut b, .RequestBlocks(range(1)))
+        let first = sends_to(drained(mut b), pid, { m => is_range(m) })
+        assert first.len() == 1
+        if written { sent(mut b, pid, first[0]) }
+        if errored { io(mut b, .Error(pid.clone(), InterfaceError { text: "closed" })) }
+        let _ = drained(mut b)
+        run(mut b, .IncludePeer(pid.clone()))
+        if written { recv(mut b, pid, [.BlockFetch(.StartBatch)]) }
+        let _ = disconnected(mut b, pid)
+        connect(mut b, other)
+        assert first_asks(ranges_requested_from(mut b, other), range(1))
+    }
+}
+
+test "initiator: include peer on a disconnected peer connects again" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(82)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    let _ = disconnected(mut b, pid)
+    run(mut b, .IncludePeer(pid.clone()))
+    assert has_connect_for(housekept_twice(mut b), pid)
+}
+
+priv fn sync_tip() -> chainsync.Tip { chainsync.Tip { point: a_point(9, 9), block_no: 9 } }
+
+priv fn shake_and_intersect(mut b: InitiatorBehavior, pid: PeerId) {
+    let _ = shake(mut b, pid, 13)
+    let _ = housekept(mut b)
+    sent(mut b, pid, .ChainSync(.FindIntersect([.Origin])))
+    recv(mut b, pid, [.ChainSync(.IntersectFound(.Origin, sync_tip()))])
+    let _ = drained(mut b)
+}
+
+priv fn start_sync_and_intersect(mut b: InitiatorBehavior, pid: PeerId) {
+    run(mut b, .StartSync([.Origin]))
+    connect(mut b, pid)
+    shake_and_intersect(mut b, pid)
+}
+
+/// How many `RequestNext` this many `ContinueSync` commands send.
+priv fn continue_sync(mut b: InitiatorBehavior, pid: PeerId, times: u64) -> u64 {
+    let n: u64 = 0
+    for _ in 0..times {
+        run(mut b, .ContinueSync(pid.clone()))
+        n += sends(drained(mut b), { m => is_sync_next(m) }).len()
+    }
+    n
+}
+
+/// Sends the pending `RequestNext` and answers it with a header; how many more go out.
+priv fn answer_sync_next(mut b: InitiatorBehavior, pid: PeerId) -> u64 {
+    sent(mut b, pid, .ChainSync(.RequestNext))
+    let _ = drained(mut b)
+    recv(mut b, pid, [.ChainSync(.RollForward(mock_header(), sync_tip()))])
+    sends(drained(mut b), { m => is_sync_next(m) }).len()
+}
+
+/// A keep-alive sent and answered.
+priv fn keepalive_round(mut b: InitiatorBehavior, pid: PeerId) {
+    sent(mut b, pid, .KeepAlive(.KeepAlive(0xffff)))
+    recv(mut b, pid, [.KeepAlive(.ResponseKeepAlive(0xffff))])
+}
+
+test "initiator: continue sync before sent defers next" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(52)
+    start_sync_and_intersect(mut b, pid)
+    assert continue_sync(mut b, pid, 1) == 1
+    assert answer_sync_next(mut b, pid) == 0
+    assert continue_sync(mut b, pid, 2) == 1
+    assert answer_sync_next(mut b, pid) == 1
+    assert answer_sync_next(mut b, pid) == 0
+}
+
+test "initiator: inbound before sent keeps unsent keepalive" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(63)
+    start_sync_and_intersect(mut b, pid)
+    assert sends(housekept(mut b), { m => is_keepalive(m) }).is_empty()
+    keepalive_round(mut b, pid)
+    let _ = drained(mut b)
+    assert sends(housekept(mut b), { m => is_keepalive(m) }).len() == 1
+}
+
+test "initiator: reconnect drops deferred next" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(64)
+    start_sync_and_intersect(mut b, pid)
+    assert continue_sync(mut b, pid, 2) == 1
+    let _ = disconnected(mut b, pid)
+    io(mut b, .Connected(pid.clone()))
+    let _ = drained(mut b)
+    shake_and_intersect(mut b, pid)
+    assert continue_sync(mut b, pid, 1) == 1
+}
+
+test "initiator: inbound before sent keeps deferred next" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(65)
+    start_sync_and_intersect(mut b, pid)
+    assert continue_sync(mut b, pid, 2) == 1
+    keepalive_round(mut b, pid)
+    assert sends(drained(mut b), { m => is_sync_next(m) }).is_empty()
+    assert answer_sync_next(mut b, pid) == 1
+}
+
+test "initiator: reconnect after disconnect sends again" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(56)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    let _ = housekept(mut b)
+    let _ = disconnected(mut b, pid)
+    io(mut b, .Connected(pid.clone()))
+    let _ = drained(mut b)
+    let _ = shake(mut b, pid, 13)
+    assert sends(housekept(mut b), { m => is_keepalive(m) }).len() == 1
+}
+
+test "initiator: keepalive sent and answered sends again" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(58)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    let _ = housekept(mut b)
+    keepalive_round(mut b, pid)
+    let _ = drained(mut b)
+    assert sends(housekept(mut b), { m => is_keepalive(m) }).len() == 1
+}
+
+test "initiator: keepalive sent and unanswered sends nothing" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(62)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    let _ = housekept(mut b)
+    sent(mut b, pid, .KeepAlive(.KeepAlive(0xffff)))
+    let _ = drained(mut b)
+    assert sends(housekept(mut b), { m => is_keepalive(m) }).is_empty()
+}
+
+test "initiator: leiosnotify sent and answered sends again" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(59)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    let _ = housekept(mut b)
+    sent(mut b, pid, .LeiosNotify(.RequestNext))
+    recv(mut b, pid, [.LeiosNotify(.BlockOffer(a_point(7, 7), 9))])
+    let _ = drained(mut b)
+    assert sends(housekept(mut b), { m => is_notify_next(m) }).len() == 1
+}
+
+test "initiator: leiosfetch sent and answered sends next" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(60)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    b.leiosfetch.enqueue(pid, .Block(a_point(7, 7)))
+    b.leiosfetch.enqueue(pid, .Block(a_point(8, 8)))
+    let _ = housekept(mut b)
+    sent(mut b, pid, .LeiosFetch(.BlockRequest(a_point(7, 7))))
+    assert sends_to(drained(mut b), pid, { m => is_eb_request(m) }).is_empty()
+    recv(mut b, pid, [.LeiosFetch(.Block([1]))])
+    let next = sends_to(drained(mut b), pid, { m => is_eb_request(m) })
+    assert next == [AnyMessage.LeiosFetch(.BlockRequest(a_point(8, 8)))]
+    assert !state_of(b, pid)?.violation
+}
+
+test "initiator: leiosfetch skips a dropped peer" {
+    for dropped in [PromotionTag.Banned, .Cold] {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(61)
+        connect(mut b, pid)
+        let _ = shake(mut b, pid, 15)
+        let _ = housekept(mut b)
+        assert state_of(b, pid)?.promotion == PromotionTag.Hot
+        run(mut b, .FetchEb(pid.clone(), a_point(7, 7)))
+        let _ = drained(mut b)
+        sent(mut b, pid, .LeiosFetch(.BlockRequest(a_point(7, 7))))
+        run(mut b, .FetchEb(pid.clone(), a_point(8, 8)))
+        let _ = drained(mut b)
+        run(mut b, if dropped == PromotionTag.Banned { .BanPeer(pid.clone()) } else { .DemotePeer(pid.clone()) })
+        let _ = drained(mut b)
+        assert state_of(b, pid)?.promotion == dropped
+
+        recv(mut b, pid, [.LeiosFetch(.Block([1]))])
+        let outs = drained(mut b)
+        let news = events(outs)
+        assert news.len() == 1 && news[0] is InitiatorEvent.EbFetched(_, _)
+        assert sends_to(outs, pid, { m => is_eb_request(m) }).is_empty()
+        assert state_of(b, pid)?.promotion == dropped
+        let outs = housekept(mut b)
+        assert sends_to(outs, pid, { m => is_eb_request(m) }).is_empty() && has_disconnect_for(outs, pid)
+    }
+}
+
+test "initiator: leiosfetch skips a peer banned with its reply" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(63)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 15)
+    run(mut b, .FetchEb(pid.clone(), a_point(7, 7)))
+    let _ = drained(mut b)
+    sent(mut b, pid, .LeiosFetch(.BlockRequest(a_point(7, 7))))
+    run(mut b, .FetchEb(pid.clone(), a_point(8, 8)))
+    let _ = drained(mut b)
+    recv(mut b, pid, [bad_message(), .LeiosFetch(.Block([1]))])
+    assert sends_to(drained(mut b), pid, { m => is_eb_request(m) }).is_empty()
+    assert state_of(b, pid)?.promotion == PromotionTag.Banned
+}
+
+// Beyond the Rust tests: peers that do not follow the protocols.
+
+test "initiator: every unasked message bans the peer and is not surfaced" {
+    let tip = mock_tip()
+    let msgs: Vec<AnyMessage> = [
+        .Handshake(.Propose(one_version(13)))
+        .Handshake(.Accept(13, mainnet_data()))
+        .Handshake(.Refuse(.Refused(13, "no")))
+        .KeepAlive(.KeepAlive(1)), .KeepAlive(.ResponseKeepAlive(0xffff)), .KeepAlive(.Done)
+        .ChainSync(.RequestNext), .ChainSync(.AwaitReply), .ChainSync(.RollForward(mock_header(), tip.clone()))
+        .ChainSync(.RollBackward(.Origin, tip.clone())), .ChainSync(.FindIntersect([.Origin]))
+        .ChainSync(.IntersectFound(.Origin, tip.clone())), .ChainSync(.IntersectNotFound(tip.clone())), .ChainSync(.Done)
+        .PeerSharing(.ShareRequest(1)), .PeerSharing(.SharePeers([v4(1, 2, 3, 4, 5)])), .PeerSharing(.Done)
+        .BlockFetch(.RequestRange(range(1))), .BlockFetch(.ClientDone), .BlockFetch(.StartBatch), .BlockFetch(.NoBlocks), .BlockFetch(.Block([1])), .BlockFetch(.BatchDone)
+        .TxSubmission(.Init), .TxSubmission(.RequestTxIds { blocking: true, ack: 0, req: 1 }), .TxSubmission(.RequestTxs([])), .TxSubmission(.ReplyTxs([])), .TxSubmission(.Done)
+        .LeiosNotify(.RequestNext), .LeiosNotify(.BlockOffer(.Origin, 1)), .LeiosNotify(.Votes([])), .LeiosNotify(.Canceled), .LeiosNotify(.Quit), .LeiosNotify(.Done)
+        .LeiosFetch(.BlockRequest(.Origin)), .LeiosFetch(.Block([1])), .LeiosFetch(.BlockTxs([])), .LeiosFetch(.Done)
+    ]
+    for m in msgs {
+        let b = InitiatorBehavior.new()
+        let pid = test_peer(1)
+        connect(mut b, pid)
+        let _ = shake(mut b, pid, 15)
+        recv(mut b, pid, [m.clone()])
+        let outs = drained(mut b)
+        assert events(outs).is_empty() && sends(outs, { _ => true }).is_empty()
+        assert state_of(b, pid)?.violation && b.promotion.banned_peers.contains(pid)
+        assert has_disconnect_for(housekept(mut b), pid)
+        assert b.discovery.len() == 0
+    }
+}
+
+test "initiator: blocks nobody asked for are not surfaced" {
+    // The peer plays both sides of block-fetch.
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(1)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    recv(mut b, pid, [.BlockFetch(.RequestRange(range(1))), .BlockFetch(.StartBatch), .BlockFetch(.Block([1])), .BlockFetch(.BatchDone)])
+    assert events(drained(mut b)).is_empty()
+    assert state_of(b, pid)?.violation
+}
+
+test "initiator: a version we did not propose is refused" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(1)
+    connect(mut b, pid)
+    sent(mut b, pid, .Handshake(.Propose(one_version(13))))
+    recv(mut b, pid, [.Handshake(.Accept(15, mainnet_data()))])
+    assert events(drained(mut b)).is_empty()
+    assert state_of(b, pid)?.violation && !state_of(b, pid)?.is_initialized()
+}
+
+test "initiator: a refused handshake times out and disconnects" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(1)
+    connect(mut b, pid)
+    sent(mut b, pid, .Handshake(.Propose(one_version(13))))
+    recv(mut b, pid, [.Handshake(.Refuse(.VersionMismatch([17])))])
+    b.execute(InitiatorCommand.Housekeeping, DEFAULT_HANDSHAKE_TIMEOUT_NS - 1)
+    assert !has_disconnect_for(drained(mut b), pid)
+    b.execute(InitiatorCommand.Housekeeping, DEFAULT_HANDSHAKE_TIMEOUT_NS)
+    assert has_disconnect_for(drained(mut b), pid)
+}
+
+test "initiator: peers named without end do not pile up" {
+    let b = InitiatorBehavior.new()
+    b.promotion = PromotionBehavior.new(PromotionConfig { max_peers: 5, max_warm_peers: 5 })
+    b.discovery = DiscoveryBehavior.new(DiscoveryConfig { high_water_mark: 10 })
+    let seed = test_peer(1)
+    for round in 0..60 {
+        connect(mut b, seed)
+        let _ = shake(mut b, seed, 13)
+        sent(mut b, seed, .PeerSharing(.ShareRequest(10)))
+        let peers: Vec<peersharing.PeerAddress> = []
+        for i in 0..200 { peers.push(v4(9, round.to_u8(), 1, i.to_u8(), 1)) }
+        recv(mut b, seed, [.PeerSharing(.SharePeers(move peers))])
+        for o in housekept_twice(mut b) {
+            if o is .InterfaceCommand(.Connect(p)) && p != seed { let _ = disconnected(mut b, p) }
+        }
+        let _ = disconnected(mut b, seed)
+        assert b.peers.len() <= 21 && b.discovery.len() <= 10
+    }
+    assert b.peers.len() == 20
+}
+
+test "initiator: messages and events of unknown peers are ignored" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(9)
+    io(mut b, .Connected(pid.clone()))
+    recv(mut b, pid, [bad_message()])
+    sent(mut b, pid, bad_message())
+    io(mut b, .Error(pid.clone(), InterfaceError { text: "x" }))
+    io(mut b, .Disconnected(pid.clone()))
+    io(mut b, .Idle)
+    run(mut b, .ContinueSync(pid.clone()))
+    run(mut b, .BanPeer(pid.clone()))
+    run(mut b, .DemotePeer(pid.clone()))
+    run(mut b, .SendTx(pid.clone(), txsubmission.EraTxId { era: 1, id: [] }, txsubmission.EraTxBody { era: 1, body: [] }))
+    assert drained(mut b).is_empty() && b.peers.len() == 0
+}

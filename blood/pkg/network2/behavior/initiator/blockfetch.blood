@@ -1,0 +1,55 @@
+/// Spreads block ranges over the peers that can serve them.
+namespace pallas.network2
+
+pub struct BlockFetchBehavior {
+    priv requests: Fifo<BlockRange>
+}
+
+pub fn BlockFetchBehavior.new() -> BlockFetchBehavior { BlockFetchBehavior { requests: Fifo.new() } }
+
+/// Queues a range for the next peer that can serve it.
+pub fn BlockFetchBehavior.enqueue(mut b: BlockFetchBehavior, move range: BlockRange) { b.requests.push(move range) }
+pub fn BlockFetchBehavior.has_requests(b: BlockFetchBehavior) -> bool { !b.requests.is_empty() }
+
+/// Ranges waiting for a peer.
+pub fn BlockFetchBehavior.len(b: BlockFetchBehavior) -> u64 { b.requests.len() }
+
+/// Asks this peer for `range` whatever its state.
+pub fn BlockFetchBehavior.request_block_batch(b: BlockFetchBehavior, pid: PeerId, move range: BlockRange, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    out.send(pid, .BlockFetch(.RequestRange(move range)))
+}
+
+/// Sends the first queued range to `pid` when that peer is initialized, idle, not about to be
+/// disconnected, and has no range unsent.
+pub fn BlockFetchBehavior.serve_next(mut b: BlockFetchBehavior, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    if !state.is_initialized() || !(state.protocols.blockfetch is .Idle) || needs_disconnect(state) { return }
+    let .Some(range) = b.requests.peek() else { return }
+    if state.try_send_request(pid, .BlockFetch(.RequestRange(range)), mut out) { let _ = b.requests.pop() }
+}
+
+/// Hands out the block the state holds, once.
+pub fn BlockFetchBehavior.dispatch_block(b: BlockFetchBehavior, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    if move state.protocols.blockfetch.drain_block() is .Some(body) { out.event(.BlockBodyReceived(pid.clone(), move body)) }
+}
+
+impl PeerVisitor for BlockFetchBehavior {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.dispatch_block(pid, mut state, mut out)
+        if state.protocols.blockfetch is .Idle { state.in_flight = .None }
+        v.serve_next(pid, mut state, mut out)
+    }
+
+    fn visit_outbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if state.in_flight is .None && state.protocols.blockfetch is .Busy(range) { state.in_flight = .Some(range.clone()) }
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.serve_next(pid, mut state, mut out)
+    }
+
+    /// Ranges this peer did not finish go back to the head of the queue.
+    fn visit_disconnected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if move std.mem.replace(mut state.in_flight, .None) is .Some(range) { v.requests.push_front(move range) }
+        if move state.take_unsent_range() is .Some(range) { v.requests.push_front(move range) }
+    }
+}

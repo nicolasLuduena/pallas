@@ -1,0 +1,56 @@
+/// Follows the chain of hot peers.
+namespace pallas.network2
+
+pub struct ChainSyncBehavior {
+    priv intersection: Option<Vec<Point>>
+}
+
+pub fn ChainSyncBehavior.new() -> ChainSyncBehavior { ChainSyncBehavior { intersection: .None } }
+
+/// Sets the points to look for on each hot peer's chain.
+pub fn ChainSyncBehavior.start(mut c: ChainSyncBehavior, move points: Vec<Point>) { c.intersection = .Some(move points) }
+
+/// Asks the peer for an intersection whatever its state.
+pub fn ChainSyncBehavior.request_intersection(c: ChainSyncBehavior, pid: PeerId, points: Vec<Point>, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    out.send(pid, .ChainSync(.FindIntersect(points.clone())))
+}
+
+/// Asks the peer for its next header whatever its state.
+pub fn ChainSyncBehavior.request_next(c: ChainSyncBehavior, pid: PeerId, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    out.send(pid, .ChainSync(.RequestNext))
+}
+
+/// Turns the data the state holds into an event, once. A peer without any of our points is on
+/// another chain, which counts as a violation.
+pub fn ChainSyncBehavior.drain_data(c: ChainSyncBehavior, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    let .Some(data) = state.protocols.chainsync.drain() else { return }
+    match data {
+        .Content(header, tip) => out.event(.BlockHeaderReceived(pid.clone(), header.clone(), tip.clone()))
+        .Rollback(point, tip) => out.event(.RollbackReceived(pid.clone(), point.clone(), tip.clone()))
+        .Intersection(point, tip) => out.event(.IntersectionFound(pid.clone(), point.clone(), tip.clone()))
+        .NoIntersection(tip) => {
+            state.violation = true
+            out.event(.IntersectNotFound(pid.clone(), tip.clone()))
+        }
+        .New | .Drained => {}
+    }
+}
+
+impl PeerVisitor for ChainSyncBehavior {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if state.protocols.chainsync.is_new() { return }
+        v.drain_data(pid, mut state, mut out)
+        let _ = state.try_send_deferred_next(pid, mut out)
+    }
+
+    fn visit_tagged(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if state.protocols.chainsync.is_new() || !state.protocols.chainsync.is_idle() || !state.continue_sync { return }
+        if !state.try_send_request(pid, .ChainSync(.RequestNext), mut out) { state.sync_next_deferred = true }
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        let .Some(points) = v.intersection else { return }
+        if !state.is_initialized() || state.promotion != PromotionTag.Hot || !state.protocols.chainsync.is_new() { return }
+        let _ = state.try_send_request(pid, .ChainSync(.FindIntersect(points.clone())), mut out)
+    }
+}

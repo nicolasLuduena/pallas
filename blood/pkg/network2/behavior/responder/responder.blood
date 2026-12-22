@@ -1,0 +1,296 @@
+/// The behaviour of a node that accepts connections and serves what it is asked for. The
+/// application holds the chain: it hears of requests as events and answers with commands.
+namespace pallas.network2
+
+/// What the responder tracks about one peer.
+pub struct ResponderState {
+    pub connection: ConnectionState
+    pub protocols: Protocols
+    /// The peer broke a protocol.
+    pub violation: bool
+    pub error_count: u32
+    pub unsent: UnsentRequests
+    /// When the handshake must be complete.
+    pub handshake_deadline: Option<u64>
+    /// Transaction ids received and not acknowledged yet.
+    pub tx_unacknowledged: u16
+    /// Of those, the ones whose transactions are still to be asked for.
+    pub tx_wanted: Vec<txsubmission.TxIdAndSize>
+}
+
+pub fn ResponderState.new() -> ResponderState {
+    ResponderState {
+        connection: .New
+        protocols: Protocols.new()
+        violation: false
+        error_count: 0
+        unsent: UnsentRequests.new()
+        handshake_deadline: .None
+        tx_unacknowledged: 0
+        tx_wanted: []
+    }
+}
+
+pub fn ResponderState.is_initialized(s: ResponderState) -> bool { s.connection == ConnectionState.Initialized }
+pub fn ResponderState.version(s: ResponderState) -> Option<handshake.n2n.VersionData> { s.protocols.version() }
+pub fn ResponderState.accepted_version(s: ResponderState) -> Option<u64> { s.protocols.handshake.accepted_version() }
+pub fn ResponderState.supports_leios(s: ResponderState) -> bool { s.protocols.supports_leios() }
+
+/// Moves the state for a message sent to the peer.
+pub fn ResponderState.apply_msg(mut s: ResponderState, m: AnyMessage) {
+    if (try s.protocols.apply(m)).is_err() { s.violation = true }
+}
+
+/// Moves the state for a message from the peer.
+pub fn ResponderState.apply_inbound(mut s: ResponderState, m: AnyMessage) {
+    if (try s.protocols.apply_inbound(m, true)).is_err() { s.violation = true }
+}
+
+/// Back to the first state, except for the error count.
+pub fn ResponderState.reset(mut s: ResponderState) {
+    let error_count = s.error_count
+    s = ResponderState.new()
+    s.error_count = error_count
+}
+
+/// Pushes `m` when it is a request, its channel has none unsent, and the protocol can take it.
+pub fn ResponderState.try_send_request(mut s: ResponderState, pid: PeerId, m: AnyMessage, mut out: OutboundQueue<AnyMessage, ResponderEvent>) -> bool {
+    if !(m is .TxSubmission(_)) { return false }
+    try_push_request(pid, s.protocols, mut s.unsent, m, mut out)
+}
+
+/// What the application can ask of the responder. The `Provide` commands answer the event of the
+/// same kind; anything else breaks the protocol from our side.
+pub enum ResponderCommand {
+    Housekeeping
+    ProvideIntersection(PeerId, Point, chainsync.Tip)
+    ProvideHeader(PeerId, chainsync.HeaderContent, chainsync.Tip)
+    ProvideRollback(PeerId, Point, chainsync.Tip)
+    /// A whole batch: the blocks of the range asked for.
+    ProvideBlocks(PeerId, Vec<Vec<u8>>)
+    ProvidePeers(PeerId, Vec<peersharing.PeerAddress>)
+    /// Raw CBOR of the announcing ranking block's header.
+    ProvideEbAnnouncement(PeerId, Vec<u8>)
+    /// An endorser block we can deliver, and its size in bytes.
+    ProvideEbOffer(PeerId, Point, u32)
+    ProvideEbTxsOffer(PeerId, Point)
+    ProvideVotes(PeerId, Vec<Vec<u8>>)
+    ProvideEb(PeerId, Vec<u8>)
+    ProvideEbTxs(PeerId, Vec<Vec<u8>>)
+    BanPeer(PeerId)
+    DisconnectPeer(PeerId)
+}
+
+/// What the responder tells the application.
+@derive(Eq)
+pub enum ResponderEvent {
+    /// The handshake is complete, with this version and the data agreed on.
+    PeerInitialized(PeerId, u64, handshake.n2n.VersionData)
+    PeerDisconnected(PeerId)
+    IntersectionRequested(PeerId, Vec<Point>)
+    NextHeaderRequested(PeerId)
+    BlockRangeRequested(PeerId, BlockRange)
+    /// How many addresses the peer asks for.
+    PeersRequested(PeerId, u8)
+    TxReceived(PeerId, txsubmission.EraTxBody)
+    EbNotificationRequested(PeerId)
+    EbRequested(PeerId, Point)
+    EbTxsRequested(PeerId, Point, leiosfetch.Bitmaps)
+}
+
+/// A sub-behaviour. The responder calls every one of them at each step in a peer's life, except
+/// that a message only reaches the ones it concerns.
+pub trait ResponderPeerVisitor {
+    fn visit_connected(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {}
+    fn visit_disconnected(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {}
+    fn visit_errored(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {}
+    /// After the state took a message from the peer.
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {}
+    /// After the state took a message sent to the peer.
+    fn visit_outbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {}
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {}
+}
+
+@derive(Copy)
+priv enum ResponderHook { Connected, Disconnected, Errored, InboundMsg, OutboundMsg, Housekeeping }
+
+priv fn visit_responder<V: ResponderPeerVisitor>(mut v: V, hook: ResponderHook, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+    match hook {
+        .Connected => ResponderPeerVisitor.visit_connected(mut v, pid, mut state, mut out, now_ns)
+        .Disconnected => ResponderPeerVisitor.visit_disconnected(mut v, pid, mut state, mut out, now_ns)
+        .Errored => ResponderPeerVisitor.visit_errored(mut v, pid, mut state, mut out, now_ns)
+        .InboundMsg => ResponderPeerVisitor.visit_inbound_msg(mut v, pid, mut state, mut out, now_ns)
+        .OutboundMsg => ResponderPeerVisitor.visit_outbound_msg(mut v, pid, mut state, mut out, now_ns)
+        .Housekeeping => ResponderPeerVisitor.visit_housekeeping(mut v, pid, mut state, mut out, now_ns)
+    }
+}
+
+pub struct ResponderBehavior {
+    pub connection: ConnectionResponder
+    pub handshake: HandshakeResponder
+    pub keepalive: KeepaliveResponder
+    pub chainsync: ChainSyncResponder
+    pub blockfetch: BlockFetchResponder
+    pub peersharing: PeerSharingResponder
+    pub txsubmission: TxSubmissionResponder
+    pub leiosnotify: LeiosNotifyResponder
+    pub leiosfetch: LeiosFetchResponder
+    pub peers: Map<PeerId, ResponderState>
+    pub outbound: OutboundQueue<AnyMessage, ResponderEvent>
+    /// Protocol violations seen.
+    pub violations: u64
+}
+
+/// The default sub-behaviours, on mainnet. Assign to a field to configure one.
+pub fn ResponderBehavior.new() -> ResponderBehavior {
+    ResponderBehavior {
+        connection: ConnectionResponder.new(ConnectionResponderConfig {})
+        handshake: HandshakeResponder.new(handshake.n2n.default_table(MAINNET_MAGIC))
+        keepalive: KeepaliveResponder { responses: 0 }
+        chainsync: ChainSyncResponder { requests: 0 }
+        blockfetch: BlockFetchResponder { requests: 0 }
+        peersharing: PeerSharingResponder { requests: 0 }
+        txsubmission: TxSubmissionResponder.new(TxSubmissionResponderConfig {})
+        leiosnotify: LeiosNotifyResponder {}
+        leiosfetch: LeiosFetchResponder {}
+        peers: Map.new()
+        outbound: OutboundQueue.new()
+        violations: 0
+    }
+}
+
+priv fn visit_all_responders(mut b: ResponderBehavior, hook: ResponderHook, pid: PeerId, mut state: ResponderState, now_ns: u64) {
+    visit_responder(mut b.connection, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.handshake, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.keepalive, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.chainsync, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.blockfetch, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.peersharing, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.txsubmission, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.leiosnotify, hook, pid, mut state, mut b.outbound, now_ns)
+    visit_responder(mut b.leiosfetch, hook, pid, mut state, mut b.outbound, now_ns)
+}
+
+/// Only the visitor of the message's own protocol hears of it, so that no request is answered
+/// twice.
+priv fn visit_owner(mut b: ResponderBehavior, m: AnyMessage, pid: PeerId, mut state: ResponderState, now_ns: u64) {
+    match m {
+        .Handshake(_) => b.handshake.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .KeepAlive(_) => b.keepalive.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .ChainSync(_) => b.chainsync.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .BlockFetch(_) => b.blockfetch.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .PeerSharing(_) => b.peersharing.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .TxSubmission(_) => b.txsubmission.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .LeiosNotify(_) => b.leiosnotify.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+        .LeiosFetch(_) => b.leiosfetch.visit_inbound_msg(pid, mut state, mut b.outbound, now_ns)
+    }
+}
+
+priv fn take_responder(mut b: ResponderBehavior, i: u64) -> ResponderState {
+    let slots = b.peers.values_view_mut()
+    std.mem.replace(mut slots[i], ResponderState.new())
+}
+
+priv fn put_responder(mut b: ResponderBehavior, i: u64, move state: ResponderState) {
+    let slots = b.peers.values_view_mut()
+    slots[i] = move state
+}
+
+pub fn ResponderBehavior.on_inbound_msg(mut b: ResponderBehavior, pid: PeerId, m: AnyMessage, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_responder(mut b, i)
+    // A peer that broke a protocol gets nothing more; housekeeping disconnects it.
+    if !state.violation {
+        // Nothing but the handshake may come before it is complete.
+        if state.is_initialized() || m is .Handshake(_) { state.apply_inbound(m) } else { state.violation = true }
+        if state.violation { b.violations = b.violations.saturating_add(1) } else { visit_owner(mut b, m, pid, mut state, now_ns) }
+    }
+    put_responder(mut b, i, move state)
+}
+
+/// The transport sent `m`.
+pub fn ResponderBehavior.on_outbound_msg(mut b: ResponderBehavior, pid: PeerId, m: AnyMessage, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_responder(mut b, i)
+    clear_unsent(state.protocols, mut state.unsent, m)
+    let before = state.violation
+    state.apply_msg(m)
+    if state.violation && !before { b.violations = b.violations.saturating_add(1) }
+    if !state.violation { visit_all_responders(mut b, .OutboundMsg, pid, mut state, now_ns) }
+    put_responder(mut b, i, move state)
+}
+
+priv fn responder_connected(mut b: ResponderBehavior, pid: PeerId, now_ns: u64) {
+    let state = ResponderState.new()
+    state.connection = .Connected
+    visit_all_responders(mut b, .Connected, pid, mut state, now_ns)
+    b.peers.insert(pid.clone(), move state)
+}
+
+priv fn responder_disconnected(mut b: ResponderBehavior, pid: PeerId, now_ns: u64) {
+    if b.peers.shift_remove(pid) is .Some(state) {
+        state.reset()
+        state.connection = .Disconnected
+        visit_all_responders(mut b, .Disconnected, pid, mut state, now_ns)
+    }
+    b.outbound.event(.PeerDisconnected(pid.clone()))
+}
+
+priv fn responder_errored(mut b: ResponderBehavior, pid: PeerId, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_responder(mut b, i)
+    state.connection = .Errored
+    state.error_count = state.error_count.saturating_add(1)
+    visit_all_responders(mut b, .Errored, pid, mut state, now_ns)
+    put_responder(mut b, i, move state)
+}
+
+priv fn responder_housekeeping(mut b: ResponderBehavior, now_ns: u64) {
+    for i in 0..b.peers.len() {
+        let pid = b.peers.keys_view()[i].clone()
+        let state = take_responder(mut b, i)
+        visit_all_responders(mut b, .Housekeeping, pid, mut state, now_ns)
+        put_responder(mut b, i, move state)
+    }
+}
+
+impl Behavior<AnyMessage, ResponderEvent, ResponderCommand> for ResponderBehavior {
+    fn handle_io(mut b: Self, move event: InterfaceEvent<AnyMessage>, now_ns: u64) {
+        match event {
+            .Connected(pid) => responder_connected(mut b, pid, now_ns)
+            .Disconnected(pid) => responder_disconnected(mut b, pid, now_ns)
+            .Recv(pid, msgs) => { for m in msgs { b.on_inbound_msg(pid, m, now_ns) } }
+            .Sent(pid, m) => b.on_outbound_msg(pid, m, now_ns)
+            .Error(pid, _) => responder_errored(mut b, pid, now_ns)
+            .Idle => responder_housekeeping(mut b, now_ns)
+        }
+    }
+
+    fn execute(mut b: Self, move cmd: ResponderCommand, now_ns: u64) {
+        match cmd {
+            .Housekeeping => responder_housekeeping(mut b, now_ns)
+            .ProvideIntersection(pid, point, tip) => b.outbound.send(pid, .ChainSync(.IntersectFound(point.clone(), tip.clone())))
+            .ProvideHeader(pid, header, tip) => b.outbound.send(pid, .ChainSync(.RollForward(header.clone(), tip.clone())))
+            .ProvideRollback(pid, point, tip) => b.outbound.send(pid, .ChainSync(.RollBackward(point.clone(), tip.clone())))
+            .ProvideBlocks(pid, blocks) => {
+                b.outbound.send(pid, .BlockFetch(.StartBatch))
+                for body in blocks { b.outbound.send(pid, .BlockFetch(.Block(body.clone()))) }
+                b.outbound.send(pid, .BlockFetch(.BatchDone))
+            }
+            .ProvidePeers(pid, peers) => b.outbound.send(pid, .PeerSharing(.SharePeers(peers.clone())))
+            .ProvideEbAnnouncement(pid, header) => b.outbound.send(pid, .LeiosNotify(.BlockAnnouncement(header.clone())))
+            .ProvideEbOffer(pid, point, size) => b.outbound.send(pid, .LeiosNotify(.BlockOffer(point.clone(), size)))
+            .ProvideEbTxsOffer(pid, point) => b.outbound.send(pid, .LeiosNotify(.BlockTxsOffer(point.clone())))
+            .ProvideVotes(pid, votes) => b.outbound.send(pid, .LeiosNotify(.Votes(votes.clone())))
+            .ProvideEb(pid, body) => b.outbound.send(pid, .LeiosFetch(.Block(body.clone())))
+            .ProvideEbTxs(pid, txs) => b.outbound.send(pid, .LeiosFetch(.BlockTxs(txs.clone())))
+            .BanPeer(pid) => {
+                b.connection.banned_peers.insert(pid)
+                b.outbound.disconnect(pid)
+            }
+            .DisconnectPeer(pid) => b.outbound.disconnect(pid)
+        }
+    }
+
+    fn next_output(mut b: Self) -> Option<BehaviorOutput<AnyMessage, ResponderEvent>> { b.outbound.next() }
+}

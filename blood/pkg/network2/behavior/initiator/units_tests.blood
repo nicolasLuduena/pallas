@@ -1,0 +1,627 @@
+/// Each sub-behaviour of the initiator alone.
+namespace pallas.network2
+
+priv fn initiator_queue() -> OutboundQueue<AnyMessage, InitiatorEvent> { OutboundQueue.new() }
+
+priv fn state_with(connection: ConnectionState, promotion: PromotionTag) -> InitiatorState {
+    let s = InitiatorState.new()
+    s.connection = connection
+    s.promotion = promotion
+    s
+}
+
+priv fn accepted(version: u64) -> handshake.State<handshake.n2n.VersionData> { .Done(.Accepted(version, mainnet_data())) }
+
+// connection
+
+test "connection: warm new needs connection" { assert needs_connection(state_with(.New, .Warm)) }
+test "connection: hot disconnected needs connection" { assert needs_connection(state_with(.Disconnected, .Hot)) }
+test "connection: cold does not connect" { assert !needs_connection(state_with(.New, .Cold)) }
+test "connection: banned does not connect" { assert !needs_connection(state_with(.Disconnected, .Banned)) }
+test "connection: already connected does not reconnect" { assert !needs_connection(state_with(.Connected, .Warm)) }
+test "connection: errored needs disconnect" { assert needs_disconnect(state_with(.Errored, .Warm)) }
+test "connection: cold initialized needs disconnect" { assert needs_disconnect(state_with(.Initialized, .Cold)) }
+test "connection: hot initialized stays connected" { assert !needs_disconnect(state_with(.Initialized, .Hot)) }
+
+test "connection: errored warm does not reconnect" {
+    assert !needs_connection(state_with(.Errored, .Warm)) && needs_disconnect(state_with(.Errored, .Warm))
+}
+
+test "connection: the whole table" {
+    // One letter per connection state, New to Errored: connect, disconnect or nothing.
+    for (promotion, want) in [(PromotionTag.Cold, "--dd-d"), (PromotionTag.Warm, "c---cd"), (PromotionTag.Hot, "c---cd"), (PromotionTag.Banned, "--dd-d")] {
+        let got = ""
+        for c in [ConnectionState.New, .Connecting, .Connected, .Initialized, .Disconnected, .Errored] {
+            let s = state_with(c, promotion)
+            assert !(needs_connection(s) && needs_disconnect(s))
+            got.push(if needs_connection(s) { "c" } else if needs_disconnect(s) { "d" } else { "-" })
+        }
+        assert got == want
+    }
+}
+
+// promotion
+
+test "promotion: max warm peers respected" {
+    let promo = PromotionBehavior.new(PromotionConfig { max_warm_peers: 2, max_error_count: 5 })
+    for i in 1..=5 {
+        let s = InitiatorState.new()
+        promo.on_peer_discovered(test_peer(i), mut s)
+    }
+    assert promo.cold_peers.len() == 5
+    for i in 1..=5 {
+        let s = state_with(.New, .Cold)
+        promo.categorize_peer(test_peer(i), mut s)
+    }
+    assert promo.warm_peers.len() == 2 && promo.cold_peers.len() == 3
+}
+
+test "promotion: max hot peers respected" {
+    let promo = PromotionBehavior.new(PromotionConfig { max_warm_peers: 10, max_hot_peers: 1, max_error_count: 5 })
+    for i in 1..=3 { promo.warm_peers.insert(test_peer(i)) }
+    for i in 1..=3 {
+        let s = state_with(.Initialized, .Warm)
+        promo.categorize_peer(test_peer(i), mut s)
+    }
+    assert promo.hot_peers.len() == 1 && promo.warm_peers.len() == 2
+}
+
+test "promotion: only initialized peers turn hot" {
+    let promo = PromotionBehavior.new(PromotionConfig {})
+    promo.warm_peers.insert(test_peer(1))
+    let s = state_with(.Connected, .Warm)
+    promo.categorize_peer(test_peer(1), mut s)
+    assert promo.warm_peers.contains(test_peer(1)) && s.promotion == PromotionTag.Warm
+    s.connection = .Initialized
+    promo.categorize_peer(test_peer(1), mut s)
+    assert promo.hot_peers.contains(test_peer(1)) && !promo.warm_peers.contains(test_peer(1)) && s.promotion == PromotionTag.Hot
+}
+
+test "promotion: max peers caps total" {
+    let promo = PromotionBehavior.new(PromotionConfig { max_peers: 3, max_warm_peers: 10, max_error_count: 5 })
+    for i in 1..=5 {
+        let s = InitiatorState.new()
+        promo.on_peer_discovered(test_peer(i), mut s)
+    }
+    assert promo.cold_peers.len() + promo.warm_peers.len() + promo.hot_peers.len() == 3
+    assert promo.peer_deficit() == 0
+}
+
+test "promotion: peer deficit reflects current count" {
+    let promo = PromotionBehavior.new(PromotionConfig { max_peers: 10, max_warm_peers: 10, max_error_count: 5 })
+    for i in 1..=7 {
+        let s = InitiatorState.new()
+        promo.on_peer_discovered(test_peer(i), mut s)
+    }
+    assert promo.peer_deficit() == 3
+}
+
+test "promotion: more peers than the maximum leave no deficit" {
+    let promo = PromotionBehavior.new(PromotionConfig { max_peers: 1 })
+    promo.hot_peers.insert(test_peer(1))
+    promo.warm_peers.insert(test_peer(2))
+    assert promo.peer_deficit() == 0
+}
+
+test "promotion: ban peer removes from all sets" {
+    let promo = PromotionBehavior.new(PromotionConfig {})
+    let pid = test_peer(1)
+    promo.warm_peers.insert(pid.clone())
+    promo.hot_peers.insert(pid.clone())
+    promo.cold_peers.insert(pid.clone())
+    let s = InitiatorState.new()
+    promo.ban_peer(pid, mut s)
+    assert promo.banned_peers.contains(pid) && !promo.tracks(pid) && s.promotion == PromotionTag.Banned
+}
+
+test "promotion: demote banned peer is noop" {
+    let promo = PromotionBehavior.new(PromotionConfig {})
+    let pid = test_peer(1)
+    promo.banned_peers.insert(pid)
+    let s = state_with(.New, .Banned)
+    promo.demote_peer(pid, mut s)
+    assert promo.banned_peers.contains(pid) && !promo.cold_peers.contains(pid) && s.promotion == PromotionTag.Banned
+}
+
+test "promotion: demoting moves a hot peer to cold" {
+    let promo = PromotionBehavior.new(PromotionConfig {})
+    let pid = test_peer(1)
+    promo.hot_peers.insert(pid.clone())
+    let s = state_with(.Initialized, .Hot)
+    promo.demote_peer(pid, mut s)
+    assert promo.cold_peers.contains(pid) && !promo.hot_peers.contains(pid) && s.promotion == PromotionTag.Cold
+}
+
+test "promotion: rediscovered banned peer stays banned" {
+    let promo = PromotionBehavior.new(PromotionConfig {})
+    promo.banned_peers.insert(test_peer(1))
+    let s = InitiatorState.new()
+    promo.on_peer_discovered(test_peer(1), mut s)
+    assert promo.banned_peers.contains(test_peer(1)) && !promo.cold_peers.contains(test_peer(1))
+}
+
+test "promotion: violation triggers ban" {
+    let promo = PromotionBehavior.new(PromotionConfig {})
+    promo.warm_peers.insert(test_peer(1))
+    let s = InitiatorState.new()
+    s.violation = true
+    promo.categorize_peer(test_peer(1), mut s)
+    assert promo.banned_peers.contains(test_peer(1))
+}
+
+test "promotion: error count exceeding max triggers ban" {
+    let promo = PromotionBehavior.new(PromotionConfig { max_error_count: 1 })
+    promo.warm_peers.insert(test_peer(1))
+    let s = InitiatorState.new()
+    s.error_count = 1
+    promo.categorize_peer(test_peer(1), mut s)
+    assert !promo.banned_peers.contains(test_peer(1))
+    s.error_count = 2
+    promo.categorize_peer(test_peer(1), mut s)
+    assert promo.banned_peers.contains(test_peer(1))
+}
+
+test "bounded peers forget the oldest" {
+    let s = BoundedPeers.new(3)
+    for i in 1..=5 { s.insert(test_peer(i)) }
+    s.insert(test_peer(5))
+    assert s.len() == 3
+    assert !s.contains(test_peer(1)) && !s.contains(test_peer(2))
+    assert s.contains(test_peer(3)) && s.contains(test_peer(4)) && s.contains(test_peer(5))
+}
+
+// handshake
+
+test "handshake: propose sent on connect" {
+    let hs = HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    hs.visit_connected(test_peer(1), mut s, mut q, 0)
+    let outs = queued(mut q)
+    assert outs.len() == 1
+    let sent = sends_to(outs, test_peer(1), { m => m is .Handshake(.Propose(_)) })
+    assert sent.len() == 1
+    if sent[0] is .Handshake(.Propose(t)) { assert t.versions() == [13, 14] }
+}
+
+test "handshake: accepted handshake sets initialized" {
+    let hs = HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+    let s = state_with(.Connected, .Cold)
+    s.protocols.handshake = accepted(13)
+    let q = initiator_queue()
+    hs.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert s.connection == ConnectionState.Initialized && !s.violation
+    assert events(queued(mut q)) == [InitiatorEvent.PeerInitialized(test_peer(1), 13, mainnet_data())]
+}
+
+test "handshake: another network's magic is a violation" {
+    let hs = HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+    let s = state_with(.Connected, .Cold)
+    s.protocols.handshake = .Done(.Accepted(13, handshake.n2n.VersionData.new(1, false, .Some(1), .Some(false))))
+    let q = initiator_queue()
+    hs.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert s.violation && s.connection == ConnectionState.Connected && queued(mut q).is_empty()
+}
+
+test "handshake: what the peer claims beyond our offer does not count" {
+    let ours: handshake.VersionTable<handshake.n2n.VersionData> = handshake.VersionTable.new()
+    ours.insert(13, handshake.n2n.VersionData.new(MAINNET_MAGIC, false, .Some(0), .Some(false)))
+    let hs = HandshakeBehavior.new(move ours)
+    let s = state_with(.Connected, .Cold)
+    s.protocols.handshake = accepted(13)
+    let q = initiator_queue()
+    hs.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert s.is_initialized() && !s.supports_peer_sharing()
+}
+
+test "handshake: unanswered handshake disconnects after the timeout" {
+    let hs = HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+    hs.timeout_ns = 10 * SECOND_NS
+    let s = state_with(.Connected, .Cold)
+    let q = initiator_queue()
+    hs.visit_connected(test_peer(1), mut s, mut q, 5 * SECOND_NS)
+    let _ = queued(mut q)
+
+    hs.visit_housekeeping(test_peer(1), mut s, mut q, 15 * SECOND_NS - 1)
+    assert queued(mut q).is_empty() && s.connection == ConnectionState.Connected
+
+    hs.visit_housekeeping(test_peer(1), mut s, mut q, 15 * SECOND_NS)
+    assert has_disconnect_for(queued(mut q), test_peer(1))
+    assert s.connection == ConnectionState.Errored && s.error_count == 1
+}
+
+test "handshake: initialized peer is kept after the timeout" {
+    let hs = HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+    hs.timeout_ns = 10 * SECOND_NS
+    let s = state_with(.Connected, .Cold)
+    let q = initiator_queue()
+    hs.visit_connected(test_peer(1), mut s, mut q, 0)
+    let _ = queued(mut q)
+    s.connection = .Initialized
+    hs.visit_housekeeping(test_peer(1), mut s, mut q, 60 * SECOND_NS)
+    assert queued(mut q).is_empty() && s.connection == ConnectionState.Initialized && s.error_count == 0
+}
+
+test "handshake: non connected state skips confirmation" {
+    let hs = HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+    let s = state_with(.Initialized, .Cold)
+    let q = initiator_queue()
+    hs.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty()
+}
+
+// keepalive
+
+/// An initialized peer whose keep-alive has just been sent.
+priv fn awaiting_reply(mut ka: KeepaliveBehavior, now_ns: u64) -> InitiatorState {
+    let s = state_with(.Initialized, .Cold)
+    s.protocols.keepalive = .Server(0xffff)
+    let q = initiator_queue()
+    ka.visit_outbound_msg(test_peer(1), mut s, mut q, now_ns)
+    s
+}
+
+test "keepalive: unanswered keepalive disconnects after the timeout" {
+    let ka = KeepaliveBehavior.new()
+    ka.timeout_ns = 10 * SECOND_NS
+    let s = awaiting_reply(mut ka, 0)
+    let q = initiator_queue()
+    ka.visit_housekeeping(test_peer(1), mut s, mut q, 10 * SECOND_NS - 1)
+    assert !has_disconnect_for(queued(mut q), test_peer(1)) && s.connection == ConnectionState.Initialized
+
+    ka.visit_housekeeping(test_peer(1), mut s, mut q, 10 * SECOND_NS)
+    assert has_disconnect_for(queued(mut q), test_peer(1))
+    assert s.connection == ConnectionState.Errored && s.error_count == 1
+}
+
+test "keepalive: answered keepalive keeps the peer" {
+    let ka = KeepaliveBehavior.new()
+    ka.timeout_ns = 10 * SECOND_NS
+    let s = awaiting_reply(mut ka, 0)
+    s.protocols.keepalive = .Client(.Response(0xffff))
+    let q = initiator_queue()
+    ka.visit_inbound_msg(test_peer(1), mut s, mut q, SECOND_NS)
+    ka.visit_housekeeping(test_peer(1), mut s, mut q, 60 * SECOND_NS)
+    let outs = queued(mut q)
+    assert !has_disconnect_for(outs, test_peer(1)) && s.connection == ConnectionState.Initialized && s.error_count == 0
+    // The next keep-alive goes out.
+    assert sends(outs, { m => m == AnyMessage.KeepAlive(.KeepAlive(0xffff)) }).len() == 1
+}
+
+test "keepalive: other messages do not put the deadline off" {
+    let ka = KeepaliveBehavior.new()
+    ka.timeout_ns = 10 * SECOND_NS
+    let s = awaiting_reply(mut ka, 0)
+    let q = initiator_queue()
+    ka.visit_inbound_msg(test_peer(1), mut s, mut q, 9 * SECOND_NS)
+    ka.visit_outbound_msg(test_peer(1), mut s, mut q, 9 * SECOND_NS)
+    ka.visit_housekeeping(test_peer(1), mut s, mut q, 10 * SECOND_NS)
+    assert has_disconnect_for(queued(mut q), test_peer(1))
+}
+
+test "keepalive: sent on demand only when the client has agency" {
+    let ka = KeepaliveBehavior.new()
+    let s = state_with(.Initialized, .Cold)
+    let q = initiator_queue()
+    ka.send_keepalive(test_peer(1), s, mut q)
+    assert sends(queued(mut q), { m => m is .KeepAlive(.KeepAlive(0xffff)) }).len() == 1
+    s.protocols.keepalive = .Server(1)
+    ka.send_keepalive(test_peer(1), s, mut q)
+    s = state_with(.Connected, .Cold)
+    ka.send_keepalive(test_peer(1), s, mut q)
+    assert queued(mut q).is_empty()
+}
+
+// discovery
+
+priv fn sharing_state() -> InitiatorState {
+    let s = state_with(.Initialized, .Cold)
+    s.protocols.handshake = accepted(13)
+    s
+}
+
+priv fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> peersharing.PeerAddress { .V4(std.sys.Ipv4Addr.from_octets([a, b, c, d]), port) }
+
+test "discovery: try take peers extracts from response" {
+    let disc = DiscoveryBehavior.new(DiscoveryConfig {})
+    let s = sharing_state()
+    s.protocols.peersharing = .Idle(.Response([v4(1, 2, 3, 4, 3000), v4(5, 6, 7, 8, 3001)]))
+    disc.try_take_peers(mut s)
+    assert disc.len() == 2 && s.protocols.peersharing == peersharing.State.Done
+    assert disc.drain_new_peers(9) == [PeerId { host: "1.2.3.4", port: 3000 }, PeerId { host: "5.6.7.8", port: 3001 }]
+}
+
+priv fn discovered(mark: u8, n: u64) -> DiscoveryBehavior {
+    let disc = DiscoveryBehavior.new(DiscoveryConfig { high_water_mark: mark })
+    for i in 1..=n { disc.discovered.insert(test_peer(i)) }
+    disc
+}
+
+test "discovery: drain returns up to count" {
+    let disc = discovered(100, 5)
+    assert disc.drain_new_peers(2) == [test_peer(1), test_peer(2)] && disc.len() == 3
+    assert disc.drain_new_peers(100).len() == 3 && disc.len() == 0
+}
+
+test "discovery: high water mark stops requests" {
+    let disc = discovered(3, 3)
+    let s = sharing_state()
+    let q = initiator_queue()
+    disc.visit_housekeeping(test_peer(9), mut s, mut q, 0)
+    assert queued(mut q).is_empty()
+}
+
+test "discovery: needs more peers when below mark" {
+    let disc = discovered(10, 4)
+    let s = sharing_state()
+    let q = initiator_queue()
+    disc.visit_housekeeping(test_peer(9), mut s, mut q, 0)
+    assert sends(queued(mut q), { m => m == AnyMessage.PeerSharing(.ShareRequest(6)) }).len() == 1
+}
+
+test "discovery: a long answer stops at the high water mark" {
+    let disc = DiscoveryBehavior.new(DiscoveryConfig { high_water_mark: 10 })
+    let peers: Vec<peersharing.PeerAddress> = []
+    for i in 0..600 { peers.push(v4(1, 1, (i / 250).to_u8(), (i % 250).to_u8(), 1)) }
+    let s = sharing_state()
+    s.protocols.peersharing = .Idle(.Response(peers))
+    disc.try_take_peers(mut s)
+    assert disc.len() == 10 && s.protocols.peersharing == peersharing.State.Done
+}
+
+// blockfetch
+
+priv fn far_range() -> BlockRange { BlockRange { from: .Origin, to: a_point(100, 0xaa) } }
+
+test "blockfetch: enqueue adds to queue" {
+    let bf = BlockFetchBehavior.new()
+    bf.enqueue(far_range())
+    assert bf.len() == 1 && bf.has_requests()
+    bf.enqueue(BlockRange { from: .Origin, to: .Origin })
+    assert bf.len() == 2
+}
+
+test "blockfetch: dispatch block emits event when streaming, once" {
+    let bf = BlockFetchBehavior.new()
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    s.protocols.blockfetch = .Streaming(.Some([0xbe, 0xef]))
+    bf.dispatch_block(test_peer(1), mut s, mut q)
+    bf.dispatch_block(test_peer(1), mut s, mut q)
+    assert events(queued(mut q)) == [InitiatorEvent.BlockBodyReceived(test_peer(1), [0xbe, 0xef])]
+    assert s.protocols.blockfetch == blockfetch.State.Streaming(.None)
+}
+
+test "blockfetch: dispatch block noop when idle" {
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    BlockFetchBehavior.new().dispatch_block(test_peer(1), mut s, mut q)
+    assert queued(mut q).is_empty()
+}
+
+test "blockfetch: inbound while busy keeps the next range queued" {
+    let bf = BlockFetchBehavior.new()
+    let s = state_with(.Initialized, .Warm)
+    s.protocols.blockfetch = .Busy(far_range())
+    bf.enqueue(far_range())
+    let q = initiator_queue()
+    bf.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty() && bf.len() == 1
+}
+
+test "blockfetch: housekeeping dispatches request for available peer" {
+    let bf = BlockFetchBehavior.new()
+    bf.enqueue(far_range())
+    let s = state_with(.Initialized, .Warm)
+    let q = initiator_queue()
+    bf.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert sends(queued(mut q), { m => m == AnyMessage.BlockFetch(.RequestRange(far_range())) }).len() == 1
+    assert !bf.has_requests()
+}
+
+// chainsync
+
+priv fn mock_tip() -> chainsync.Tip { chainsync.Tip { point: a_point(100, 0xaa), block_no: 100 } }
+priv fn mock_header() -> chainsync.HeaderContent { .Later { era: 1, cbor: b"\x81\x00" } }
+
+/// The events for `data`, and whether it was a violation. Draining twice changes nothing.
+priv fn drain_events(move data: chainsync.Data<chainsync.HeaderContent>) -> (Vec<InitiatorEvent>, bool) {
+    let cs = ChainSyncBehavior.new()
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    s.protocols.chainsync = .Idle(move data)
+    cs.drain_data(test_peer(1), mut s, mut q)
+    cs.drain_data(test_peer(1), mut s, mut q)
+    (events(queued(mut q)), s.violation)
+}
+
+test "chainsync: drain content emits header event" {
+    assert drain_events(.Content(mock_header(), mock_tip())) == ([InitiatorEvent.BlockHeaderReceived(test_peer(1), mock_header(), mock_tip())], false)
+}
+
+test "chainsync: drain rollback emits rollback event" {
+    assert drain_events(.Rollback(.Origin, mock_tip())) == ([InitiatorEvent.RollbackReceived(test_peer(1), .Origin, mock_tip())], false)
+}
+
+test "chainsync: drain intersection emits found event" {
+    assert drain_events(.Intersection(.Origin, mock_tip())) == ([InitiatorEvent.IntersectionFound(test_peer(1), .Origin, mock_tip())], false)
+}
+
+test "chainsync: drain no intersection emits not found event and sets violation" {
+    assert drain_events(.NoIntersection(mock_tip())) == ([InitiatorEvent.IntersectNotFound(test_peer(1), mock_tip())], true)
+}
+
+test "chainsync: housekeeping starts sync for hot initialized peer" {
+    let cs = ChainSyncBehavior.new()
+    let s = state_with(.Initialized, .Hot)
+    let q = initiator_queue()
+    cs.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty()
+    cs.start([.Origin])
+    cs.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert sends(queued(mut q), { m => m == AnyMessage.ChainSync(.FindIntersect([.Origin])) }).len() == 1
+}
+
+test "chainsync: housekeeping skips non hot peer" {
+    let cs = ChainSyncBehavior.new()
+    cs.start([.Origin])
+    let q = initiator_queue()
+    let s = state_with(.Initialized, .Warm)
+    cs.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    s = state_with(.Connected, .Hot)
+    cs.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty()
+}
+
+test "chainsync: tagged requests next when continue sync" {
+    let cs = ChainSyncBehavior.new()
+    let s = InitiatorState.new()
+    s.protocols.chainsync = .Idle(.Drained)
+    let q = initiator_queue()
+    cs.visit_tagged(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty()
+    s.continue_sync = true
+    cs.visit_tagged(test_peer(1), mut s, mut q, 0)
+    assert sends(queued(mut q), { m => m == AnyMessage.ChainSync(.RequestNext) }).len() == 1
+}
+
+test "chainsync: direct requests" {
+    let cs = ChainSyncBehavior.new()
+    let q = initiator_queue()
+    cs.request_intersection(test_peer(1), [.Origin], mut q)
+    cs.request_next(test_peer(1), mut q)
+    assert sends_to(queued(mut q), test_peer(1), { _ => true }) == [AnyMessage.ChainSync(.FindIntersect([.Origin])), AnyMessage.ChainSync(.RequestNext)]
+}
+
+// leios
+
+test "leiosnotify: dispatch emits notification event" {
+    let l = LeiosNotifyBehavior {}
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    s.protocols.leios_notify = .Idle(.Some(.BlockOffer(.Origin, 10)))
+    l.dispatch(test_peer(1), mut s, mut q)
+    l.dispatch(test_peer(1), mut s, mut q)
+    assert events(queued(mut q)) == [InitiatorEvent.EbNotification(test_peer(1), .BlockOffer(.Origin, 10))]
+}
+
+test "leiosnotify: housekeeping requests next only when ready and idle" {
+    let l = LeiosNotifyBehavior {}
+    let q = initiator_queue()
+    let s = InitiatorState.new()
+    l.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    // Initialized, but on a version without Leios.
+    s.connection = .Initialized
+    l.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    s.protocols.handshake = accepted(14)
+    l.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty()
+    s.protocols.handshake = accepted(15)
+    l.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert sends(queued(mut q), { m => m == AnyMessage.LeiosNotify(.RequestNext) }).len() == 1
+}
+
+test "leiosfetch: dispatch emits fetched event once" {
+    let l = LeiosFetchBehavior.new()
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    let d = leiosfetch.Delivered { eb: .Origin, response: .Block([1]) }
+    s.protocols.leios_fetch = .Idle(.Some(d.clone()))
+    l.dispatch(test_peer(1), mut s, mut q)
+    l.dispatch(test_peer(1), mut s, mut q)
+    assert events(queued(mut q)) == [InitiatorEvent.EbFetched(test_peer(1), d)]
+}
+
+test "leiosfetch: housekeeping sends request for available peer" {
+    let l = LeiosFetchBehavior.new()
+    l.enqueue(test_peer(1), .Block(.Origin))
+    let q = initiator_queue()
+    // Not on a Leios version: the request stays queued.
+    let s = state_with(.Initialized, .Warm)
+    l.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty() && l.len() == 1
+    s.protocols.handshake = accepted(15)
+    l.visit_housekeeping(test_peer(2), mut s, mut q, 0)
+    assert queued(mut q).is_empty() && l.len() == 1
+    l.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    assert sends(queued(mut q), { m => m == AnyMessage.LeiosFetch(.BlockRequest(.Origin)) }).len() == 1 && l.len() == 0
+}
+
+test "leiosfetch: a transactions request carries its bitmaps" {
+    let l = LeiosFetchBehavior.new()
+    let bitmaps = leiosfetch.Bitmaps.all(3)?
+    l.enqueue(test_peer(1), .BlockTxs(.Origin, bitmaps.clone()))
+    let s = state_with(.Initialized, .Warm)
+    s.protocols.handshake = accepted(15)
+    let q = initiator_queue()
+    l.serve_next(test_peer(1), mut s, mut q)
+    assert sends(queued(mut q), { m => m == AnyMessage.LeiosFetch(.BlockTxsRequest(.Origin, bitmaps.clone())) }).len() == 1
+}
+
+test "leiosfetch: inbound while awaiting keeps the next request queued" {
+    let l = LeiosFetchBehavior.new()
+    let s = state_with(.Initialized, .Warm)
+    s.protocols.handshake = accepted(handshake.n2n.LEIOS_MIN_VERSION)
+    s.protocols.leios_fetch = .AwaitingBlock(.Origin)
+    l.enqueue(test_peer(1), .Block(.Origin))
+    let q = initiator_queue()
+    l.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert queued(mut q).is_empty() && l.len() == 1
+}
+
+test "leiosfetch: disconnect purges queued requests" {
+    let l = LeiosFetchBehavior.new()
+    l.enqueue(test_peer(1), .Block(.Origin))
+    l.enqueue(test_peer(2), .Block(.Origin))
+    l.enqueue(test_peer(1), .Block(.Origin))
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    l.visit_disconnected(test_peer(1), mut s, mut q, 0)
+    assert l.len() == 1 && l.requests[0].pid == test_peer(2)
+    l.visit_errored(test_peer(2), mut s, mut q, 0)
+    assert l.len() == 0
+}
+
+// unsent requests
+
+test "try send request refuses keepalive response" {
+    let s = InitiatorState.new()
+    let q = initiator_queue()
+    s.protocols.keepalive = .Server(7)
+    assert !s.try_send_request(test_peer(61), .KeepAlive(.ResponseKeepAlive(7)), mut q)
+    assert queued(mut q).is_empty()
+    s.protocols.keepalive = keepalive.State.new()
+    assert s.try_send_request(test_peer(61), .KeepAlive(.KeepAlive(7)), mut q)
+    assert !s.try_send_request(test_peer(61), .KeepAlive(.KeepAlive(7)), mut q)
+    assert queued(mut q).len() == 1
+}
+
+test "a message only our own side sends is refused from the peer" {
+    // Each is legal in the first state of its protocol, but only for the client.
+    let ours: Vec<AnyMessage> = [
+        .Handshake(.Propose(one_version(13)))
+        .KeepAlive(.KeepAlive(1))
+        .KeepAlive(.Done)
+        .PeerSharing(.ShareRequest(1))
+        .PeerSharing(.Done)
+        .BlockFetch(.RequestRange(far_range()))
+        .BlockFetch(.ClientDone)
+        .ChainSync(.RequestNext)
+        .ChainSync(.FindIntersect([]))
+        .ChainSync(.Done)
+        .TxSubmission(.Init)
+        .LeiosNotify(.RequestNext)
+        .LeiosNotify(.Quit)
+        .LeiosFetch(.BlockRequest(.Origin))
+        .LeiosFetch(.BlockTxsRequest(.Origin, leiosfetch.Bitmaps.new()))
+        .LeiosFetch(.Done)
+    ]
+    for m in ours {
+        let p = Protocols.new()
+        assert (try p.apply_inbound(m, false)) is .Err(.AgencyIsOurs)
+        assert (try p.apply_inbound(m, true)).is_ok()
+        let s = InitiatorState.new()
+        s.apply_inbound(m)
+        assert s.violation
+    }
+}

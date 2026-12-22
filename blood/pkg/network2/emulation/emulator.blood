@@ -1,0 +1,107 @@
+/// An interface without a network: rules decide what each emulated peer answers. Time is whatever
+/// the caller says it is, and chance comes from a seed, so a run can be repeated exactly.
+namespace pallas.network2
+
+/// How emulated peers behave.
+pub trait Rules<M> {
+    /// Queues what the peer does about `msg`. `jitter_ns` is the delay drawn for this message.
+    fn reply_to(mut r: Self, pid: PeerId, msg: M, jitter_ns: u64, mut queue: ReplyQueue<M>);
+    fn should_connect(mut r: Self, pid: PeerId) -> bool { true }
+    /// Draws the delay before a reply.
+    fn jitter_ns(mut r: Self) -> u64;
+}
+
+priv struct Delayed<M> {
+    due_ns: u64
+    event: InterfaceEvent<M>
+}
+
+/// Events waiting for their time.
+pub struct ReplyQueue<M> {
+    priv now_ns: u64
+    priv items: Vec<Delayed<M>>
+}
+
+pub fn ReplyQueue.new<M>() -> ReplyQueue<M> { ReplyQueue { now_ns: 0, items: [] } }
+pub fn ReplyQueue.len<M>(q: ReplyQueue<M>) -> u64 { q.items.len() }
+
+/// Delivers `event` after `delay_ns`.
+pub fn ReplyQueue.push<M>(mut q: ReplyQueue<M>, delay_ns: u64, move event: InterfaceEvent<M>) {
+    q.items.push(Delayed { due_ns: q.now_ns.saturating_add(delay_ns), event: move event })
+}
+
+pub fn ReplyQueue.push_jittered_msg<M>(mut q: ReplyQueue<M>, pid: PeerId, move msg: M, jitter_ns: u64) {
+    let msgs: Vec<M> = []
+    msgs.push(move msg)
+    q.push(jitter_ns, .Recv(pid.clone(), move msgs))
+}
+
+pub fn ReplyQueue.push_jittered_disconnect<M>(mut q: ReplyQueue<M>, pid: PeerId, jitter_ns: u64) {
+    q.push(jitter_ns, .Disconnected(pid.clone()))
+}
+
+/// When the next event is due.
+pub fn ReplyQueue.next_due<M>(q: ReplyQueue<M>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for d in q.items { if best is .None || d.due_ns < (best ?? 0) { best = .Some(d.due_ns) } }
+    best
+}
+
+/// Takes the earliest event due by now; among equals, the one queued first.
+priv fn take_due<M: std.Storable>(mut q: ReplyQueue<M>) -> Option<InterfaceEvent<M>> {
+    let due = q.next_due()?
+    if due > q.now_ns { return .None }
+    for i in 0..q.items.len() {
+        if q.items[i].due_ns != due { continue }
+        match move (try q.items.remove(i)).ok() {
+            .Some(d) => { return .Some(move d.event) }
+            .None => { return .None }
+        }
+    }
+    .None
+}
+
+pub struct Emulator<M, R> {
+    pub rules: R
+    /// Commands not acted on yet: they wait for the next look at the clock.
+    priv inbox: Fifo<InterfaceCommand<M>>
+    pub pending: ReplyQueue<M>
+}
+
+pub fn Emulator.new<M, R: Rules<M>>(move rules: R) -> Emulator<M, R> {
+    Emulator { rules: move rules, inbox: Fifo.new(), pending: ReplyQueue.new() }
+}
+
+/// When the next event is due, once the commands so far were acted on.
+pub fn Emulator.next_due<M, R>(e: Emulator<M, R>) -> Option<u64> { e.pending.next_due() }
+
+impl<R: Rules<AnyMessage>> Interface<AnyMessage> for Emulator<AnyMessage, R> {
+    fn dispatch(mut i: Self, move cmd: InterfaceCommand<AnyMessage>) { i.inbox.push(move cmd) }
+
+    fn next_event(mut i: Self, now_ns: u64) -> Option<InterfaceEvent<AnyMessage>> {
+        i.pending.now_ns = std.num.max(i.pending.now_ns, now_ns)
+        while i.inbox.pop() is .Some(cmd) {
+            match cmd {
+                .Connect(pid) => {
+                    let delay = i.rules.jitter_ns()
+                    let event: InterfaceEvent<AnyMessage> = if i.rules.should_connect(pid) {
+                        .Connected(pid.clone())
+                    } else {
+                        .Error(pid.clone(), InterfaceError { text: "connection refused" })
+                    }
+                    i.pending.push(delay, move event)
+                }
+                .Disconnect(pid) => {
+                    let delay = i.rules.jitter_ns()
+                    i.pending.push_jittered_disconnect(pid, delay)
+                }
+                .Send(pid, msg) => {
+                    i.pending.push(0, .Sent(pid.clone(), msg.clone()))
+                    let delay = i.rules.jitter_ns()
+                    i.rules.reply_to(pid, msg, delay, mut i.pending)
+                }
+            }
+        }
+        take_due(mut i.pending)
+    }
+}

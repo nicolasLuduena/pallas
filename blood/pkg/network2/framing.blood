@@ -1,0 +1,255 @@
+/// Multiplexed segments and the reassembly of messages from them. Pure: bytes in, messages out.
+namespace pallas.network2
+
+/// Bytes of a segment header.
+pub const HEADER_LEN: u64 = 8
+
+/// The header of a multiplexed segment.
+@derive(Eq, Copy, Show)
+pub struct Header {
+    /// Microseconds, on the sender's own clock.
+    pub timestamp: u32
+    /// Mini-protocol number, with the mode bit `PROTOCOL_SERVER`.
+    pub protocol: u16
+    pub payload_len: u16
+}
+
+pub fn Header.from_bytes(b: [u8; 8]) -> Header {
+    Header {
+        timestamp: (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+        protocol: (b[4].to_u16() << 8) | b[5].to_u16()
+        payload_len: (b[6].to_u16() << 8) | b[7].to_u16()
+    }
+}
+
+pub fn Header.push(h: Header, mut out: std.bytes.Bytes) {
+    out.push_u32_be(h.timestamp)
+    out.push_u16_be(h.protocol)
+    out.push_u16_be(h.payload_len)
+}
+
+/// A segment: its header and the payload that follows it.
+pub struct Segment {
+    pub header: Header
+    pub payload: Vec<u8>
+}
+
+/// Why inbound bytes end a connection.
+@derive(Eq, Show, Copy)
+pub enum FrameError {
+    TooLarge { limit: u64, seen: u64 }
+    /// Too much is buffered on channels that have no limit of their own.
+    SharedLimit { seen: u64 }
+    /// A whole CBOR item that is not a message of its channel.
+    NotAMessage { len: u64 }
+    Malformed
+    TooDeep
+    /// A segment without payload, which the node refuses too.
+    EmptySegment
+}
+
+pub fn FrameError.text(e: FrameError) -> str {
+    match e {
+        .TooLarge { limit, seen } => "message of at least $seen bytes exceeds the size limit of $limit bytes"
+        .SharedLimit { seen } => "$seen bytes buffered on channels with no size limit of their own exceed their shared limit of $SHARED_SIZE_LIMIT bytes"
+        .NotAMessage { len } => "CBOR item of $len bytes is not a valid message"
+        .Malformed => "malformed CBOR"
+        .TooDeep => "CBOR nesting exceeds the limit of ${pallas.codec.MAX_NESTING} levels"
+        .EmptySegment => "segment without payload"
+    }
+}
+
+/// Bytes that the channels with no limit of their own may buffer together.
+pub const SHARED_SIZE_LIMIT: u64 = 65_535
+
+/// The bytes received on one channel past its last complete message.
+struct PartialMessage {
+    bytes: Vec<u8>
+    scanner: pallas.codec.Scanner
+}
+
+/// Partial inbound messages of one connection, per channel. A channel keeps state only while it
+/// holds part of a message.
+///
+/// Each message is one CBOR item. Every inbound byte is scanned once to find where its message
+/// ends, and the message is decoded once, when the item is whole; bytes of it the decoder leaves
+/// unread are dropped. Limits are checked after each segment, so at most one segment beyond them
+/// is held.
+pub struct ChannelBuffers {
+    priv channels: Map<u16, PartialMessage>
+    /// Bytes buffered on the channels with no limit of their own.
+    priv shared: u64
+    priv limits_enabled: bool
+}
+
+/// Empty buffers, with size limits on.
+pub fn ChannelBuffers.new() -> ChannelBuffers { ChannelBuffers { channels: Map.new(), shared: 0, limits_enabled: true } }
+
+/// Accepts messages of any size. Malformed ones still fail.
+pub fn ChannelBuffers.disable_size_limits(mut b: ChannelBuffers) { b.limits_enabled = false }
+
+/// Channels that hold part of a message.
+pub fn ChannelBuffers.len(b: ChannelBuffers) -> u64 { b.channels.len() }
+pub fn ChannelBuffers.is_empty(b: ChannelBuffers) -> bool { b.channels.len() == 0 }
+
+/// The bytes held for `channel`.
+pub fn ChannelBuffers.held(b: ChannelBuffers, channel: u16) -> [u8] {
+    if b.channels.get_view(channel) is .Some(p) { p.bytes.view_of() } else { [] }
+}
+
+/// Adds the payload of one segment on `channel`, given without its mode bit, and returns the
+/// messages it completes. After a failure nothing is held for the channel: drop the connection.
+pub fn ChannelBuffers.absorb<M: Message>(mut b: ChannelBuffers, channel: u16, chunk: [u8]) -> Vec<M> fails { FrameError } {
+    let own_limit = size_limit(channel)
+    let limit: Option<u64> = if b.limits_enabled { .Some(own_limit ?? SHARED_SIZE_LIMIT) } else { .None }
+    let at = b.channels.ensure(channel, PartialMessage { bytes: [], scanner: pallas.codec.Scanner.new() })
+    let held = b.channels.values_view()[at].bytes.len()
+    let result = {
+        let slots = b.channels.values_view_mut()
+        slots[at].bytes.push_bytes(chunk)
+        try take_messages<M>(mut slots[at], channel, limit)
+    }
+    let held_now = if result.is_ok() { b.channels.values_view()[at].bytes.len() } else { 0 }
+    if held_now == 0 { b.channels.remove(channel) }
+
+    if own_limit is .None {
+        b.shared = b.shared - held + held_now
+        if b.limits_enabled && b.shared > SHARED_SIZE_LIMIT {
+            let seen = b.shared
+            b.shared -= held_now
+            b.channels.remove(channel)
+            fail .SharedLimit { seen }
+        }
+    }
+    result?
+}
+
+priv fn check_size(limit: Option<u64>, len: u64) fails { FrameError } {
+    if limit is .Some(max) && len > max { fail .TooLarge { limit: max, seen: len } }
+}
+
+/// Decodes one whole CBOR item: a message, `.None` when the decoder consumes the item without
+/// one, or a failure when it returns none and leaves bytes of it.
+priv fn decode_item<M: Message>(channel: u16, item: [u8]) -> Option<M> fails { FrameError } {
+    let rest = std.slice.to_vec(item)
+    let m: Option<M> = M.from_payload(channel, mut rest)
+    if m is .None && !rest.is_empty() { fail .NotAMessage { len: item.len() } }
+    m
+}
+
+/// Decodes every message the buffered bytes complete, then drops their bytes.
+priv fn take_messages<M: Message>(mut p: PartialMessage, channel: u16, limit: Option<u64>) -> Vec<M> fails { FrameError } {
+    let msgs: Vec<M> = []
+    // The first byte not yet taken, and the first byte the scanner sees.
+    let start: u64 = 0
+    let origin: u64 = 0
+    // Where the whole items after one the decoder skipped begin, and where each of them ends.
+    let skipped_from: Option<u64> = .None
+    let ends: Vec<u64> = []
+
+    loop {
+        let scanned = try p.scanner.scan(p.bytes[origin..])
+        let end: u64 = 0
+        match scanned {
+            .Ok(.Some(n)) => { end = origin + n }
+            .Ok(.None) => { break }
+            // Some encoders declare more array items than they write, and their decoders ignore
+            // the count. Such a message ends at the byte the scanner refuses.
+            .Err(.Malformed) if skipped_from is .None => {
+                end = origin + p.scanner.position() + 1
+                check_size(limit, end - start)?
+                let item = std.slice.to_vec(p.bytes[start..end])
+                let m: Option<M> = M.from_payload(channel, mut item)
+                match move m {
+                    .Some(msg) => { msgs.push(move msg) }
+                    .None => { fail .Malformed }
+                }
+                start = end
+                origin = end
+                p.scanner = pallas.codec.Scanner.new()
+                continue
+            }
+            .Err(.Malformed) => { fail .Malformed }
+            .Err(.TooDeep) => { fail .TooDeep }
+        }
+        check_size(limit, end - start)?
+        if skipped_from is .Some(_) {
+            ends.push(end)
+        } else {
+            match move decode_item<M>(channel, p.bytes[start..end])? {
+                .Some(msg) => { msgs.push(move msg) }
+                .None => { skipped_from = .Some(end) }
+            }
+        }
+        start = end
+    }
+
+    // A decoder that consumes an item without a message skips it, as for a channel it does not
+    // handle. It is offered the whole items after it in one payload, which such a decoder clears
+    // in one call.
+    if skipped_from is .Some(from) && from < start {
+        let item = std.slice.to_vec(p.bytes[from..start])
+        let before = item.len()
+        let m: Option<M> = M.from_payload(channel, mut item)
+        // The rest of the item the call stopped in is dropped, as when it is decoded alone. A
+        // call that returns no message must end an item.
+        let used = start - std.num.min(item.len(), before)
+        let next: u64 = 0
+        while next < ends.len() && ends[next] < used { next += 1 }
+        if m is .None && ends[next] > used {
+            fail .NotAMessage { len: ends[next] - (if next == 0 { from } else { ends[next - 1] }) }
+        }
+        if move m is .Some(msg) { msgs.push(move msg) }
+        // Each item the call left is decoded alone, so the work stays linear whatever the
+        // decoder consumes per call.
+        for i in next + 1..ends.len() {
+            if move decode_item<M>(channel, p.bytes[ends[i - 1]..ends[i]])? is .Some(msg) { msgs.push(move msg) }
+        }
+    }
+
+    p.scanner.remove_prefix(start - origin)
+    // The bytes left all arrived in this segment, after the last message it completed, so moving
+    // them out of the old buffer stays linear.
+    if start > 0 {
+        p.bytes = std.slice.to_vec(p.bytes[start..])
+        p.scanner.shrink_to_fit()
+    }
+    check_size(limit, p.bytes.len())?
+    msgs
+}
+
+/// The segments that carry `payload`, back to back and ready to write. `protocol` includes the
+/// mode bit.
+pub fn push_segments(mut out: std.bytes.Bytes, protocol: u16, timestamp: u32, payload: [u8]) {
+    let at: u64 = 0
+    while at < payload.len() {
+        let n = std.num.min(payload.len() - at, MAX_SEGMENT_PAYLOAD_LENGTH)
+        Header { timestamp, protocol, payload_len: n.to_u16() }.push(mut out)
+        out.push_bytes(payload[at..at + n])
+        at += n
+    }
+}
+
+/// The payload split as `push_segments` splits it.
+pub fn chunks(payload: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < payload.len() {
+        let n = std.num.min(payload.len() - at, MAX_SEGMENT_PAYLOAD_LENGTH)
+        out.push(std.slice.to_vec(payload[at..at + n]))
+        at += n
+    }
+    out
+}
+
+/// The first whole segment of `data` from `at` on, if it is all there. Its payload is
+/// `data[at + 8..at + 8 + payload_len]`.
+pub fn segment_at(data: [u8], at: u64) -> Option<Header> fails { FrameError } {
+    if at > data.len() || data.len() - at < HEADER_LEN { return .None }
+    let raw: [u8; 8] = [0; 8]
+    for i in 0..8 { raw[i] = data[at + i] }
+    let h = Header.from_bytes(raw)
+    if h.payload_len == 0 { fail .EmptySegment }
+    if data.len() - at - HEADER_LEN < h.payload_len { return .None }
+    .Some(h)
+}

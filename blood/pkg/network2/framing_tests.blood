@@ -1,0 +1,490 @@
+namespace pallas.network2
+
+priv struct Sample {
+    channel: u16
+    raw: Vec<u8>
+}
+
+/// One message of every variant of every protocol, as Rust Pallas encodes it.
+priv fn samples() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<Sample> = []
+    for line in vector_lines("messages.txt")? {
+        let f = line.split(" ")
+        out.push(Sample { channel: std.num.parse_u64(f[0])?.to_u16(), raw: unhex(f[1])? })
+    }
+    out
+}
+
+priv fn fpoint() -> Point { .Specific(42, [0xabu8; 32].to_vec()) }
+
+priv fn cbor_bytes(len: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let body: Vec<u8> = []
+    body.resize_u8(len, 7)
+    e.bytes(body)
+    cbor.Encoder.finish(move e)
+}
+
+/// `raw` in pieces of `size` bytes.
+priv fn pieces(raw: Vec<u8>, size: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let to = std.num.min(at + size, raw.len())
+        out.push(std.slice.to_vec(raw[at..to]))
+        at = to
+    }
+    out
+}
+
+/// Feeds `chunks` as consecutive segments, collecting the payload of each message.
+priv fn feed(mut b: ChannelBuffers, channel: u16, chunks: Vec<Vec<u8>>) -> Vec<Vec<u8>> fails { FrameError } {
+    let out: Vec<Vec<u8>> = []
+    for c in chunks {
+        for m in b.absorb<AnyMessage>(channel, c)? { out.push(m.payload()) }
+    }
+    out
+}
+
+priv fn halves(raw: Vec<u8>, split: u64) -> Vec<Vec<u8>> { [std.slice.to_vec(raw[..split]), std.slice.to_vec(raw[split..])] }
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+test "every message is one CBOR item and survives every split" {
+    provide { std.sys.Host } {
+        for s in samples()? {
+            let scanner = pallas.codec.Scanner.new()
+            assert scanner.scan(s.raw)? == Option.Some(s.raw.len())
+            for split in 0..=s.raw.len() {
+                let b = ChannelBuffers.new()
+                let got = feed(mut b, s.channel, halves(s.raw, split))?
+                assert got == [s.raw.clone()]
+                assert b.is_empty()
+            }
+        }
+    }
+}
+
+test "several messages in one segment are delivered in order" {
+    let msgs: Vec<Vec<u8>> = [b"\x81\x00", pallas.codec.to_vec(chainsync.Message<u64>.FindIntersect([fpoint()])), b"\x81\x07"]
+    let segment = joined(msgs)
+    // The start of a fourth message waits for the next segment.
+    segment.push(0x81)
+    let b = ChannelBuffers.new()
+    assert feed(mut b, 2, [segment])? == msgs
+    assert feed(mut b, 2, [[0x01]])? == [b"\x81\x01".to_vec()]
+    assert b.is_empty()
+}
+
+test "channels reassemble independently" {
+    let one = pallas.codec.to_vec(chainsync.Message<u64>.FindIntersect([fpoint()]))
+    let two = pallas.codec.to_vec(blockfetch.Message.Block(cbor_bytes(500)))
+    let b = ChannelBuffers.new()
+    assert feed(mut b, 2, [std.slice.to_vec(one[..5])])?.is_empty()
+    assert feed(mut b, 3, [std.slice.to_vec(two[..300])])?.is_empty()
+    assert feed(mut b, 2, [std.slice.to_vec(one[5..])])? == [one]
+    assert feed(mut b, 3, [std.slice.to_vec(two[300..])])? == [two]
+}
+
+/// A message on `channel` padded with about `n` bytes.
+priv fn padded(channel: u16, n: u64) -> Vec<u8> {
+    let filler: Vec<u8> = []
+    filler.resize_u8(n, 1)
+    if channel == 0 {
+        let text = ""
+        for _ in 0..n { text.push("x") }
+        return pallas.codec.to_vec(handshake.Message<handshake.n2n.VersionData>.Refuse(.Refused(14, text)))
+    }
+    if channel == 2 {
+        return pallas.codec.to_vec(chainsync.Message<chainsync.HeaderContent>.RollForward(.Later { era: 6, cbor: cbor_bytes(n) }, chainsync.Tip { point: fpoint(), block_no: 7 }))
+    }
+    if channel == 3 { return pallas.codec.to_vec(blockfetch.Message.Block(filler)) }
+    if channel == 4 { return pallas.codec.to_vec(txsubmission.Message.ReplyTxs([txsubmission.EraTxBody { era: 6, body: filler }])) }
+    if channel == 10 {
+        let peers: Vec<peersharing.PeerAddress> = []
+        for _ in 0..n / 10 { peers.push(.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 3001)) }
+        return pallas.codec.to_vec(peersharing.Message.SharePeers(peers))
+    }
+    if channel == 18 { return pallas.codec.to_vec(leiosnotify.Message.BlockAnnouncement(cbor_bytes(n))) }
+    pallas.codec.to_vec(leiosfetch.Message.BlockTxs([cbor_bytes(n)]))
+}
+
+/// A message as close under `target` bytes as the padding allows.
+priv fn sized(channel: u16, target: u64) -> Vec<u8> {
+    let n = target - std.num.min(target, padded(channel, 0).len())
+    loop {
+        let raw = padded(channel, n)
+        if raw.len() <= target {
+            assert target - raw.len() < 16
+            break raw
+        }
+        n -= 1
+    }
+}
+
+test "messages up to each channel limit are delivered, and none over it" {
+    for channel in [0u16, 2, 3, 4, 10, 18, 19] {
+        let limit = size_limit(channel) ?? 0
+        let under = sized(channel, limit)
+        let over = sized(channel, limit + 40)
+        assert over.len() > limit
+
+        // Full segments, as a sender splits a message.
+        let b = ChannelBuffers.new()
+        assert feed(mut b, channel, pieces(under, MAX_SEGMENT_PAYLOAD_LENGTH))? == [under.clone()]
+
+        // Uneven segments, the last carrying a second message after it.
+        let tail = padded(channel, 0)
+        let b = ChannelBuffers.new()
+        assert feed(mut b, channel, pieces(joined([under.clone(), tail.clone()]), 7_777))? == [under, tail]
+
+        let b = ChannelBuffers.new()
+        let r = try feed(mut b, channel, pieces(over, MAX_SEGMENT_PAYLOAD_LENGTH))
+        assert r is .Err(.TooLarge { limit: l, .. }) && l == limit
+        assert b.is_empty()
+
+        let b = ChannelBuffers.new()
+        b.disable_size_limits()
+        assert feed(mut b, channel, pieces(over, MAX_SEGMENT_PAYLOAD_LENGTH))? == [over]
+    }
+}
+
+test "one byte over the limit is refused, the limit itself is not" {
+    // Two byte strings of three bytes of head each, on a channel without its own limit.
+    let exact = cbor_bytes(SHARED_SIZE_LIMIT - 3)
+    assert exact.len() == SHARED_SIZE_LIMIT
+    let b = ChannelBuffers.new()
+    assert feed(mut b, 999, [exact])?.is_empty()
+    let b = ChannelBuffers.new()
+    assert (try feed(mut b, 999, pieces(cbor_bytes(SHARED_SIZE_LIMIT - 2), 40_000))) is .Err(.TooLarge { limit: 65_535, .. })
+}
+
+/// The start of a message whose map claims more entries than will ever come.
+priv fn never_ends() -> Vec<u8> { b"\x82\x00\xbb\xff\xff\xff\xff\xff\xff\xff\xff" }
+
+test "a message that never ends is refused past the limit" {
+    for channel in [0u16, 2, 3, 4, 8, 10, 18, 19, 999] {
+        let limit = size_limit(channel) ?? SHARED_SIZE_LIMIT
+        let b = ChannelBuffers.new()
+        let zeros: Vec<u8> = []
+        zeros.resize_u8(if limit > 1_000_000 { 50_000 } else { 1000 }, 0)
+        let next = never_ends()
+        let sent: u64 = 0
+        let err = loop {
+            sent += next.len()
+            let r = try b.absorb<AnyMessage>(channel, next)
+            if r is .Err(e) { break e }
+            assert r is .Ok(msgs) && msgs.is_empty()
+            next = zeros.clone()
+        }
+        assert err == FrameError.TooLarge { limit, seen: sent }
+        assert sent > limit && sent <= limit + zeros.len()
+        assert b.is_empty()
+    }
+}
+
+test "a complete item over the limit in one segment is refused" {
+    let b = ChannelBuffers.new()
+    let r = try feed(mut b, 0, [padded(0, 10_000)])
+    assert r is .Err(e) && e.text().ends_with("exceeds the size limit of 5760 bytes")
+    assert r is .Err(.TooLarge { limit: 5_760, .. })
+}
+
+test "malformed bytes are refused and dropped" {
+    // A break with no open container.
+    let b = ChannelBuffers.new()
+    assert (try feed(mut b, 2, [b"\xff\x00".to_vec()])) is .Err(.Malformed)
+    assert b.is_empty()
+
+    // Well-formed CBOR that is no chain-sync message, after a valid one.
+    let b = ChannelBuffers.new()
+    let r = try feed(mut b, 2, [b"\x81\x00\x82\x18\x63\x64nope".to_vec()])
+    assert r is .Err(e) && e == FrameError.NotAMessage { len: 8 }
+    assert b.is_empty()
+
+    // Nesting deeper than the scanner follows.
+    let deep: Vec<u8> = []
+    deep.resize_u8(pallas.codec.MAX_NESTING + 1, 0x81)
+    let b = ChannelBuffers.new()
+    b.disable_size_limits()
+    assert (try feed(mut b, 3, [deep])) is .Err(.TooDeep)
+    assert b.is_empty()
+}
+
+test "every reserved or misplaced head is refused on every channel" {
+    for channel in [0u16, 2, 3, 4, 8, 10, 18, 19, 999] {
+        for head in [0x1cu8, 0x1d, 0x1e, 0x1f, 0x3c, 0x3f, 0x5c, 0x7d, 0x9e, 0xbc, 0xdf, 0xfc, 0xfe, 0xff] {
+            let b = ChannelBuffers.new()
+            assert (try feed(mut b, channel, [[0x82, 0x00, head]])) is .Err(.Malformed)
+            assert b.is_empty()
+        }
+    }
+}
+
+test "unsupported channels are skipped" {
+    let b = ChannelBuffers.new()
+    assert feed(mut b, 999, [b"\x82\x01\x02".to_vec(), b"\x82\x01\x02".to_vec()])?.is_empty()
+    assert b.is_empty() && b.shared == 0
+}
+
+/// Feeds a message that never ends in 16-byte segments; returns the heap bytes that took.
+priv fn feed_endless(mut b: ChannelBuffers, channel: u16, len: u64) -> u64 fails { FrameError } {
+    let _ = b.absorb<AnyMessage>(channel, never_ends())?
+    let zeros: [u8; 16] = [0; 16]
+    let before = std.perf.heap_bytes()
+    for _ in 0..len / 16 {
+        let msgs = b.absorb<AnyMessage>(channel, zeros)?
+        assert msgs.is_empty()
+    }
+    std.perf.heap_bytes() - before
+}
+
+test "reassembly is linear in the bytes received" {
+    // Copying or decoding the whole buffer on every segment would take hundreds of gigabytes.
+    let b = ChannelBuffers.new()
+    b.disable_size_limits()
+    assert feed_endless(mut b, 0, 1 << 20)? < 32 << 20
+    let b = ChannelBuffers.new()
+    assert feed_endless(mut b, 19, 4 << 20)? < 128 << 20
+    assert b.held(19).len() == (4 << 20) + 11
+}
+
+test "channels without a limit share one" {
+    let segment = never_ends()
+    segment.resize_u8(1_000, 0)
+    let b = ChannelBuffers.new()
+    let channel: u16 = 1_000
+    let err = loop {
+        let r = try b.absorb<AnyMessage>(channel, segment)
+        if r is .Err(e) { break e }
+        channel += 1
+    }
+    assert err == FrameError.SharedLimit { seen: 66_000 }
+    assert err.text().ends_with("exceed their shared limit of 65535 bytes")
+    assert b.len() == 65 && b.shared == 65_000
+
+    // Channels with their own limit are not counted against it.
+    let partial = pieces(padded(3, 500_000), MAX_SEGMENT_PAYLOAD_LENGTH)
+    partial.truncate(partial.len() - 1)
+    assert feed(mut b, 3, partial)?.is_empty()
+    assert b.shared == 65_000
+
+    // The opt-out lifts the shared limit too.
+    let b = ChannelBuffers.new()
+    b.disable_size_limits()
+    for c in 1_000..1_100 { assert feed(mut b, c.to_u16(), [segment.clone()])?.is_empty() }
+    assert b.len() == 100
+}
+
+test "whole items on skipped channels leave nothing buffered" {
+    // Nesting that keeps a deep scanner stack until the item ends.
+    let deep: Vec<u8> = []
+    deep.resize_u8(60_000, 0x81)
+    deep.push(0)
+    let b = ChannelBuffers.new()
+    for c in 1_000..1_100 { assert feed(mut b, c.to_u16(), [deep.clone()])?.is_empty() }
+    assert b.is_empty() && b.shared == 0
+
+    // The start of the next item is all a channel keeps.
+    deep.push(0x82)
+    assert feed(mut b, 1_000, [deep])?.is_empty()
+    assert b.held(1_000) == b"\x82" && b.shared == 1
+    let p = b.channels.get_view(1_000) ?? { fail std.NotFound {} }
+    assert p.bytes.cap() < 64 && p.scanner.capacity() < 64
+}
+
+/// A decoder that skips every payload.
+priv struct Skipper {}
+
+impl Message for Skipper {
+    fn channel(m: Self) -> u16 { 999 }
+    fn payload(m: Self) -> Vec<u8> { [] }
+    fn from_payload(channel: u16, mut payload: Vec<u8>) -> Option<Self> {
+        payload.clear()
+        .None
+    }
+}
+
+test "a skipped channel is decoded at most twice per segment" {
+    // Each call to the decoder costs a copy of what it is offered.
+    let segment: Vec<u8> = []
+    segment.resize_u8(MAX_SEGMENT_PAYLOAD_LENGTH, 0)
+    let b = ChannelBuffers.new()
+    let allocs = std.perf.heap_allocs()
+    assert b.absorb<Skipper>(999, segment)?.is_empty()
+    assert std.perf.heap_allocs() - allocs < 100
+    assert b.is_empty()
+
+    // Whole items are skipped, and the start of the next one waits.
+    let segment: Vec<u8> = []
+    segment.resize_u8(100, 0)
+    segment.push_bytes(b"\x82\x00")
+    assert b.absorb<Skipper>(999, segment)?.is_empty()
+    assert b.held(999) == b"\x82\x00" && b.shared == 2
+    assert b.absorb<Skipper>(999, [0])?.is_empty()
+    assert b.is_empty() && b.shared == 0
+}
+
+/// A decoder of small integers: it skips 0, decodes 1 to 8 and the two-byte item `18 n`, and
+/// refuses anything else without consuming it. It waits while `18 n` is incomplete. It reads only
+/// the head of `82 n ..`, skips only the head of `81 ..`, and decodes 16 without consuming it. It
+/// skips up to three bytes from 0x21, and on 0x22 it appends ten bytes and returns no message.
+@derive(Eq, Copy, Show)
+priv struct Picky { n: u8 }
+
+impl Message for Picky {
+    fn channel(m: Self) -> u16 { 999 }
+    fn payload(m: Self) -> Vec<u8> { [m.n] }
+    fn from_payload(channel: u16, mut payload: Vec<u8>) -> Option<Self> {
+        if payload.is_empty() { return .None }
+        let first = payload[0]
+        if first == 0 || first == 0x81 {
+            payload.consume(1)
+            return .None
+        }
+        if first <= 8 {
+            payload.consume(1)
+            return .Some(Picky { n: first })
+        }
+        if first == 0x10 { return .Some(Picky { n: 0x10 }) }
+        if first == 0x21 {
+            payload.consume(std.num.min(payload.len(), 3))
+            return .None
+        }
+        if first == 0x22 {
+            for _ in 0..10 { payload.push(0) }
+            return .None
+        }
+        if (first == 0x18 || first == 0x82) && payload.len() > 1 {
+            let n = payload[1]
+            payload.consume(2)
+            return .Some(Picky { n })
+        }
+        .None
+    }
+}
+
+priv fn feed_picky(raw: Vec<u8>, split: u64) -> Vec<u8> needs { std.test.Asserts } fails { FrameError } {
+    let b = ChannelBuffers.new()
+    let out: Vec<u8> = []
+    for part in halves(raw, split) {
+        let r = try b.absorb<Picky>(999, part)
+        if r is .Err(_) { assert b.is_empty() }
+        for m in r? { out.push(m.n) }
+    }
+    assert b.is_empty()
+    out
+}
+
+test "messages after a skipped item are all decoded" {
+    // The fifth case splits inside its last item after a skipped one. After it, an item gives the
+    // same messages after a skipped one as alone.
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = [
+        ([0, 1, 0, 2], [1, 2])
+        ([0, 0, 1], [1])
+        ([0, 0, 0, 3, 0, 4, 5], [3, 4, 5])
+        ([1, 0, 2], [1, 2])
+        ([0, 1, 0x18, 5], [1, 5])
+        ([0x82, 1, 2], [1])
+        ([0, 0x82, 1, 2], [1])
+        ([0, 0x82, 1, 0x82, 7, 0], [1])
+        ([0, 0, 0x82, 1, 2, 0x82, 3, 4, 5], [1, 3, 5])
+        ([0x10, 1], [16, 1])
+        ([0, 0x10, 1], [16, 1])
+    ]
+    for (raw, want) in cases {
+        for split in 0..=raw.len() { assert feed_picky(raw, split)? == want }
+    }
+    // An item the decoder refuses, or skips only in part, fails after a skipped item as it does
+    // alone, also when the call stops inside a later item or grows its payload.
+    let refused_cases: Vec<Vec<u8>> = [
+        [9, 3], [0, 9, 3], [0, 1, 9], [0x81, 0], [0, 0x81, 0], [0, 1, 0x81, 0], [0, 0x21, 0, 0x81, 0], [0x22], [0, 0x22]
+    ]
+    for raw in refused_cases {
+        for split in 0..=raw.len() { assert (try feed_picky(raw, split)) is .Err(.NotAMessage { .. }) }
+    }
+}
+
+test "items after a skipped one are decoded in linear time" {
+    // Decoding the items from one shared payload would copy half the square of the segment, 2 GB.
+    let segment: Vec<u8> = []
+    segment.resize_u8(MAX_SEGMENT_PAYLOAD_LENGTH, 0)
+    let b = ChannelBuffers.new()
+    let before = std.perf.heap_bytes()
+    assert b.absorb<Picky>(999, segment)?.is_empty()
+    assert b.is_empty()
+    segment[segment.len() - 1] = 1
+    assert b.absorb<Picky>(999, segment)? == [Picky { n: 1 }]
+    assert std.perf.heap_bytes() - before < 32 << 20
+}
+
+test "peer addresses from released encoders are accepted" {
+    // Released encoders declare eight items for an IPv6 address and write six.
+    let old_v6: Vec<u8> = b"\x88\x01\x00\x00\x00\x01\x19\x0b\xb9"
+    let new_v6: Vec<u8> = b"\x86\x01\x00\x00\x00\x01\x19\x0b\xb9"
+    let v4: Vec<u8> = b"\x83\x00\x1a\x01\x00\x00\x0a\x19\x0b\xb9"
+    let open: Vec<u8> = b"\x82\x01\x9f"
+    let close: Vec<u8> = b"\xff"
+    let done: Vec<u8> = b"\x81\x02"
+
+    let one_old = joined([open.clone(), old_v6.clone(), close.clone()])
+    let one_new = joined([open.clone(), new_v6.clone(), close.clone()])
+    let two_old = joined([open.clone(), old_v6.clone(), old_v6.clone(), close.clone()])
+    let two_new = joined([open.clone(), new_v6.clone(), new_v6.clone(), close.clone()])
+    let cases: Vec<(Vec<u8>, Vec<Vec<u8>>)> = [
+        (one_old.clone(), [one_new.clone()])
+        (joined([open.clone(), v4.clone(), old_v6.clone(), v4.clone(), close.clone()]), [joined([open.clone(), v4.clone(), new_v6.clone(), v4.clone(), close.clone()])])
+        (two_old.clone(), [two_new.clone()])
+        (joined([two_old.clone(), one_old.clone()]), [two_new.clone(), one_new.clone()])
+    ]
+    for (raw, lists) in cases {
+        let want = lists.clone()
+        want.push(done.clone())
+        let both = joined([raw.clone(), done.clone()])
+        for split in 0..=both.len() {
+            let b = ChannelBuffers.new()
+            assert feed(mut b, 10, halves(both, split))? == want
+            assert b.is_empty()
+        }
+    }
+
+    // An unknown address kind still fails.
+    one_old[4] = 5
+    let b = ChannelBuffers.new()
+    assert (try feed(mut b, 10, [one_old])).is_err()
+}
+
+test "segment headers" {
+    let h = Header { timestamp: 0x01020304, protocol: 0x8002, payload_len: 5 }
+    let out = std.bytes.Bytes.new()
+    h.push(mut out)
+    assert out.view_of() == b"\x01\x02\x03\x04\x80\x02\x00\x05"
+    assert Header.from_bytes(b"\x01\x02\x03\x04\x80\x02\x00\x05") == h
+    for n in 0..5 {
+        assert segment_at(out, 0)? is .None
+        out.push_byte(n.to_u8())
+    }
+    assert segment_at(out, 0)? == Option.Some(h)
+    assert segment_at(out, 6)? is .None && segment_at(out, 13)? is .None && segment_at(out, 14)? is .None
+    assert (try segment_at(b"\x00\x00\x00\x00\x00\x02\x00\x00", 0)) is .Err(.EmptySegment)
+}
+
+test "a message is split into full segments" {
+    let payload: Vec<u8> = []
+    for i in 0..MAX_SEGMENT_PAYLOAD_LENGTH + 10 { payload.push((i % 251).to_u8()) }
+    let out = std.bytes.Bytes.new()
+    push_segments(mut out, 0x8003, 77, payload)
+    assert out.len() == payload.len() + 16
+    let first = segment_at(out, 0)? ?? { fail std.NotFound {} }
+    assert first == Header { timestamp: 77, protocol: 0x8003, payload_len: 65_535 }
+    let second = segment_at(out, 8 + 65_535)? ?? { fail std.NotFound {} }
+    assert second == Header { timestamp: 77, protocol: 0x8003, payload_len: 10 }
+    let parts = chunks(payload)
+    assert parts.len() == 2 && joined(parts) == payload
+    assert joined([std.slice.to_vec(out.view_of()[8..65_543]), std.slice.to_vec(out.view_of()[65_551..])]) == payload
+    assert chunks([]).is_empty()
+}

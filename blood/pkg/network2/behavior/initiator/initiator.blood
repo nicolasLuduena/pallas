@@ -1,0 +1,391 @@
+/// The behaviour of a node that opens connections: finds peers, keeps the best of them connected,
+/// follows their chains and fetches blocks.
+namespace pallas.network2
+
+/// How active a peer is.
+@derive(Eq, Copy, Show)
+pub enum PromotionTag {
+    /// Known, not connected.
+    Cold
+    /// Connected, running only what keeps the connection.
+    Warm
+    /// Running every mini-protocol.
+    Hot
+    Banned
+}
+
+/// What the initiator tracks about one peer.
+pub struct InitiatorState {
+    pub connection: ConnectionState
+    pub promotion: PromotionTag
+    pub protocols: Protocols
+    /// The peer broke a protocol.
+    pub violation: bool
+    /// Survives reconnections.
+    pub error_count: u32
+    pub continue_sync: bool
+    pub sync_next_deferred: bool
+    pub unsent: UnsentRequests
+    /// The range sent and not completely answered.
+    pub in_flight: Option<BlockRange>
+    /// When the handshake must be complete.
+    pub handshake_deadline: Option<u64>
+    /// When the peer must have answered the keep-alive in flight.
+    pub keepalive_deadline: Option<u64>
+}
+
+pub fn InitiatorState.new() -> InitiatorState {
+    InitiatorState {
+        connection: .New
+        promotion: .Cold
+        protocols: Protocols.new()
+        violation: false
+        error_count: 0
+        continue_sync: false
+        sync_next_deferred: false
+        unsent: UnsentRequests.new()
+        in_flight: .None
+        handshake_deadline: .None
+        keepalive_deadline: .None
+    }
+}
+
+pub fn InitiatorState.is_initialized(s: InitiatorState) -> bool { s.connection == ConnectionState.Initialized }
+pub fn InitiatorState.version(s: InitiatorState) -> Option<handshake.n2n.VersionData> { s.protocols.version() }
+pub fn InitiatorState.accepted_version(s: InitiatorState) -> Option<u64> { s.protocols.handshake.accepted_version() }
+pub fn InitiatorState.supports_leios(s: InitiatorState) -> bool { s.protocols.supports_leios() }
+
+pub fn InitiatorState.supports_peer_sharing(s: InitiatorState) -> bool {
+    s.version() is .Some(v) && (v.peer_sharing() ?? 0) > 0
+}
+
+/// Moves the state for a message sent to the peer.
+pub fn InitiatorState.apply_msg(mut s: InitiatorState, m: AnyMessage) {
+    if (try s.protocols.apply(m)).is_err() { s.violation = true }
+}
+
+/// Moves the state for a message from the peer.
+pub fn InitiatorState.apply_inbound(mut s: InitiatorState, m: AnyMessage) {
+    if (try s.protocols.apply_inbound(m, false)).is_err() { s.violation = true }
+}
+
+/// Back to the first state, except for the error count.
+pub fn InitiatorState.reset(mut s: InitiatorState) {
+    let error_count = s.error_count
+    s = InitiatorState.new()
+    s.error_count = error_count
+}
+
+/// Counts an error against the peer and marks its connection unusable.
+priv fn fail_connection(mut s: InitiatorState) {
+    s.connection = .Errored
+    s.error_count = s.error_count.saturating_add(1)
+}
+
+/// Pushes `m` when it is a request, its channel has none unsent, and the protocol can take it.
+pub fn InitiatorState.try_send_request(mut s: InitiatorState, pid: PeerId, m: AnyMessage, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) -> bool {
+    try_push_request(pid, s.protocols, mut s.unsent, m, mut out)
+}
+
+/// Pushes the deferred chain-sync `RequestNext`, if there is one and it can go now.
+pub fn InitiatorState.try_send_deferred_next(mut s: InitiatorState, pid: PeerId, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) -> bool {
+    if !s.sync_next_deferred || !s.try_send_request(pid, .ChainSync(.RequestNext), mut out) { return false }
+    s.sync_next_deferred = false
+    true
+}
+
+/// Takes the block range pushed for this peer and not sent yet.
+pub fn InitiatorState.take_unsent_range(mut s: InitiatorState) -> Option<BlockRange> {
+    match move s.unsent.take(blockfetch.CHANNEL_ID) {
+        .Some(.BlockFetch(.RequestRange(range))) => .Some(range)
+        _ => .None
+    }
+}
+
+/// What the application can ask of the initiator.
+pub enum InitiatorCommand {
+    /// Track this peer and connect to it when there is room.
+    IncludePeer(PeerId)
+    Housekeeping
+    /// Follow the chain of hot peers from the best of these points.
+    StartSync(Vec<Point>)
+    /// Ask the peer for its next header.
+    ContinueSync(PeerId)
+    RequestBlocks(BlockRange)
+    /// Not implemented, in Pallas either: the command is ignored.
+    SendTx(PeerId, txsubmission.EraTxId, txsubmission.EraTxBody)
+    /// Fetch an endorser block from a peer that offered it.
+    FetchEb(PeerId, Point)
+    FetchEbTxs(PeerId, Point, leiosfetch.Bitmaps)
+    BanPeer(PeerId)
+    /// Back to cold: disconnect, keep knowing it.
+    DemotePeer(PeerId)
+}
+
+/// What the initiator tells the application.
+@derive(Eq)
+pub enum InitiatorEvent {
+    /// The handshake is complete, with this version and the data agreed on.
+    PeerInitialized(PeerId, u64, handshake.n2n.VersionData)
+    IntersectionFound(PeerId, Point, chainsync.Tip)
+    /// None of the points is on the peer's chain.
+    IntersectNotFound(PeerId, chainsync.Tip)
+    BlockHeaderReceived(PeerId, chainsync.HeaderContent, chainsync.Tip)
+    RollbackReceived(PeerId, Point, chainsync.Tip)
+    BlockBodyReceived(PeerId, Vec<u8>)
+    /// Never emitted, in Pallas either.
+    TxRequested(PeerId, txsubmission.EraTxId)
+    EbNotification(PeerId, leiosnotify.Notification)
+    EbFetched(PeerId, leiosfetch.Delivered)
+}
+
+/// A sub-behaviour. The initiator calls every one of them at each step in a peer's life.
+pub trait PeerVisitor {
+    fn visit_connected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    fn visit_disconnected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    fn visit_errored(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    fn visit_discovered(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    /// After the state took a message from the peer.
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    /// After the state took a message sent to the peer.
+    fn visit_outbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    /// After a command changed the state.
+    fn visit_tagged(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {}
+}
+
+@derive(Copy)
+priv enum Hook { Connected, Disconnected, Errored, Discovered, InboundMsg, OutboundMsg, Tagged, Housekeeping }
+
+priv fn visit<V: PeerVisitor>(mut v: V, hook: Hook, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+    match hook {
+        .Connected => PeerVisitor.visit_connected(mut v, pid, mut state, mut out, now_ns)
+        .Disconnected => PeerVisitor.visit_disconnected(mut v, pid, mut state, mut out, now_ns)
+        .Errored => PeerVisitor.visit_errored(mut v, pid, mut state, mut out, now_ns)
+        .Discovered => PeerVisitor.visit_discovered(mut v, pid, mut state, mut out, now_ns)
+        .InboundMsg => PeerVisitor.visit_inbound_msg(mut v, pid, mut state, mut out, now_ns)
+        .OutboundMsg => PeerVisitor.visit_outbound_msg(mut v, pid, mut state, mut out, now_ns)
+        .Tagged => PeerVisitor.visit_tagged(mut v, pid, mut state, mut out, now_ns)
+        .Housekeeping => PeerVisitor.visit_housekeeping(mut v, pid, mut state, mut out, now_ns)
+    }
+}
+
+pub struct InitiatorBehavior {
+    pub promotion: PromotionBehavior
+    pub connection: ConnectionBehavior
+    pub handshake: HandshakeBehavior
+    pub keepalive: KeepaliveBehavior
+    pub discovery: DiscoveryBehavior
+    pub blockfetch: BlockFetchBehavior
+    pub chainsync: ChainSyncBehavior
+    pub leiosnotify: LeiosNotifyBehavior
+    pub leiosfetch: LeiosFetchBehavior
+    pub peers: Map<PeerId, InitiatorState>
+    pub outbound: OutboundQueue<AnyMessage, InitiatorEvent>
+}
+
+/// The default sub-behaviours, on mainnet. Assign to a field to configure one.
+pub fn InitiatorBehavior.new() -> InitiatorBehavior {
+    InitiatorBehavior {
+        promotion: PromotionBehavior.new(PromotionConfig {})
+        connection: ConnectionBehavior.new()
+        handshake: HandshakeBehavior.new(handshake.n2n.default_table(MAINNET_MAGIC))
+        keepalive: KeepaliveBehavior.new()
+        discovery: DiscoveryBehavior.new(DiscoveryConfig {})
+        blockfetch: BlockFetchBehavior.new()
+        chainsync: ChainSyncBehavior.new()
+        leiosnotify: LeiosNotifyBehavior {}
+        leiosfetch: LeiosFetchBehavior.new()
+        peers: Map.new()
+        outbound: OutboundQueue.new()
+    }
+}
+
+/// The order matters: promotion decides before connection acts on it.
+priv fn visit_all(mut b: InitiatorBehavior, hook: Hook, pid: PeerId, mut state: InitiatorState, now_ns: u64) {
+    visit(mut b.promotion, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.connection, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.handshake, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.keepalive, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.discovery, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.blockfetch, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.chainsync, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.leiosnotify, hook, pid, mut state, mut b.outbound, now_ns)
+    visit(mut b.leiosfetch, hook, pid, mut state, mut b.outbound, now_ns)
+}
+
+/// Takes a peer's state out, to work on it beside the rest of the behaviour. Put it back with
+/// `put_state`.
+priv fn take_state(mut b: InitiatorBehavior, i: u64) -> InitiatorState {
+    let slots = b.peers.values_view_mut()
+    std.mem.replace(mut slots[i], InitiatorState.new())
+}
+
+priv fn put_state(mut b: InitiatorBehavior, i: u64, move state: InitiatorState) {
+    let slots = b.peers.values_view_mut()
+    slots[i] = move state
+}
+
+pub fn InitiatorBehavior.on_inbound_msg(mut b: InitiatorBehavior, pid: PeerId, m: AnyMessage, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_state(mut b, i)
+    state.apply_inbound(m)
+    visit_all(mut b, .InboundMsg, pid, mut state, now_ns)
+    put_state(mut b, i, move state)
+}
+
+/// The transport sent `m`.
+pub fn InitiatorBehavior.on_outbound_msg(mut b: InitiatorBehavior, pid: PeerId, m: AnyMessage, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_state(mut b, i)
+    clear_unsent(state.protocols, mut state.unsent, m)
+    state.apply_msg(m)
+    visit_all(mut b, .OutboundMsg, pid, mut state, now_ns)
+    put_state(mut b, i, move state)
+}
+
+priv fn on_connected(mut b: InitiatorBehavior, pid: PeerId, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_state(mut b, i)
+    state.connection = .Connected
+    visit_all(mut b, .Connected, pid, mut state, now_ns)
+    put_state(mut b, i, move state)
+}
+
+priv fn on_disconnected(mut b: InitiatorBehavior, pid: PeerId, now_ns: u64) {
+    if b.peers.index_of_opt(pid) is .Some(i) {
+        let state = take_state(mut b, i)
+        state.connection = .Disconnected
+        visit_all(mut b, .Disconnected, pid, mut state, now_ns)
+        state.reset()
+        put_state(mut b, i, move state)
+    }
+    serve_block_fetch(mut b)
+}
+
+priv fn on_errored(mut b: InitiatorBehavior, pid: PeerId, now_ns: u64) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let state = take_state(mut b, i)
+    fail_connection(mut state)
+    visit_all(mut b, .Errored, pid, mut state, now_ns)
+    put_state(mut b, i, move state)
+}
+
+priv fn on_discovered(mut b: InitiatorBehavior, pid: PeerId, now_ns: u64) {
+    let state = InitiatorState.new()
+    visit_all(mut b, .Discovered, pid, mut state, now_ns)
+    b.peers.insert(pid.clone(), move state)
+}
+
+priv fn on_tagged(mut b: InitiatorBehavior, i: u64, pid: PeerId, move state: InitiatorState, now_ns: u64) {
+    visit_all(mut b, .Tagged, pid, mut state, now_ns)
+    put_state(mut b, i, move state)
+}
+
+/// Peers known but unused are forgotten, oldest first, once there are this many times
+/// `max_peers`: peers name others for free, and each name costs memory here.
+priv const KNOWN_PER_TRACKED: u64 = 4
+
+priv fn move_discovered_into_promotion(mut b: InitiatorBehavior, now_ns: u64) {
+    let deficit = b.promotion.peer_deficit()
+    if deficit == 0 { return }
+    for pid in b.discovery.drain_new_peers(deficit) {
+        if b.peers.contains(pid) { continue }
+        if b.peers.len() >= b.promotion.max_peers().saturating_mul(KNOWN_PER_TRACKED) { forget_one_idle(mut b) }
+        on_discovered(mut b, pid, now_ns)
+    }
+}
+
+priv fn forget_one_idle(mut b: InitiatorBehavior) {
+    for i in 0..b.peers.len() {
+        let pid = b.peers.keys_view()[i].clone()
+        if b.peers.values_view()[i].connection == ConnectionState.New && !b.promotion.tracks(pid) {
+            let _ = b.peers.shift_remove(pid)
+            return
+        }
+    }
+}
+
+priv fn housekeeping(mut b: InitiatorBehavior, now_ns: u64) {
+    for i in 0..b.peers.len() {
+        let pid = b.peers.keys_view()[i].clone()
+        let state = take_state(mut b, i)
+        visit_all(mut b, .Housekeeping, pid, mut state, now_ns)
+        put_state(mut b, i, move state)
+    }
+    move_discovered_into_promotion(mut b, now_ns)
+}
+
+/// Sends the peer its queued Leios request now rather than at the next housekeeping.
+priv fn serve_leios_fetch(mut b: InitiatorBehavior, pid: PeerId) {
+    let .Some(i) = b.peers.index_of_opt(pid) else { return }
+    let slots = b.peers.values_view_mut()
+    b.leiosfetch.serve_next(pid, mut slots[i], mut b.outbound)
+}
+
+/// Sends one queued range to each peer that can take one, while there are any.
+priv fn serve_block_fetch(mut b: InitiatorBehavior) {
+    for i in 0..b.peers.len() {
+        if !b.blockfetch.has_requests() { return }
+        let pid = b.peers.keys_view()[i].clone()
+        let slots = b.peers.values_view_mut()
+        b.blockfetch.serve_next(pid, mut slots[i], mut b.outbound)
+    }
+}
+
+impl Behavior<AnyMessage, InitiatorEvent, InitiatorCommand> for InitiatorBehavior {
+    fn handle_io(mut b: Self, move event: InterfaceEvent<AnyMessage>, now_ns: u64) {
+        match event {
+            .Connected(pid) => on_connected(mut b, pid, now_ns)
+            .Disconnected(pid) => on_disconnected(mut b, pid, now_ns)
+            .Recv(pid, msgs) => { for m in msgs { b.on_inbound_msg(pid, m, now_ns) } }
+            .Sent(pid, m) => b.on_outbound_msg(pid, m, now_ns)
+            .Error(pid, _) => on_errored(mut b, pid, now_ns)
+            .Idle => housekeeping(mut b, now_ns)
+        }
+    }
+
+    fn execute(mut b: Self, move cmd: InitiatorCommand, now_ns: u64) {
+        match cmd {
+            .IncludePeer(pid) => {
+                let fresh = if b.peers.get_view(pid) is .Some(s) { s.connection == ConnectionState.New } else { true }
+                if fresh { on_discovered(mut b, pid, now_ns) }
+            }
+            .StartSync(points) => b.chainsync.start(points.clone())
+            .ContinueSync(pid) => {
+                let .Some(i) = b.peers.index_of_opt(pid) else { return }
+                let state = take_state(mut b, i)
+                state.continue_sync = true
+                on_tagged(mut b, i, pid, move state, now_ns)
+            }
+            .RequestBlocks(range) => {
+                b.blockfetch.enqueue(range.clone())
+                serve_block_fetch(mut b)
+            }
+            .Housekeeping => housekeeping(mut b, now_ns)
+            .BanPeer(pid) => {
+                let .Some(i) = b.peers.index_of_opt(pid) else { return }
+                let state = take_state(mut b, i)
+                b.promotion.ban_peer(pid, mut state)
+                on_tagged(mut b, i, pid, move state, now_ns)
+            }
+            .DemotePeer(pid) => {
+                let .Some(i) = b.peers.index_of_opt(pid) else { return }
+                let state = take_state(mut b, i)
+                state.promotion = .Cold
+                on_tagged(mut b, i, pid, move state, now_ns)
+            }
+            .SendTx(_, _, _) => {}
+            .FetchEb(pid, point) => {
+                b.leiosfetch.enqueue(pid, .Block(point.clone()))
+                serve_leios_fetch(mut b, pid)
+            }
+            .FetchEbTxs(pid, point, bitmaps) => {
+                b.leiosfetch.enqueue(pid, .BlockTxs(point.clone(), bitmaps.clone()))
+                serve_leios_fetch(mut b, pid)
+            }
+        }
+    }
+
+    fn next_output(mut b: Self) -> Option<BehaviorOutput<AnyMessage, InitiatorEvent>> { b.outbound.next() }
+}

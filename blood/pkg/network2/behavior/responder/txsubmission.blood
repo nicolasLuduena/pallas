@@ -1,0 +1,60 @@
+/// Pulls transactions from peers: ids first, then the transactions, then the next ids.
+namespace pallas.network2
+
+@derive(Copy)
+pub struct TxSubmissionResponderConfig {
+    /// Ids asked for at a time. The node allows a peer to ask for 10 at most.
+    pub max_tx_request: u16 = 10
+}
+
+pub struct TxSubmissionResponder {
+    pub config: TxSubmissionResponderConfig
+}
+
+pub fn TxSubmissionResponder.new(config: TxSubmissionResponderConfig) -> TxSubmissionResponder { TxSubmissionResponder { config } }
+
+/// Transactions asked for in one message may add up to this many bytes, as the peer states their
+/// sizes, so that an honest reply stays under `txsubmission.MESSAGE_SIZE_LIMIT`.
+priv const MAX_TXS_BYTES: u64 = 2_000_000
+
+/// Bytes the reply spends on each transaction beside its body.
+priv const TX_OVERHEAD: u64 = 16
+
+/// Asks for the next transactions wanted. The first goes alone if it is over the budget.
+priv fn request_wanted(pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>) {
+    let ids: Vec<txsubmission.EraTxId> = []
+    let bytes: u64 = 0
+    for t in state.tx_wanted {
+        bytes += t.size.to_u64() + TX_OVERHEAD
+        if bytes > MAX_TXS_BYTES && !ids.is_empty() { break }
+        ids.push(t.id.clone())
+    }
+    if ids.is_empty() { return }
+    let n = ids.len()
+    if state.try_send_request(pid, .TxSubmission(.RequestTxs(move ids)), mut out) { state.tx_wanted.drop_front(n) }
+}
+
+impl ResponderPeerVisitor for TxSubmissionResponder {
+    /// Acknowledges every id dealt with and asks for more. Blocking, so the peer answers when it
+    /// has some; that form needs all earlier ids acknowledged.
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !state.is_initialized() || !(state.protocols.tx_submission is .Idle(_)) || !state.tx_wanted.is_empty() { return }
+        let ask = txsubmission.Message.RequestTxIds { blocking: true, ack: state.tx_unacknowledged, req: v.config.max_tx_request }
+        if state.try_send_request(pid, .TxSubmission(ask), mut out) { state.tx_unacknowledged = 0 }
+    }
+
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        match move state.protocols.tx_submission.drain() {
+            .TxIds(ids) => {
+                state.tx_unacknowledged = state.tx_unacknowledged.saturating_add(ids.len().to_u16())
+                state.tx_wanted = ids
+                request_wanted(pid, mut state, mut out)
+            }
+            .Txs(txs) => {
+                for tx in txs { out.event(.TxReceived(pid.clone(), tx.clone())) }
+                request_wanted(pid, mut state, mut out)
+            }
+            .Empty => {}
+        }
+    }
+}
