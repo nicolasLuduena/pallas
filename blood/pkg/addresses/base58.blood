@@ -19,9 +19,9 @@ pub fn encode(data: [u8]) -> str {
     let limbs: Vec<u64> = []
     for i in zeros..data.len() {
         let carry = data[i].to_u64()
-        for k in 0..limbs.len() {
-            let t = (limbs[k] << 8) + carry
-            limbs[k] = t % LIMB_BASE
+        for limb in mut limbs {
+            let t = (limb << 8) + carry
+            limb = t % LIMB_BASE
             carry = t / LIMB_BASE
         }
         if carry > 0 { limbs.push(carry) }
@@ -51,9 +51,9 @@ pub fn decode(text: str) -> Vec<u8> fails { Error } {
     let limbs: Vec<u64> = []
     for i in zeros..raw.len() {
         let carry = digit(raw[i], i)?
-        for k in 0..limbs.len() {
-            let t = limbs[k] * 58 + carry
-            limbs[k] = t & 0xffff_ffff
+        for limb in mut limbs {
+            let t = limb * 58 + carry
+            limb = t & 0xffff_ffff
             carry = t >> 32
         }
         if carry > 0 { limbs.push(carry) }

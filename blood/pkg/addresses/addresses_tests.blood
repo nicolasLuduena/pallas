@@ -325,18 +325,18 @@ test "ledger: mingled pointers" {
     let bad32: Vec<u64> = [4_294_967_296, 9_999_999_999, std.u64.MAX]
     let bad16: Vec<u64> = [65536, 70000, 4_294_967_295, std.u64.MAX]
     for g in good {
-        assert pointer_at(prefix, g, g, g, 9)? == .Some(Pointer.new(g.to_u32(), g.to_u16(), g.to_u16()))
-        for b in bad32 { assert_out_of_range(prefix, b, g, g)? }
+        assert pointer_at(prefix, g, g, g, 9) == .Some(Pointer.new(g.to_u32(), g.to_u16(), g.to_u16()))
+        for b in bad32 { assert_out_of_range(prefix, b, g, g) }
         for b in bad16 {
-            assert_out_of_range(prefix, g, b, g)?
-            assert_out_of_range(prefix, g, g, b)?
+            assert_out_of_range(prefix, g, b, g)
+            assert_out_of_range(prefix, g, g, b)
         }
     }
-    assert pointer_at(prefix, std.u32.MAX.to_u64(), 65535, 65535, 9)? == .Some(Pointer.new(std.u32.MAX, std.u16.MAX, std.u16.MAX))
+    assert pointer_at(prefix, std.u32.MAX.to_u64(), 65535, 65535, 9) == .Some(Pointer.new(std.u32.MAX, std.u16.MAX, std.u16.MAX))
 }
 
 /// The pointer an address reads as; `.None` when refused.
-priv fn pointer_at(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64, protocol_major: u64) -> Option<Pointer> fails { std.Malformed } {
+priv fn pointer_at(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64, protocol_major: u64) -> Option<Pointer> {
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(prefix)
     pallas.addresses.varuint.write(mut bytes, slot)
@@ -352,9 +352,9 @@ priv fn pointer_at(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64, protocol
     if a.delegation is .Pointer(p) { .Some(p) } else { .None }
 }
 
-priv fn assert_out_of_range(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64) fails { std.Malformed } {
-    assert pointer_at(prefix, slot, tx_idx, cert_idx, 9)?.is_none()
-    for version in [6u64, 8] { assert pointer_at(prefix, slot, tx_idx, cert_idx, version)? == .Some(Pointer.new(0, 0, 0)) }
+priv fn assert_out_of_range(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64) {
+    assert pointer_at(prefix, slot, tx_idx, cert_idx, 9).is_none()
+    for version in [6u64, 8] { assert pointer_at(prefix, slot, tx_idx, cert_idx, version) == .Some(Pointer.new(0, 0, 0)) }
 }
 
 test "version 9 accepts zero padding inside its byte limits" {

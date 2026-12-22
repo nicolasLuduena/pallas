@@ -7,6 +7,7 @@ test "addresses in real blocks decode at their version" {
     provide { std.sys.Host } {
         let rows: u64 = 0
         let pointers: u64 = 0
+        let rewritten: u64 = 0
         for line in std.sys.Fs.read_text("pkg/addresses/vectors/chain.tsv")?.lines() {
             rows += 1
             let col = line.split("\t")
@@ -18,11 +19,22 @@ test "addresses in real blocks decode at their version" {
                 Address.from_output(raw, version)?.address
             }
             assert addr == Address.from_bytes(raw)?
-            assert addr.to_vec() == raw
+            if addr is .Shelley(s) && s.delegation is .Pointer(_) { pointers += 1 }
+            if addr.to_vec() != raw {
+                // alonzo27.block, testnet: a pointer past 64 bits, which the ledger keeps as 0, 0, 0
+                // and Pallas prints with the largest 64-bit value in each part.
+                rewritten += 1
+                let .Shelley(s) = addr else { assert false; return }
+                assert s.delegation == .Pointer(Pointer.new(0, 0, 0))
+                assert Address.from_output(raw, version)?.raw == raw
+                assert (try Address.from_output(raw, 9)).is_err()
+                assert col[4] == "alonzo27.block"
+                continue
+            }
             assert std.text.show(addr) == col[3]
             assert Address.from_str(col[3])? == addr
-            if addr is .Shelley(s) && s.delegation is .Pointer(_) { pointers += 1 }
         }
+        assert rewritten == 1
         assert rows == 1182 && pointers == 1
     }
 }
