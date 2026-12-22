@@ -1,0 +1,56 @@
+/// Fixed-size digests. Blood has no const generics, so each size is its own type.
+namespace pallas.crypto
+
+/// A 28-byte digest. On the wire, a CBOR byte string of exactly 28 bytes.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Hash28 {
+    pub bytes: [u8; 28]
+}
+
+/// Fails unless `data` holds exactly 28 bytes.
+pub fn Hash28.from_slice(data: [u8]) -> Hash28 fails { pallas.codec.Error } {
+    if data.len() != 28 {
+        fail pallas.codec.Error { at: 0, msg: "invalid hash size" }
+    }
+    let out: [u8; 28] = [0; 28]
+    for i in 0..28 { out[i] = data[i] }
+    Hash28 { bytes: out }
+}
+
+pub fn Hash28.to_hex(h: Hash28) -> str { std.enc.hex_str(h.bytes) }
+
+impl pallas.codec.Cbor for Hash28 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.bytes) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d.at()
+        let raw = d.bytes(data)?
+        Hash28.from_slice(raw) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+    }
+}
+
+/// A 32-byte digest. On the wire, a CBOR byte string of exactly 32 bytes.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Hash32 {
+    pub bytes: [u8; 32]
+}
+
+/// Fails unless `data` holds exactly 32 bytes.
+pub fn Hash32.from_slice(data: [u8]) -> Hash32 fails { pallas.codec.Error } {
+    if data.len() != 32 {
+        fail pallas.codec.Error { at: 0, msg: "invalid hash size" }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = data[i] }
+    Hash32 { bytes: out }
+}
+
+pub fn Hash32.to_hex(h: Hash32) -> str { std.enc.hex_str(h.bytes) }
+
+impl pallas.codec.Cbor for Hash32 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.bytes) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d.at()
+        let raw = d.bytes(data)?
+        Hash32.from_slice(raw) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+    }
+}

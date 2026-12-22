@@ -1,0 +1,44 @@
+namespace pallas.codec
+
+test "keep raw survives a non-minimal integer" {
+    let data: Vec<u8> = b"\x9f\x18\x01\x02\xff"
+    let v = decode<KeepRaw<Vec<u64>>>(data)?
+    assert v.inner.len() == 2
+    assert v.inner[0] == 1
+    assert to_vec(v) == data
+    assert to_vec(v.inner) == b"\x82\x01\x02"
+}
+
+test "truncated input fails" {
+    let r = try decode<Vec<u64>>(b"\x82\x01")
+    assert r.is_err()
+}
+
+test "primitives round-trip" {
+    assert to_vec(decode<Int>(b"\x3b\xff\xff\xff\xff\xff\xff\xff\xff")?) == b"\x3b\xff\xff\xff\xff\xff\xff\xff\xff"
+    assert decode<Option<u64>>(b"\xf6")? is .None
+    assert decode<Option<u64>>(b"\xf7")? is .None
+    assert decode<Option<bool>>(b"\xf5")? is .Some(true)
+    assert decode<str>(b"\x62hi")? == "hi"
+}
+
+test "errors carry the offset" {
+    let r = try decode<Vec<u64>>(b"\x82\x01\xf5")
+    match r {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.at == 2 }
+    }
+}
+
+test "nested" {
+    let v = decode<Vec<Vec<u64>>>(b"\x82\x81\x01\x80")?
+    assert v.len() == 2 && v[1].is_empty()
+}
+
+test "vector files are reachable" {
+    provide { std.sys.Host } {
+        let s = std.sys.Fs.read_text("../test_data/byron1.block")?
+        let raw = std.enc.hex_decode_vec(s.trim())?
+        assert raw.len() > 50
+    }
+}

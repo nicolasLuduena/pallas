@@ -1,0 +1,203 @@
+/// Core CBOR interface shared by every Pallas package: one error type, a decoder with
+/// minicbor semantics, and the `Cbor` trait.
+namespace pallas.codec
+
+/// Why decoding failed, and the byte offset where it did.
+@derive(Eq, Show)
+pub struct Error {
+    pub at: u64
+    pub msg: str
+}
+
+/// Limits wide enough for any on-chain item. Nesting is bounded by the caller, not here.
+priv fn wide_options() -> cbor.Options {
+    cbor.Options {
+        max_bytes: std.u64.MAX
+        max_depth: 65_536
+        max_items: std.u64.MAX
+        max_string_bytes: std.u64.MAX
+        allow_trailing: true
+    }
+}
+
+/// Forward cursor over a CBOR slice. `Copy`: save it to look ahead, assign it back to rewind.
+/// Every method takes the same `data` the decoder was made for.
+@derive(Copy)
+pub struct Decoder {
+    priv inner: cbor.Decoder
+}
+
+pub fn Decoder.new(data: [u8]) -> Decoder fails { Error } {
+    let inner = cbor.Decoder.new(data, wide_options()) catch { e => fail wrap(e) }
+    Decoder { inner }
+}
+
+pub fn Decoder.at(d: Decoder) -> u64 { d.inner.at() }
+
+/// Fails at the cursor with `msg`.
+pub fn Decoder.error(d: Decoder, msg: str) -> Error {
+    Error { at: d.inner.at(), msg: msg.clone() }
+}
+
+priv fn wrap(e: cbor.Error) -> Error {
+    Error { at: e.at, msg: std.text.show(e.fault) }
+}
+
+pub fn Decoder.peek(d: Decoder, data: [u8]) -> cbor.Kind fails { Error } {
+    d.inner.peek_kind(data) catch { e => fail wrap(e) }
+}
+
+pub fn Decoder.u64(mut d: Decoder, data: [u8]) -> u64 fails { Error } {
+    d.inner.u64(data) catch { e => fail wrap(e) }
+}
+
+pub fn Decoder.array(mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
+    d.inner.array(data) catch { e => fail wrap(e) }
+}
+
+/// Skips one whole item. Like minicbor, also steps over a break.
+pub fn Decoder.skip(mut d: Decoder, data: [u8]) fails { Error } {
+    if d.peek(data)? is cbor.Kind.Break {
+        d.inner.break_code(data) catch { e => fail wrap(e) }
+        return
+    }
+    d.inner.skip(data) catch { e => fail wrap(e) }
+}
+
+/// Number of pairs, or `.None` for an indefinite map that ends at a break.
+pub fn Decoder.map(mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
+    d.inner.map(data) catch { e => fail wrap(e) }
+}
+
+pub fn Decoder.tag(mut d: Decoder, data: [u8]) -> u64 fails { Error } {
+    d.inner.tag(data) catch { e => fail wrap(e) }
+}
+
+pub fn Decoder.bool(mut d: Decoder, data: [u8]) -> bool fails { Error } {
+    d.inner.bool(data) catch { e => fail wrap(e) }
+}
+
+pub fn Decoder.null(mut d: Decoder, data: [u8]) fails { Error } {
+    d.inner.null(data) catch { e => fail wrap(e) }
+}
+
+/// Byte string in either length form.
+pub fn Decoder.bytes(mut d: Decoder, data: [u8]) -> Vec<u8> fails { Error } {
+    d.inner.bytes(data) catch { e => fail wrap(e) }
+}
+
+/// Text string in either length form.
+pub fn Decoder.text(mut d: Decoder, data: [u8]) -> str fails { Error } {
+    d.inner.text(data) catch { e => fail wrap(e) }
+}
+
+/// Any CBOR integer, major type 0 or 1.
+pub fn Decoder.int(mut d: Decoder, data: [u8]) -> Int fails { Error } {
+    if d.peek(data)? is cbor.Kind.Negative {
+        let n = d.inner.neg(data) catch { e => fail wrap(e) }
+        Int { negative: true, n }
+    } else {
+        Int { negative: false, n: d.u64(data)? }
+    }
+}
+
+/// A CBOR integer: `n`, or `-1 - n` when `negative`. Covers the full wire range, which no
+/// machine integer does.
+@derive(Copy, Eq, Hash, Show)
+pub struct Int {
+    pub negative: bool
+    pub n: u64
+}
+
+/// A type with one CBOR wire form.
+pub trait Cbor {
+    fn encode(x: Self, mut e: cbor.Encoder);
+    fn decode(mut d: Decoder, data: [u8]) -> Self from {} fails { Error };
+}
+
+impl Cbor for u64 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.u64(data)? }
+}
+
+impl Cbor for bool {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.bool(x) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.bool(data)? }
+}
+
+impl Cbor for str {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.text(x) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.text(data)? }
+}
+
+impl Cbor for Int {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        if x.negative { e.neg(x.n) } else { e.u64(x.n) }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.int(data)? }
+}
+
+/// `null` or `undefined` is `.None`, as in minicbor.
+impl<T: Cbor> Cbor for Option<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Some(v) => T.encode(v, mut e)
+            .None => e.null()
+        }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        if d.peek(data)? is cbor.Kind.Null | .Undefined {
+            d.skip(data)?
+            return .None
+        }
+        .Some(T.decode(mut d, data)?)
+    }
+}
+
+impl<T: Cbor> Cbor for Vec<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(x.len())
+        for v in x { T.encode(v, mut e) }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let out: Vec<T> = []
+        match d.array(data)? {
+            .Some(n) => { for _ in 0..n { out.push(T.decode(mut d, data)?) } }
+            .None => {
+                while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
+                d.skip(data)?
+            }
+        }
+        out
+    }
+}
+
+/// A decoded value with the exact bytes it came from, so hashes survive odd encodings.
+/// `raw` is empty for a value built in memory.
+pub struct KeepRaw<T> {
+    pub inner: T
+    pub raw: Vec<u8>
+}
+
+impl<T: Cbor> Cbor for KeepRaw<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        if x.raw.is_empty() { T.encode(x.inner, mut e) } else { e.raw(x.raw) }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let from = d.at()
+        let inner = T.decode(mut d, data)?
+        KeepRaw { inner: move inner, raw: std.slice.to_vec(data[from..d.at()]) }
+    }
+}
+
+/// Decodes one item from the front of `data`; bytes after it are ignored, as in minicbor.
+pub fn decode<T: Cbor>(data: [u8]) -> T fails { Error } {
+    let d = Decoder.new(data)?
+    T.decode(mut d, data)?
+}
+
+pub fn to_vec<T: Cbor>(x: T) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    T.encode(x, mut e)
+    cbor.Encoder.finish(move e)
+}

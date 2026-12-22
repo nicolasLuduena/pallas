@@ -1,0 +1,11 @@
+namespace pallas.crypto
+
+test "hash round-trips and rejects a wrong size" {
+    let data: Vec<u8> = [0x58, 28]
+    for i in 0..28 { data.push(i.to_u8()) }
+    let h = pallas.codec.decode<Hash28>(data)?
+    assert h.bytes[27] == 27
+    assert pallas.codec.to_vec(h) == data
+    let bad = try pallas.codec.decode<Hash28>(b"\x43\x01\x02\x03")
+    assert bad.is_err()
+}

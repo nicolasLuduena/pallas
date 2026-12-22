@@ -1,0 +1,5 @@
+Package {
+    name: "pallas_codec"
+    version: "0.1.0"
+    deps: [Dep { name: "cbor", source: .Blood }]
+}
