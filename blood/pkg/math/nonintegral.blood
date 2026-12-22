@@ -1,0 +1,151 @@
+/// `Cardano.Ledger.NonIntegral` over raw fixed-point integers, step for step: the rounding of each
+/// intermediate decides the last digits of the result.
+namespace pallas.math
+
+/// The constants of one precision.
+priv struct Scale {
+    one: std.bigint.BigInt
+    /// `10^-24`, where both series stop.
+    eps: std.bigint.BigInt
+}
+
+priv fn scale_of(x: FixedDecimal) -> Scale {
+    let eps = if x.precision < 24 { std.bigint.BigInt.zero() } else { power_of_ten(x.precision - 24) }
+    Scale { one: x.multiplier.clone(), eps }
+}
+
+/// `a / b` toward zero, Haskell's `quot`.
+priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    a.div(b) catch { _ => fail Error.DivisionByZero }
+}
+
+/// `a / b` toward negative infinity, Haskell's `div`.
+priv fn div_floor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    let qr = a.div_rem(b) catch { _ => fail Error.DivisionByZero }
+    if !qr.1.is_zero() && a.is_neg() != b.is_neg() {
+        qr.0.sub(std.bigint.BigInt.one())
+    } else {
+        qr.0.clone()
+    }
+}
+
+/// `*` of `Data.Fixed`.
+priv fn mul_fixed(a: std.bigint.BigInt, b: std.bigint.BigInt, one: std.bigint.BigInt) -> std.bigint.BigInt {
+    // One is a power of ten, never zero.
+    div_floor(a.mul(b), one) ?? std.bigint.BigInt.zero()
+}
+
+/// `/` of `Data.Fixed`.
+priv fn div_fixed(a: std.bigint.BigInt, b: std.bigint.BigInt, one: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    div_floor(a.mul(one), b)?
+}
+
+/// `ipow'` for `n >= 0`. Squaring in this order fixes the rounding.
+priv fn power(x: std.bigint.BigInt, n: i64, s: Scale) -> std.bigint.BigInt {
+    if n <= 0 { return s.one.clone() }
+    if n % 2 == 0 {
+        let half = power(x, n / 2, s)
+        mul_fixed(half, half, s.one)
+    } else {
+        mul_fixed(x, power(x, n - 1, s), s.one)
+    }
+}
+
+/// `ipow`.
+priv fn ipow(x: std.bigint.BigInt, n: i64, s: Scale) -> std.bigint.BigInt fails { Error } {
+    if n < 0 { div_fixed(s.one, power(x, -n, s), s.one)? } else { power(x, n, s) }
+}
+
+/// `exp'`.
+priv fn exp_fixed(x: std.bigint.BigInt, s: Scale) -> std.bigint.BigInt fails { Error } {
+    if x.is_zero() { return s.one.clone() }
+    // `scaleExp`: the whole number at or above |x|.
+    let size = x.abs()
+    let steps = div_floor(size.add(s.one).sub(std.bigint.BigInt.one()), s.one)?
+    let n = steps.to_i64_checked() ?? std.i64.MAX
+    if n > MAX_EXPONENT {
+        // Above the limit 1 / e^|x| is far below the last digit of any allowed precision.
+        if x.is_neg() { return std.bigint.BigInt.zero() }
+        fail Error.ExponentTooLarge
+    }
+    let e = power(taylor_exp(quotient(size, steps)?, s)?, n, s)
+    if x.is_neg() { div_fixed(s.one, e, s.one)? } else { e }
+}
+
+/// `taylorExp`.
+priv fn taylor_exp(x: std.bigint.BigInt, s: Scale) -> std.bigint.BigInt fails { Error } {
+    let sum = s.one.clone()
+    let term = s.one.clone()
+    let divisor = s.one.clone()
+    for _ in 1..MAX_ITERATIONS {
+        term = div_fixed(mul_fixed(term, x, s.one), divisor, s.one)?
+        if term.abs() < s.eps { break }
+        sum = sum.add(term)
+        divisor = divisor.add(s.one)
+    }
+    sum
+}
+
+/// `exp1`.
+priv fn euler(s: Scale) -> std.bigint.BigInt fails { Error } { exp_fixed(s.one, s)? }
+
+/// `findE`: the `n` with `e^n <= x < e^(n+1)`.
+priv fn find_e(e: std.bigint.BigInt, x: std.bigint.BigInt, s: Scale) -> i64 fails { Error } {
+    let below = div_fixed(s.one, e, s.one)?
+    let above = e.clone()
+    let l: i64 = -1
+    let u: i64 = 1
+    while below > x || above < x {
+        below = mul_fixed(below, below, s.one)
+        above = mul_fixed(above, above, s.one)
+        l *= 2
+        u *= 2
+    }
+    while l + 1 != u {
+        let mid = l + (u - l) / 2
+        if x < ipow(e, mid, s)? { u = mid } else { l = mid }
+    }
+    l
+}
+
+/// `ln'`.
+priv fn ln_fixed(x: std.bigint.BigInt, s: Scale) -> std.bigint.BigInt fails { Error } {
+    if !x.is_pos() { fail Error.LnUndefined }
+    let e = euler(s)?
+    let n = find_e(e, x, s)?
+    let rest = div_fixed(x, ipow(e, n, s)?, s.one)?.sub(s.one)
+    std.bigint.BigInt.from_i64(n).mul(s.one).add(ln_fraction(rest, s)?)
+}
+
+/// `lncf`: `ln(1 + x)` for `x >= 0`, as the continued fraction with `a_1 = x`,
+/// `a_2k = a_2k+1 = x * k^2` and `b_n = n`.
+priv fn ln_fraction(x: std.bigint.BigInt, s: Scale) -> std.bigint.BigInt fails { Error } {
+    let a2 = s.one.clone()
+    let b2 = std.bigint.BigInt.zero()
+    let a1 = std.bigint.BigInt.zero()
+    let b1 = s.one.clone()
+    let last = std.bigint.BigInt.zero()
+    let bn = s.one.clone()
+    let n: u64 = 0
+    loop {
+        // The convergents count from zero, so convergent n takes a_(n+1).
+        let k: u64 = if n == 0 { 1 } else { (n + 1) / 2 }
+        let an = x.mul(std.bigint.BigInt.from_u64(k * k))
+        let a = mul_fixed(bn, a1, s.one).add(mul_fixed(an, a2, s.one))
+        let b = mul_fixed(bn, b1, s.one).add(mul_fixed(an, b2, s.one))
+        let convergent = div_fixed(a, b, s.one)?
+        if n == MAX_ITERATIONS || (n > 0 && convergent.sub(last).abs() < s.eps) { return convergent }
+        last = convergent
+        a2 = a1
+        b2 = b1
+        a1 = a
+        b1 = b
+        bn = bn.add(s.one)
+        n += 1
+    }
+}
+
+/// The last case of `***`.
+priv fn pow_fixed(base: std.bigint.BigInt, exponent: std.bigint.BigInt, s: Scale) -> std.bigint.BigInt fails { Error } {
+    exp_fixed(mul_fixed(exponent, ln_fixed(base, s)?, s.one), s)?
+}

@@ -1,0 +1,259 @@
+/// Fixed-point decimals with the arithmetic of Haskell's `Data.Fixed`, and the `exp`, `ln`, `pow`
+/// and bounded `exp` comparison of the ledger's `Cardano.Ledger.NonIntegral`. At 34 digits every
+/// result is meant to equal the node's `FixedPoint` to the last digit.
+namespace pallas.math
+
+/// The digits of the ledger's `FixedPoint` (`Fixed E34`).
+pub const DEFAULT_PRECISION: u64 = 34
+
+/// The most fractional digits a value may carry.
+pub const MAX_PRECISION: u64 = 10_000
+
+/// `exp` refuses arguments above this. The result of the largest one takes about 190 kB.
+const MAX_EXPONENT: i64 = 1_048_576
+
+/// The node stops the Taylor series of `exp` and the continued fraction of `ln` here.
+const MAX_ITERATIONS: u64 = 1000
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The text is not an optional `-` and ASCII digits.
+    NotDigits
+    DivisionByZero
+    /// `ln` of zero or a negative number.
+    LnUndefined
+    /// `exp` of more than 1,048,576. See `DEVIATIONS.md`.
+    ExponentTooLarge
+}
+
+/// A decimal held as the integer `data`, worth `data / 10^precision`.
+@derive(Eq)
+pub struct FixedDecimal {
+    priv precision: u64
+    /// `10^precision`, which is also the raw form of one.
+    priv multiplier: std.bigint.BigInt
+    priv data: std.bigint.BigInt
+}
+
+priv fn power_of_ten(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+/// Zero with `precision` fractional digits.
+pub fn FixedDecimal.new(precision: u64) -> FixedDecimal
+    requires precision <= MAX_PRECISION
+{
+    FixedDecimal { precision, multiplier: power_of_ten(precision), data: std.bigint.BigInt.zero() }
+}
+
+/// Reads the raw integer, so `from_str("15", 1)` is 1.5.
+pub fn FixedDecimal.from_str(s: str, precision: u64) -> FixedDecimal fails { Error }
+    requires precision <= MAX_PRECISION
+{
+    let start: u64 = if s.starts_with("-") { 1 } else { 0 }
+    if s.len() == start { fail Error.NotDigits }
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail Error.NotDigits }
+    }
+    let data = std.bigint.BigInt.parse(s) catch { _ => fail Error.NotDigits }
+    FixedDecimal { precision, multiplier: power_of_ten(precision), data }
+}
+
+/// The whole number `n` with 34 digits.
+pub fn FixedDecimal.from_big_int(n: std.bigint.BigInt) -> FixedDecimal {
+    let multiplier = power_of_ten(DEFAULT_PRECISION)
+    let data = n.mul(multiplier)
+    FixedDecimal { precision: DEFAULT_PRECISION, multiplier, data }
+}
+
+pub fn FixedDecimal.from_u64(n: u64) -> FixedDecimal {
+    FixedDecimal.from_big_int(std.bigint.BigInt.from_u64(n))
+}
+
+pub fn FixedDecimal.from_i64(n: i64) -> FixedDecimal {
+    FixedDecimal.from_big_int(std.bigint.BigInt.from_i64(n))
+}
+
+/// The whole number that `bytes` spells in big-endian order. No bytes spell zero.
+pub fn FixedDecimal.from_be_bytes(bytes: [u8]) -> FixedDecimal {
+    let n = if bytes.len() == 0 {
+        std.bigint.BigInt.zero()
+    } else {
+        // Hex digits always parse.
+        std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes), 16) ?? std.bigint.BigInt.zero()
+    }
+    FixedDecimal.from_big_int(n)
+}
+
+pub fn zero() -> FixedDecimal { FixedDecimal.new(DEFAULT_PRECISION) }
+pub fn one() -> FixedDecimal { FixedDecimal.from_u64(1) }
+pub fn minus_one() -> FixedDecimal { FixedDecimal.from_i64(-1) }
+
+pub fn FixedDecimal.precision(x: FixedDecimal) -> u64 { x.precision }
+
+/// The value times `10^precision`.
+pub fn FixedDecimal.raw(x: FixedDecimal) -> std.bigint.BigInt { x.data.clone() }
+
+/// The same precision as `x`, another raw value.
+priv fn with_data(x: FixedDecimal, move data: std.bigint.BigInt) -> FixedDecimal {
+    FixedDecimal { precision: x.precision, multiplier: x.multiplier.clone(), data }
+}
+
+/// Compares two values, or `.None` when their precisions differ.
+pub fn FixedDecimal.partial_cmp(a: FixedDecimal, b: FixedDecimal) -> Option<Ordering> {
+    if a.precision != b.precision { return .None }
+    .Some(a.data.cmp(b.data))
+}
+
+/// All digits, with a leading `-` below zero: `-0.0000000000000000000000000000000009`.
+pub fn FixedDecimal.to_str(x: FixedDecimal) -> str {
+    let digits = x.data.abs().to_str()
+    let out: str = if x.data.is_neg() { "-" } else { "" }
+    // Without fractional digits Rust Pallas still prints one zero.
+    if x.precision == 0 {
+        out.push(digits)
+        out.push(".0")
+        return out
+    }
+    let whole: u64 = if digits.len() > x.precision { digits.len() - x.precision } else { 0 }
+    if whole == 0 { out.push("0") } else { out.push(digits[0..whole]) }
+    out.push(".")
+    for _ in digits.len()..x.precision { out.push("0") }
+    out.push(digits[whole..digits.len()])
+    out
+}
+
+impl std.Show for FixedDecimal {
+    fn show(x: Self, mut out: str) { out.push(x.to_str()) }
+}
+
+pub fn FixedDecimal.neg(x: FixedDecimal) -> FixedDecimal { with_data(x, x.data.neg()) }
+pub fn FixedDecimal.abs(x: FixedDecimal) -> FixedDecimal { with_data(x, x.data.abs()) }
+
+pub fn FixedDecimal.add(a: FixedDecimal, b: FixedDecimal) -> FixedDecimal
+    requires a.precision == b.precision
+{
+    with_data(a, a.data.add(b.data))
+}
+
+pub fn FixedDecimal.sub(a: FixedDecimal, b: FixedDecimal) -> FixedDecimal
+    requires a.precision == b.precision
+{
+    with_data(a, a.data.sub(b.data))
+}
+
+/// The product, rounded toward negative infinity.
+pub fn FixedDecimal.mul(a: FixedDecimal, b: FixedDecimal) -> FixedDecimal
+    requires a.precision == b.precision
+{
+    with_data(a, mul_fixed(a.data, b.data, a.multiplier))
+}
+
+/// The quotient, rounded toward negative infinity.
+pub fn FixedDecimal.div(a: FixedDecimal, b: FixedDecimal) -> FixedDecimal fails { Error }
+    requires a.precision == b.precision
+{
+    with_data(a, div_fixed(a.data, b.data, a.multiplier)?)
+}
+
+/// `e^x`, by scaling `x` into [0, 1] and summing the Taylor series.
+pub fn FixedDecimal.exp(x: FixedDecimal) -> FixedDecimal fails { Error } {
+    with_data(x, exp_fixed(x.data, scale_of(x))?)
+}
+
+/// The natural logarithm, by splitting off the integral power of e and evaluating the continued
+/// fraction of `ln(1 + x)`.
+pub fn FixedDecimal.ln(x: FixedDecimal) -> FixedDecimal fails { Error } {
+    with_data(x, ln_fixed(x.data, scale_of(x))?)
+}
+
+/// `base^exponent` as `exp(exponent * ln base)`, which is approximate even for whole exponents.
+/// As in the ledger, zero to any power but zero is zero. A negative base, which the ledger does
+/// not define, is raised as its absolute value and then negated when the whole part of
+/// `exponent` is odd.
+pub fn FixedDecimal.pow(base: FixedDecimal, exponent: FixedDecimal) -> FixedDecimal fails { Error }
+    requires base.precision == exponent.precision
+{
+    if exponent.data.is_zero() { return with_data(base, base.multiplier.clone()) }
+    if base.data.is_zero() || base.data == base.multiplier { return base.clone() }
+    let s = scale_of(base)
+    if !base.data.is_neg() { return with_data(base, pow_fixed(base.data, exponent.data, s)?) }
+    if exponent.data == exponent.multiplier { return base.clone() }
+    let size = pow_fixed(base.data.abs(), exponent.data, s)?
+    let whole = quotient(exponent.data, exponent.multiplier)?
+    let odd = whole.to_u64_wrapping() % 2 == 1
+    with_data(base, if odd { size.neg() } else { size })
+}
+
+/// Nearest whole number, halves away from zero.
+pub fn FixedDecimal.round(x: FixedDecimal) -> FixedDecimal {
+    let cut = x.trunc()
+    let twice = x.data.sub(cut.data).abs().mul(std.bigint.BigInt.from_u64(2))
+    if twice < x.multiplier { return cut }
+    with_data(x, if x.data.is_neg() { cut.data.sub(x.multiplier) } else { cut.data.add(x.multiplier) })
+}
+
+/// Largest whole number not above `x`.
+pub fn FixedDecimal.floor(x: FixedDecimal) -> FixedDecimal {
+    let cut = x.trunc()
+    if x.data.is_neg() && cut.data != x.data { with_data(x, cut.data.sub(x.multiplier)) } else { cut }
+}
+
+/// Smallest whole number not below `x`.
+pub fn FixedDecimal.ceil(x: FixedDecimal) -> FixedDecimal {
+    let cut = x.trunc()
+    if x.data.is_pos() && cut.data != x.data { with_data(x, cut.data.add(x.multiplier)) } else { cut }
+}
+
+/// The whole part, dropping the fraction toward zero.
+pub fn FixedDecimal.trunc(x: FixedDecimal) -> FixedDecimal {
+    // The multiplier is never zero.
+    let rest = x.data.rem(x.multiplier) ?? std.bigint.BigInt.zero()
+    with_data(x, x.data.sub(rest))
+}
+
+/// Where a value lies relative to an exponential.
+@derive(Copy, Eq, Show)
+pub enum ExpOrdering {
+    /// The node's `ABOVE`: the value is at or above the upper bound of the exponential.
+    GT
+    /// The node's `BELOW`: the value is strictly below the lower bound.
+    LT
+    /// The node's `MaxReached`: the iterations ran out first.
+    Unknown
+}
+
+@derive(Eq)
+pub struct ExpCmpOrdering {
+    pub iterations: u64
+    pub estimation: ExpOrdering
+    /// The last partial sum, also when the iterations ran out.
+    pub approx: FixedDecimal
+}
+
+/// Compares `compare` with `e^x`, stopping as soon as the Lagrange remainder of the Taylor series
+/// settles it. `bound_x` bounds `e^y` for every `y` up to `x`: the leader check uses 3.
+pub fn FixedDecimal.exp_cmp(x: FixedDecimal, max_n: u64, bound_x: i64, compare: FixedDecimal) -> ExpCmpOrdering
+    requires x.precision == compare.precision
+{
+    let one = x.multiplier.clone()
+    let bound = std.bigint.BigInt.from_i64(bound_x)
+    let sum = one.clone()
+    let divisor = one.clone()
+    let term = x.data.clone()
+    let estimation = ExpOrdering.Unknown
+    let n: u64 = 0
+    while n < max_n && estimation is .Unknown {
+        n += 1
+        sum = sum.add(term)
+        divisor = divisor.add(one)
+        // The divisor is never zero.
+        term = div_fixed(mul_fixed(term, x.data, one), divisor, one) ?? std.bigint.BigInt.zero()
+        let error = term.mul(bound).abs()
+        if compare.data >= sum.add(error) {
+            estimation = .GT
+        } else if compare.data < sum.sub(error) {
+            estimation = .LT
+        }
+    }
+    ExpCmpOrdering { iterations: n, estimation, approx: with_data(x, sum) }
+}

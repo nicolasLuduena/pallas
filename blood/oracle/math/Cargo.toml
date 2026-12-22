@@ -1,0 +1,11 @@
+# Writes pkg/math/vectors/rust-ops.tsv: `cargo run > ../../pkg/math/vectors/rust-ops.tsv`.
+[package]
+name = "pallas-math-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pallas-math = { path = "../../../pallas-math" }
+
+[workspace]

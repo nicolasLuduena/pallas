@@ -1,0 +1,190 @@
+/// The node's own results, from the corpus of pallas-math (`tests/node_parity.rs`, `golden_tests`).
+namespace pallas.math
+
+priv const DATA: str = "../pallas-math/tests/data"
+
+priv fn rows(path: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let out: Vec<Vec<str>> = []
+    for line in text.lines() {
+        if !line.is_empty() { out.push(line.split("\t")) }
+    }
+    out
+}
+
+priv fn ordering_of(name: str) -> Option<ExpOrdering> {
+    match name {
+        "ABOVE" => .Some(.GT),
+        "BELOW" => .Some(.LT),
+        "MAX_REACHED" => .Some(.Unknown),
+        _ => .None
+    }
+}
+
+priv fn agrees(r: ExpCmpOrdering, ordering: str, iterations: str) -> bool {
+    if ordering_of(ordering) is .Some(want) {
+        r.estimation == want && std.text.show(r.iterations) == iterations
+    } else {
+        false
+    }
+}
+
+/// ln(1 - f) and 1 - f for the f = 1/10 of the corpus.
+priv struct Slots { c: FixedDecimal, ln_c: FixedDecimal }
+
+priv fn tenth_slots() -> Slots fails { Error } {
+    let c = one().sub(one().div(FixedDecimal.from_u64(10))?)
+    let ln_c = c.ln()?
+    Slots { c, ln_c }
+}
+
+/// The five results the node printed for one input, tab-separated.
+priv fn arithmetic(x: FixedDecimal, a: FixedDecimal, b: FixedDecimal, s: Slots) -> str fails { Error } {
+    let q = one().div(one().sub(a))?
+    let r = b.mul(s.ln_c).neg().exp_cmp(1000, 3, q)
+    let name = match r.estimation { .GT => "ABOVE", .LT => "BELOW", .Unknown => "MAX_REACHED" }
+    let exp = x.exp()?.to_str()
+    let ln = a.ln()?.neg().to_str()
+    let threshold = one().sub(s.c.pow(b)?).to_str()
+    "$exp\t$ln\t$threshold\t$name\t${r.iterations}"
+}
+
+test "node primitives: multiply, divide and ratio floor on every sign" {
+    provide { std.sys.Host } {
+        let table = rows("$DATA/node-primitives.tsv")?
+        assert table.len() == 32
+        for f in table {
+            let want = raw(f[3])
+            if f[0] == "multiply" {
+                assert raw(f[1]).mul(raw(f[2])) == want
+            } else if f[0] == "divide" {
+                assert raw(f[1]).div(raw(f[2]))? == want
+            } else {
+                assert f[0] == "ratio"
+                let n = FixedDecimal.from_big_int(std.bigint.BigInt.parse(f[1])?)
+                let d = FixedDecimal.from_big_int(std.bigint.BigInt.parse(f[2])?)
+                assert n.div(d)? == want
+            }
+        }
+    }
+}
+
+test "node comparisons: ordering and iterations" {
+    provide { std.sys.Host } {
+        let table = rows("$DATA/node-comparisons.tsv")?
+        assert table.len() == 9
+        for f in table { assert agrees(raw(f[1]).exp_cmp(1000, 3, raw(f[0])), f[2], f[3]) }
+    }
+}
+
+test "node extra arithmetic: signed exp and ln near its edges" {
+    provide { std.sys.Host } {
+        let table = rows("$DATA/node-extra-arithmetic.tsv")?
+        assert table.len() == 140
+        let s = tenth_slots()?
+        let singular: u64 = 0
+        for f in table {
+            let a = raw(f[1])
+            if f.len() == 5 {
+                assert a == one() && f[3] == "ERROR" && f[4] == "divide-by-zero"
+                assert (try one().div(one().sub(a))) is .Err(Error.DivisionByZero)
+                singular += 1
+            } else {
+                assert arithmetic(raw(f[0]), a, raw(f[2]), s)? == std.text.join(f.slice(3, 8), "\t")
+            }
+        }
+        assert singular == 28
+    }
+}
+
+/// Columns: VRF size in bytes, certified natural, stake numerator and denominator, active slot
+/// coefficient numerator and denominator, then the node's verdict, sigma, ln(1 - f), 1/q and
+/// -sigma * ln(1 - f). The steps are `checkLeaderNatValue` of the ledger's `BlockHeader.hs`.
+test "node leader checks: every intermediate and the verdict" {
+    provide { std.sys.Host } {
+        let table = rows("$DATA/node-vectors.tsv")?
+        assert table.len() == 648
+        for f in table {
+            let max = std.bigint.BigInt.one().shl(std.num.parse_u64(f[0])? * 8)
+            let left = max.sub(std.bigint.BigInt.parse(f[1])?)
+            let q = if left.is_zero() { FixedDecimal.from_big_int(max) } else { ratio(max, left)? }
+            assert q.raw().to_str() == f[9]
+            let sigma = ratio(std.bigint.BigInt.parse(f[2])?, std.bigint.BigInt.parse(f[3])?)?
+            assert sigma.raw().to_str() == f[7]
+            let slots = ratio(std.bigint.BigInt.parse(f[4])?, std.bigint.BigInt.parse(f[5])?)?
+            if slots == one() {
+                assert f[6] == "true" && f[8] == "none" && f[10] == "none"
+            } else {
+                let c = one().sub(slots).ln()?
+                assert c.raw().to_str() == f[8]
+                let x = sigma.mul(c).neg()
+                assert x.raw().to_str() == f[10]
+                assert (x.exp_cmp(1000, 3, q).estimation is .LT) == (f[6] == "true")
+            }
+        }
+    }
+}
+
+priv fn ratio(n: std.bigint.BigInt, d: std.bigint.BigInt) -> FixedDecimal fails { Error } {
+    FixedDecimal.from_big_int(n).div(FixedDecimal.from_big_int(d))?
+}
+
+test "node arithmetic: a sample of the 100,000 rows" {
+    provide { std.sys.Host } {
+        let table = rows("pkg/math/vectors/node-arithmetic-sample.tsv")?
+        assert table.len() == 279
+        let s = tenth_slots()?
+        for f in table {
+            assert arithmetic(raw(f[0]), raw(f[1]), raw(f[2]), s)? == std.text.join(f.slice(3, 8), "\t")
+        }
+    }
+}
+
+/// Minutes of work, so only with `PALLAS_FULL=1`; add `--release`.
+test "node arithmetic: all 100,000 rows" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("PALLAS_FULL") ?? "") != "1" { return }
+        let inputs = std.sys.Fs.read_text("$DATA/golden_tests.txt")?.lines()
+        let packed = std.sys.Fs.read("$DATA/node-arithmetic.tsv.gz")?
+        let wanted = std.text.from_utf8(std.compress.gzip.decompress(packed, 64_000_000)?)?.lines()
+        let s = tenth_slots()?
+        let done: u64 = 0
+        for i in 0..inputs.len() {
+            if inputs[i].is_empty() { continue }
+            let f = inputs[i].split(" ")
+            assert f.len() == 3
+            assert arithmetic(raw(f[0]), raw(f[1]), raw(f[2]), s)? == wanted[i].replace(" ", "\t")
+            done += 1
+        }
+        assert done == 100_000
+        std.sys.Stdio.eprintln("node arithmetic: $done rows equal")
+    }
+}
+
+/// Made by `oracle/math`. Rust Pallas is the only source for negative bases, which the ledger
+/// leaves undefined.
+test "Rust Pallas: every operation on every pair of signs" {
+    provide { std.sys.Host } {
+        let table = rows("pkg/math/vectors/rust-ops.tsv")?
+        assert table.len() > 900
+        for f in table {
+            let a = raw(f[1])
+            let b = raw(f[2])
+            let got = match f[0] {
+                "exp" => a.exp()?,
+                "ln" => a.ln()?,
+                "round" => a.round(),
+                "floor" => a.floor(),
+                "ceil" => a.ceil(),
+                "trunc" => a.trunc(),
+                "add" => a.add(b),
+                "sub" => a.sub(b),
+                "mul" => a.mul(b),
+                "div" => a.div(b)?,
+                "pow" => a.pow(b)?,
+                _ => fail Error.NotDigits
+            }
+            assert got.raw().to_str() == f[3]
+        }
+    }
+}

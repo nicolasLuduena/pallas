@@ -1,0 +1,160 @@
+namespace pallas.math
+
+priv const SCALE: str = "10000000000000000000000000000000000"
+priv const ZEROS: str = "0000000000000000000000000000000000"
+
+priv fn raw(s: str) -> FixedDecimal {
+    let read = (try FixedDecimal.from_str(s, DEFAULT_PRECISION)).ok()
+    assert read.is_some()
+    read ?? zero()
+}
+
+test "a new decimal is zero with its precision" {
+    let x = FixedDecimal.new(34)
+    assert x.precision() == 34
+    assert x.to_str() == "0.$ZEROS"
+    assert x == FixedDecimal.new(34)
+    assert x == zero()
+}
+
+test "from_str reads the raw integer" {
+    let digits = "1234567890123456789012345678901234"
+    assert raw(digits).to_str() == "0.$digits"
+    assert raw("-$digits").to_str() == "-0.$digits"
+    let x = FixedDecimal.from_str("-$digits", 30)?
+    assert x.precision() == 30
+    assert x.to_str() == "-1234.567890123456789012345678901234"
+    for bad in ["", "-", "+1", "1.0", " 1", "1 ", "1e3", "--1", "1_0", "\u{661}"] {
+        assert (try FixedDecimal.from_str(bad, 34)).is_err()
+    }
+}
+
+test "whole numbers convert from every source" {
+    assert FixedDecimal.from_u64(std.u64.MAX).to_str() == "18446744073709551615.$ZEROS"
+    assert FixedDecimal.from_i64(std.i64.MIN).to_str() == "-9223372036854775808.$ZEROS"
+    assert FixedDecimal.from_be_bytes([1, 0, 255]).to_str() == "65791.$ZEROS"
+    assert FixedDecimal.from_be_bytes([]) == zero()
+    assert minus_one().to_str() == "-1.$ZEROS"
+    assert one().raw().to_str() == SCALE
+}
+
+test "values of different precisions do not compare" {
+    assert one().partial_cmp(FixedDecimal.from_str("1", 3)?) is .None
+    assert zero().partial_cmp(one()) is .Some(.Less)
+    assert one() != FixedDecimal.from_str("1", 3)?
+}
+
+test "mul, div and sub match the Rust tests" {
+    let a = raw("52500000000000000000000000000000000")
+    let b = raw("43000000000000000000000000000000000")
+    assert a.mul(b).to_str() == "22.5750000000000000000000000000000000"
+    assert raw("1").div(raw("10"))?.to_str() == "0.1000000000000000000000000000000000"
+    assert raw("1").sub(raw("10")).to_str() == "-0.0000000000000000000000000000000009"
+    assert raw("1").add(raw("-10")).to_str() == "-0.0000000000000000000000000000000009"
+    assert raw("-9").abs() == raw("9")
+    assert raw("-9").neg() == raw("9")
+}
+
+test "exp of one is e" {
+    assert one().exp()?.to_str() == "2.7182818284590452353602874043083282"
+}
+
+/// One value under each rounding, as whole numbers.
+priv struct Rounding { precision: u64, data: str, round: i64, floor: i64, ceil: i64, trunc: i64 }
+
+test "rounding matches the Rust tests on both signs" {
+    let rows: Vec<Rounding> = [
+        Rounding { precision: 34, data: "11234567890123456789012345678901234", round: 1, floor: 1, ceil: 2, trunc: 1 },
+        Rounding { precision: 34, data: "14999999999999999999999999999999999", round: 1, floor: 1, ceil: 2, trunc: 1 },
+        Rounding { precision: 34, data: "15000000000000000000000000000000000", round: 2, floor: 1, ceil: 2, trunc: 1 },
+        Rounding { precision: 34, data: "-11234567890123456789012345678901234", round: -1, floor: -2, ceil: -1, trunc: -1 },
+        Rounding { precision: 34, data: "-14999999999999999999999999999999999", round: -1, floor: -2, ceil: -1, trunc: -1 },
+        Rounding { precision: 34, data: "-15000000000000000000000000000000000", round: -2, floor: -2, ceil: -1, trunc: -1 },
+        Rounding { precision: 3, data: "1500", round: 2, floor: 1, ceil: 2, trunc: 1 },
+        Rounding { precision: 3, data: "1499", round: 1, floor: 1, ceil: 2, trunc: 1 },
+        Rounding { precision: 3, data: "1000", round: 1, floor: 1, ceil: 1, trunc: 1 },
+        Rounding { precision: 3, data: "-1500", round: -2, floor: -2, ceil: -1, trunc: -1 },
+        Rounding { precision: 3, data: "-1499", round: -1, floor: -2, ceil: -1, trunc: -1 },
+        Rounding { precision: 3, data: "-1000", round: -1, floor: -1, ceil: -1, trunc: -1 },
+        Rounding { precision: 3, data: "-1", round: 0, floor: -1, ceil: 0, trunc: 0 },
+        Rounding { precision: 3, data: "0", round: 0, floor: 0, ceil: 0, trunc: 0 },
+        Rounding { precision: 0, data: "5", round: 5, floor: 5, ceil: 5, trunc: 5 }
+    ]
+    for r in rows {
+        let x = FixedDecimal.from_str(r.data, r.precision)?
+        assert whole(x.round())? == r.round
+        assert whole(x.floor())? == r.floor
+        assert whole(x.ceil())? == r.ceil
+        assert whole(x.trunc())? == r.trunc
+    }
+}
+
+/// The value of a whole decimal. Fails the test when digits remain.
+priv fn whole(x: FixedDecimal) -> i64 fails { std.DivByZero, std.Overflow } {
+    let qr = x.raw().div_rem(power_of_ten(x.precision()))?
+    assert qr.1.is_zero()
+    qr.0.to_i64_checked()?
+}
+
+test "ln of zero or less fails" {
+    assert (try zero().ln()) is .Err(Error.LnUndefined)
+    assert (try minus_one().ln()) is .Err(Error.LnUndefined)
+}
+
+test "division by zero fails" {
+    assert (try raw("1").div(raw("0"))) is .Err(Error.DivisionByZero)
+}
+
+test "exp refuses a result too large to hold and underflows to zero" {
+    let huge = FixedDecimal.from_u64(std.u64.MAX)
+    assert (try huge.exp()) is .Err(Error.ExponentTooLarge)
+    assert huge.neg().exp()? == zero()
+    assert FixedDecimal.from_i64(-1000).exp()? == zero()
+}
+
+test "powers of zero are zero, as in the ledger" (seed: u64) {
+    let y = FixedDecimal.from_u64(seed * 0x1d17_1ed1_2345_6789 % std.u64.MAX + 1)
+    assert zero().pow(y)? == zero()
+    assert zero().pow(y.neg())? == zero()
+}
+
+test "any power zero is one, and a negative base survives power one" {
+    for n in [std.i64.MIN, -12345, -1, 0, 1, 2, 98765, std.i64.MAX] {
+        let x = FixedDecimal.from_i64(n)
+        assert x.pow(zero())? == one()
+        if n < 0 { assert x.pow(one())? == x }
+    }
+}
+
+test "power one goes through ln and exp, as in the ledger" {
+    let x = FixedDecimal.from_u64(3)
+    assert x.pow(one())? == x.ln()?.exp()?
+    assert x.pow(one())? != x
+}
+
+test "a power times its reciprocal is near one" {
+    let epsilon = raw("1000000000000000000")
+    for n in [-5i64, -3, -2, -1, 1, 2, 4, 5] {
+        let x = FixedDecimal.from_i64(n)
+        for m in [1i64, 2, 7, 24, 25] {
+            let y = FixedDecimal.from_i64(m)
+            let up = x.pow(y)?
+            assert up.raw().is_neg() == (n < 0 && m % 2 == 1)
+            let off = up.mul(x.pow(y.neg())?).sub(one()).abs()
+            assert !(off.partial_cmp(epsilon) is .Some(.Greater))
+        }
+    }
+}
+
+test "an exhausted comparison says so" {
+    let none = zero().exp_cmp(0, 3, one())
+    assert none.estimation is .Unknown
+    assert none.iterations == 0
+    assert none.approx == one()
+    let big = FixedDecimal.from_u64(1_000_000)
+    for budget in [1u64, 2, 1000] {
+        let r = big.exp_cmp(budget, 3, one())
+        assert r.estimation is .Unknown
+        assert r.iterations == budget
+    }
+}
