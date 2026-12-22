@@ -1,0 +1,48 @@
+/// Pointer addresses that name nothing. They are on chain, and the ledger gives them a defined
+/// meaning rather than an error.
+namespace pallas.quirks
+
+/// One number of a legacy pointer and where the next one starts.
+@derive(Copy, Eq, Show)
+pub struct PointerPart {
+    pub value: u64
+    pub next: u64
+}
+
+/// `decodeVariableLengthWord64` (Address.hs:893), the decoder for eras before Conway: 7 bits a
+/// byte, high bit set on every byte but the last, and no length limit. Bits above 64 are shifted
+/// out, and reading always continues to the byte without the high bit.
+///
+/// Pallas 1.5.2 stops as soon as the value passes 64 bits and answers `u64::MAX`, which leaves the
+/// next number starting in the middle of this one (`pallas-addresses/src/varuint.rs`). Dolos carries
+/// a hard-coded pointer `(18446744073709551615, 1221092, 2)` because of that: 1221092 is the low 21
+/// bits of slot 20095460, whose pointer has the same credential in its table. H-11.
+///
+/// `None` when `data` ends first.
+pub fn read_legacy_pointer_part(data: [u8], from: u64) -> Option<PointerPart> {
+    let value: u64 = 0
+    for at in from..data.len() {
+        let byte = data[at]
+        value = (value & 0x01ff_ffff_ffff_ffff) << 7 | (byte & 0x7f).to_u64()
+        if byte < 0x80 { return .Some(PointerPart { value, next: at + 1 }) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pointer {
+    pub slot: u64
+    pub tx_index: u64
+    pub cert_index: u64
+}
+
+/// `mkPtrNormalized` (Credential.hs:271): a pointer with a slot above 32 bits, or a transaction or
+/// certificate index above 16, becomes `0, 0, 0`. All three change even when one is too large.
+/// Applies while `pointer_may_overflow`. H-11.
+pub fn normalize_pointer(p: Pointer) -> Pointer {
+    if p.slot > 0xffff_ffff || p.tx_index > 0xffff || p.cert_index > 0xffff {
+        Pointer { slot: 0, tx_index: 0, cert_index: 0 }
+    } else {
+        p
+    }
+}

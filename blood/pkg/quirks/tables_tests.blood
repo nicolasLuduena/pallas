@@ -1,0 +1,135 @@
+namespace pallas.quirks
+
+const ERAS: [Era; 8] = [.Byron, .Shelley, .Allegra, .Mary, .Alonzo, .Babbage, .Conway, .Dijkstra]
+
+/// The eras for which `rule` holds, as a string of 0 and 1 in order.
+priv fn eras_where(rule: (u64) -> bool) -> str {
+    let out: str = ""
+    for era in ERAS { out.push(if rule(decoder_version(era)) { "1" } else { "0" }) }
+    out
+}
+
+test "decoder gates per era" {
+    // Byron, Shelley, Allegra, Mary, Alonzo, Babbage, Conway, Dijkstra
+    assert eras_where { v => set_tag_is_allowed(v) } == "10000011"
+    assert eras_where { v => set_refuses_duplicates(v) } == "10000011"
+    assert eras_where { v => map_refuses_duplicate_keys(v) } == "10000011"
+    assert eras_where { v => witnesses_refuse_duplicates(v) } == "00000001"
+    assert eras_where { v => witness_fields_must_not_be_empty(v) } == "00000011"
+    assert eras_where { v => redeemers_may_be_map(v) } == "00000011"
+    assert eras_where { v => redeemers_may_be_list(v) } == "11111110"
+    assert eras_where { v => redeemers_refuse_duplicates(v) } == "00000001"
+    assert eras_where { v => multi_asset_refuses_zero_and_empty_policy(v) } == "00000011"
+    assert eras_where { v => multi_asset_refuses_empty(v) } == "00000001"
+    assert eras_where { v => address_may_have_trailing_bytes(v) } == "11111000"
+    assert eras_where { v => pointer_may_overflow(v) } == "11111100"
+    assert eras_where { v => metadatum_size_is_limited(v) } == "00111111"
+    assert eras_where { v => max_url_length(v) == 128 } == "00000011"
+    assert eras_where { v => cost_model_length_is_exact(v) } == "11111100"
+}
+
+/// The builtins of `language` first available at `major`, as `from-to` tag ranges.
+priv fn introduced(language: PlutusLanguage, major: u64) -> str {
+    let out: str = ""
+    let open = false
+    for tag in 0..107 {
+        let here = builtin_introduced_in(language, tag) is .Some(m) && m == major
+        if here && !open { out.push("$tag-") }
+        if !here && open { out.push("${tag - 1} ") }
+        open = here
+    }
+    out
+}
+
+test "builtins arrive in the batches of builtinsIntroducedIn" {
+    assert introduced(.V1, 5) == "0-50 "
+    assert introduced(.V1, 11) == "51-100 "
+    assert introduced(.V1, 12) == "101-105 "
+    assert introduced(.V2, 7) == "0-51 "
+    assert introduced(.V2, 8) == "52-53 "
+    assert introduced(.V2, 10) == "73-74 "
+    assert introduced(.V2, 11) == "54-72 75-100 "
+    assert introduced(.V3, 9) == "0-74 "
+    assert introduced(.V3, 10) == "75-86 "
+    assert introduced(.V3, 11) == "87-100 "
+    assert introduced(.V3, 12) == "101-105 "
+    assert introduced(.V4, 12) == "0-105 "
+    assert !builtin_is_available(.V2, 52, 7)
+    assert builtin_is_available(.V2, 52, 8)
+    assert !builtin_is_available(.V3, 106, 99)
+}
+
+test "plutus core versions per language" {
+    assert plutus_core_introduced_in(.V1, 0) == .Some(5)
+    assert plutus_core_introduced_in(.V2, 0) == .Some(7)
+    assert plutus_core_introduced_in(.V3, 0) == .Some(9)
+    assert plutus_core_introduced_in(.V1, 1) == .Some(11)
+    assert plutus_core_introduced_in(.V2, 1) == .Some(11)
+    assert plutus_core_introduced_in(.V3, 1) == .Some(9)
+    assert plutus_core_introduced_in(.V3, 2) == .Some(12)
+    assert plutus_core_introduced_in(.V4, 1) == .Some(12)
+    assert plutus_core_introduced_in(.V4, 3) == .None
+}
+
+test "semantics variants match the note in ProtocolVersions.hs" {
+    // One row per language, one letter per version from 7 to 12.
+    let rows: Vec<str> = []
+    for language in [PlutusLanguage.V1, PlutusLanguage.V2, PlutusLanguage.V3, PlutusLanguage.V4] {
+        let row: str = ""
+        for major in 7..13 {
+            row.push(match semantics_variant(language, major) {
+                .A => "A", .B => "B", .C => "C", .D => "D", .E => "E", .F => "F", .G => "G",
+            })
+        }
+        rows.push(row)
+    }
+    // V3 before version 9 and V4 before 12 cannot run; the table leaves them blank.
+    assert rows[0] == "AABBDF"
+    assert rows[1] == "AABBDF"
+    assert rows[2] == "CCCCEG"
+    assert rows[3].ends_with("G")
+}
+
+test "script strictness" {
+    assert script_may_have_trailing_bytes(.V1) && script_may_have_trailing_bytes(.V2)
+    assert !script_may_have_trailing_bytes(.V3) && !script_may_have_trailing_bytes(.V4)
+    assert cons_byte_string_wraps(.V2) && !cons_byte_string_wraps(.V3)
+    assert scope_check_skips_constr_and_case(11) && !scope_check_skips_constr_and_case(12)
+    assert !case_on_builtin_is_available(10) && case_on_builtin_is_available(11)
+    assert !case_on_data_is_available(12, 1) && case_on_data_is_available(12, 2)
+    assert !case_on_data_is_available(11, 2)
+    assert !strings_are_charged_by_bytes(10) && strings_are_charged_by_bytes(11)
+}
+
+test "cost model lengths" {
+    assert cost_model_parameter_count(.V1, 5) == .Some(166)
+    assert cost_model_parameter_count(.V1, 4) == .None
+    assert cost_model_parameter_count(.V2, 9) == .Some(175)
+    assert cost_model_parameter_count(.V2, 10) == .Some(185)
+    assert cost_model_parameter_count(.V3, 9) == .Some(251)
+    assert cost_model_parameter_count(.V3, 10) == .Some(297)
+    assert cost_model_parameter_count(.V3, 11) == .Some(350)
+    assert legacy_cost_model_length(.V1) == .Some(166)
+    assert legacy_cost_model_length(.V2) == .Some(175)
+    assert legacy_cost_model_length(.V3) == .None
+    assert MISSING_COST_MODEL_PARAMETER == 9223372036854775807
+}
+
+test "mainnet hard forks fall on epoch boundaries" {
+    assert MAINNET_HARD_FORKS.len() == 12
+    for i in 0..12 {
+        let fork = MAINNET_HARD_FORKS[i]
+        assert fork.major == i
+        let slot = if fork.epoch < 208 {
+            fork.epoch * 21_600
+        } else {
+            4_492_800 + (fork.epoch - 208) * 432_000
+        }
+        assert fork.slot == slot
+        assert mainnet_major_at(slot) == i
+        if i > 0 { assert mainnet_major_at(slot - 1) == i - 1 }
+    }
+    // First blocks from the ledger wiki.
+    assert mainnet_major_at(39_916_975) == 5
+    assert mainnet_major_at(133_660_855) == 9
+}

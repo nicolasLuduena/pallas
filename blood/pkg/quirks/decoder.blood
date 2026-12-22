@@ -1,0 +1,105 @@
+/// What a block or transaction decoder accepted in each era.
+///
+/// The node decodes a block with the first protocol version of its era, never with the version in
+/// force: `decodeShelleyBlock` uses `eraDecoder @era`, which is `eraProtVerLow`
+/// (ouroboros-consensus `Shelley/Ledger/Block.hs:357`). A Conway block at version 11 is therefore
+/// read by the version 9 decoder, and the gates below can only change at an era boundary. H-02.
+///
+/// `v` is always a decoder version from `decoder_version`, not a protocol version.
+namespace pallas.quirks
+
+/// The ledger's eras, in order. `Byron` stands for both of its block wrappers (0 and 1).
+@derive(Copy, Eq, Show)
+pub enum Era {
+    Byron
+    Shelley
+    Allegra
+    Mary
+    Alonzo
+    Babbage
+    Conway
+    Dijkstra
+}
+
+/// The version an era's blocks are decoded with: `ProtVerLow` in
+/// `cardano-ledger-core/internal/.../Definition/Era.hs`. Byron is the exception: its low version is
+/// 0 but its decoders run at `byronProtVer`, 1.
+pub fn decoder_version(era: Era) -> u64 {
+    match era {
+        .Byron => 1,
+        .Shelley => 2,
+        .Allegra => 3,
+        .Mary => 4,
+        .Alonzo => 5,
+        .Babbage => 7,
+        .Conway => 9,
+        .Dijkstra => 12,
+    }
+}
+
+/// `decodeSet` (Binary/Decoding/Decoder.hs:938). Byron requires tag 258, Shelley to Babbage refuse
+/// it, and from Conway it is optional. H-20.
+pub fn set_tag_is_allowed(v: u64) -> bool { v == 1 || v >= 9 }
+
+/// `decodeSet`: a repeated element is refused. From Shelley to Babbage it was dropped silently, so
+/// a set on the wire can be longer than the set the rules see. H-20.
+pub fn set_refuses_duplicates(v: u64) -> bool { v == 1 || v >= 9 }
+
+/// `decodeMapByKey` (Binary/Decoding/Decoder.hs:801): a repeated key is refused. From Shelley to
+/// Babbage the last value won. This is for real maps (withdrawals, multi-assets, metadata); a
+/// record written as a map, such as a transaction body, refuses a repeated key in every era. H-21.
+pub fn map_refuses_duplicate_keys(v: u64) -> bool { v == 1 || v >= 9 }
+
+/// Witness-set keys 0, 1, 2 and 4 (key witnesses, native scripts, bootstrap witnesses, datums) kept
+/// dropping duplicates through Conway and refuse them only from Dijkstra. Plutus scripts (3, 6 and
+/// 7) follow `set_refuses_duplicates`. `Alonzo/TxWits.hs:339, :632, :679`. H-22.
+pub fn witnesses_refuse_duplicates(v: u64) -> bool { v >= 12 }
+
+/// Every witness-set field that is present has to hold something from Conway on. Before that empty
+/// lists were fine and are common on mainnet. `Alonzo/TxWits.hs:561, :713, :760`. H-23.
+pub fn witness_fields_must_not_be_empty(v: u64) -> bool { v >= 9 }
+
+/// Redeemers may be written as a map. `Alonzo/TxWits.hs:560`. H-24.
+pub fn redeemers_may_be_map(v: u64) -> bool { v >= 9 }
+
+/// Redeemers may be written as a list of 4-element arrays. H-24.
+pub fn redeemers_may_be_list(v: u64) -> bool { v < 12 }
+
+/// A repeated redeemer pointer is refused. Before Dijkstra the last one won, in both forms. H-24.
+pub fn redeemers_refuse_duplicates(v: u64) -> bool { v >= 12 }
+
+/// `decodeMultiAsset` (Mary/Value.hs:347): a zero quantity or a policy without assets is refused.
+/// Before Conway both were pruned from the value, including the values scripts see. H-25.
+pub fn multi_asset_refuses_zero_and_empty_policy(v: u64) -> bool { v >= 9 }
+
+/// `[coin, {}]` is refused only from Dijkstra. H-25.
+pub fn multi_asset_refuses_empty(v: u64) -> bool { v >= 12 }
+
+/// `fromCborBothAddr` (Address.hs:467): bytes left over after an address are dropped, and the
+/// output then holds the shortened address. From Babbage they are refused, although a Babbage
+/// output in the old array form is decoded by the same strict rule. H-10.
+pub fn address_may_have_trailing_bytes(v: u64) -> bool { v < 7 }
+
+/// A pointer whose parts do not fit 32, 16 and 16 bits is accepted and becomes `0, 0, 0`; see
+/// `normalize_pointer`. From Conway it is refused. H-11.
+pub fn pointer_may_overflow(v: u64) -> bool { v < 9 }
+
+/// `decodeMetadatum` (Metadata.hs:157): Shelley accepted metadata strings above 64 bytes. H-26.
+pub fn metadatum_size_is_limited(v: u64) -> bool { v > 2 }
+
+/// The longest pool metadata URL and relay DNS name, in bytes (BaseTypes.hs:681, :693). H-27.
+pub fn max_url_length(v: u64) -> u64 { if v >= 9 { 128 } else { 64 } }
+
+/// `decodeCostModel` (Plutus/CostModels.hs:421): before Conway a cost model had to hold exactly the
+/// parameter count its language was launched with. From Conway any length decodes. H-28.
+pub fn cost_model_length_is_exact(v: u64) -> bool { v < 9 }
+
+/// The length `cost_model_length_is_exact` asks for: `costModelInitParamCount`
+/// (Plutus/CostModels.hs:300). `None` for V3, which no such decoder accepts.
+pub fn legacy_cost_model_length(language: PlutusLanguage) -> Option<u64> {
+    match language {
+        .V1 => .Some(166),
+        .V2 => .Some(175),
+        _ => .None,
+    }
+}

@@ -1,0 +1,154 @@
+/// Which Plutus features exist at which protocol version. Sources are in `plutus` at ec30ff5,
+/// `plutus-ledger-api/src/PlutusLedgerApi/Common/`. Unlike the decoders in `decoder.blood`, these
+/// take the protocol version in force, since `mkSupportedPlutusRunnable` is given
+/// `pvMajor` of the current parameters (Alonzo/Plutus/Evaluate.hs:378).
+namespace pallas.quirks
+
+@derive(Copy, Eq, Show)
+pub enum PlutusLanguage {
+    V1
+    V2
+    V3
+    V4
+}
+
+/// `ledgerLanguageIntroducedIn` (Versions.hs). A script in a language that is not available yet is
+/// ill-formed, a phase-1 failure. H-30.
+pub fn plutus_language_introduced_in(language: PlutusLanguage) -> u64 {
+    match language {
+        .V1 => 5,
+        .V2 => 7,
+        .V3 => 9,
+        .V4 => 12,
+    }
+}
+
+/// `builtinsIntroducedIn` (Versions.hs): the first protocol version at which scripts in `language`
+/// may contain the builtin with this flat tag. `None` for a tag no version defines. A script holding
+/// a builtin that is not available fails to decode, whether or not it would run. H-30.
+pub fn builtin_introduced_in(language: PlutusLanguage, tag: u64) -> Option<u64> {
+    if tag > 105 { return .None }
+    let own = plutus_language_introduced_in(language)
+    if language == .V4 { return .Some(own) }
+    let first: u64 = if tag <= 50 {
+        // batch 1: everything Alonzo had
+        5
+    } else if tag == 51 {
+        // batch 2: serialiseData
+        if language == .V1 { 11 } else { 7 }
+    } else if tag <= 53 {
+        // batch 3: the two secp256k1 verifiers
+        if language == .V1 { 11 } else { 8 }
+    } else if tag <= 72 {
+        // batch 4a: BLS12-381, keccak_256, blake2b_224
+        if language == .V3 { 9 } else { 11 }
+    } else if tag <= 74 {
+        // batch 4b: integerToByteString and byteStringToInteger, which reached V2 before 4a did
+        match language { .V1 => 11, .V2 => 10, _ => 9 }
+    } else if tag <= 86 {
+        // batch 5: bitwise operations and ripemd_160
+        if language == .V3 { 10 } else { 11 }
+    } else if tag <= 100 {
+        // batch 6: expModInteger to scaleValue
+        11
+    } else {
+        // batch 7: multiIndexArray, policies, assetCount, keepPolicies, dropPolicies
+        12
+    }
+    .Some(std.num.max(first, own))
+}
+
+/// Whether scripts in `language` may contain the builtin with this flat tag at version `major`.
+pub fn builtin_is_available(language: PlutusLanguage, tag: u64, major: u64) -> bool {
+    if builtin_introduced_in(language, tag) is .Some(first) { major >= first } else { false }
+}
+
+/// `plcVersionsIntroducedIn` (Versions.hs): the first protocol version at which `language` runs
+/// Plutus Core `1.minor.0`. It is checked when the script is evaluated, not when it is decoded
+/// (Eval.hs, `mkTermToEvaluate`), so a transaction with an early 1.1.0 script passes phase 1. H-31.
+pub fn plutus_core_introduced_in(language: PlutusLanguage, minor: u64) -> Option<u64> {
+    let own = plutus_language_introduced_in(language)
+    match minor {
+        0 => .Some(own),
+        1 => .Some(if language == .V1 || language == .V2 { 11 } else { own }),
+        2 => .Some(12),
+        _ => .None,
+    }
+}
+
+/// `deserialiseScript` (SerialisedScript.hs:260): V1 and V2 scripts may be followed by any bytes
+/// inside their byte string, and the script hash covers those bytes. From V3 they are refused. H-32.
+pub fn script_may_have_trailing_bytes(language: PlutusLanguage) -> bool {
+    language == .V1 || language == .V2
+}
+
+/// `mkTermToEvaluate` (Eval.hs:131): below version 12 the check for free variables does not look
+/// inside `constr` and `case`. A script with a free variable there is not refused up front; it
+/// fails only if evaluation reaches the variable. H-34.
+pub fn scope_check_skips_constr_and_case(major: u64) -> bool { major < 12 }
+
+/// `defaultCaserBuiltinFor` (Eval.hs:149): from version 11 `case` also takes a constant of a
+/// built-in type. Data constants need version 12 and Plutus Core 1.2.0. H-34.
+pub fn case_on_builtin_is_available(major: u64) -> bool { major >= 11 }
+
+/// See `case_on_builtin_is_available`.
+pub fn case_on_data_is_available(major: u64, core_minor: u64) -> bool {
+    major >= 12 && core_minor >= 2
+}
+
+/// `DefaultFunSemanticsVariant*` in plutus-core `Default/Builtins.hs:1085`.
+@derive(Copy, Eq, Show)
+pub enum SemanticsVariant {
+    A
+    B
+    C
+    D
+    E
+    F
+    G
+}
+
+/// The table in Note [Mapping of protocol versions and ledger languages to semantics variants]
+/// (ProtocolVersions.hs). H-35.
+pub fn semantics_variant(language: PlutusLanguage, major: u64) -> SemanticsVariant {
+    let legacy = language == .V1 || language == .V2
+    if major >= 12 {
+        if legacy { .F } else { .G }
+    } else if major >= 11 {
+        if legacy { .D } else { .E }
+    } else if !legacy {
+        .C
+    } else if major >= 9 {
+        .B
+    } else {
+        .A
+    }
+}
+
+/// `consByteString` reduces its integer modulo 256 for V1 and V2 at every version, and fails
+/// outside 0..=255 from V3 on (Default/Builtins.hs:1287). H-35.
+pub fn cons_byte_string_wraps(language: PlutusLanguage) -> bool {
+    language == .V1 || language == .V2
+}
+
+/// From version 11 `appendString`, `equalsString` and `encodeUtf8` are charged by UTF-8 bytes
+/// instead of characters, in every language (Default/Builtins.hs:1429, :1458, :1486). H-35.
+pub fn strings_are_charged_by_bytes(major: u64) -> bool { major >= 11 }
+
+/// The number of cost model parameters the evaluator knows names for once `major` is in force:
+/// the `ParamName` types in `V1`, `V2` and `V3/ParamName.hs`, whose comments mark each batch.
+/// `None` for V4, and for a language before it exists. H-28.
+pub fn cost_model_parameter_count(language: PlutusLanguage, major: u64) -> Option<u64> {
+    if major < plutus_language_introduced_in(language) || major > 11 { return .None }
+    match language {
+        .V1 => .Some(if major >= 11 { 332 } else { 166 }),
+        .V2 => .Some(if major >= 11 { 332 } else if major == 10 { 185 } else { 175 }),
+        .V3 => .Some(if major >= 11 { 350 } else if major == 10 { 297 } else { 251 }),
+        .V4 => .None,
+    }
+}
+
+/// What a cost model parameter is worth when the protocol parameters hold a shorter list than the
+/// evaluator knows: `maxBound` of `Int64`, so using that builtin exhausts any budget. Extra values
+/// at the end are ignored. `tagWithParamNames` (ParamName.hs:88). H-28.
+pub const MISSING_COST_MODEL_PARAMETER: i64 = std.i64.MAX

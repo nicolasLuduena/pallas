@@ -1,0 +1,100 @@
+/// Where the chain did not follow the rule as it is written today: gates on the protocol version,
+/// decoder versions per era, and the cases the node hard-codes. `HISTORY.md` is the catalogue; the
+/// `H-nn` in a comment is its entry there.
+///
+/// Haskell paths are in `cardano-ledger` at 03f4706 unless another repository is named.
+namespace pallas.quirks
+
+// Every predicate below takes the major version in the ledger's current protocol parameters. The
+// version in a block header is only what the producer's node supports: mainnet block
+// 55e828f124ef484d (slot 39469314, epoch 288) is a Mary block whose header says 5.0. See H-01.
+
+/// `hardforkAllegraAggregatedRewards` (Shelley/Era.hs:232). Up to version 2 an account got at most
+/// one of the rewards it earned in an epoch. H-40.
+pub fn hardfork_allegra_aggregated_rewards(major: u64) -> bool { major > 2 }
+
+/// `hardforkAlonzoAllowMIRTransfer` (Shelley/Era.hs:244). From version 5 a MIR certificate may move
+/// funds between the pots, amounts for one credential add up instead of the later replacing the
+/// earlier, and negative amounts are allowed. H-41.
+pub fn hardfork_alonzo_allow_mir_transfer(major: u64) -> bool { major > 4 }
+
+/// `hardforkAlonzoValidatePoolAccountAddressNetID` (Shelley/Era.hs:251). Up to version 4 a pool
+/// could register a reward account of the wrong network. H-42.
+pub fn hardfork_alonzo_validate_pool_account_address_net_id(major: u64) -> bool { major > 4 }
+
+/// `restrictPoolMetadataHash` (Shelley/SoftForks.hs:14). The one predicate that reads the minor
+/// version: true above 4.0, so already at 4.1. Up to 4.0 a pool metadata hash of any length was
+/// accepted. H-43.
+pub fn restrict_pool_metadata_hash(major: u64, minor: u64) -> bool {
+    major > 4 || major == 4 && minor > 0
+}
+
+/// `hardforkBabbageForgoRewardPrefilter` (Shelley/Era.hs:257). Up to version 6 an account that was
+/// unregistered when the reward calculation began got no reward. Shelley errata 17.2. H-44.
+pub fn hardfork_babbage_forgo_reward_prefilter(major: u64) -> bool { major > 6 }
+
+/// `hardforkConwayBootstrapPhase` (Conway/Era.hs:259): version 9 and no other. H-60 to H-68.
+pub fn hardfork_conway_bootstrap_phase(major: u64) -> bool { major == 9 }
+
+/// `hardforkConwayDisallowUnelectedCommitteeFromVoting` (Conway/Era.hs:264). H-69.
+pub fn hardfork_conway_disallow_unelected_committee_from_voting(major: u64) -> bool { major > 10 }
+
+/// `hardforkConwayDELEGIncorrectDepositsAndRefunds` (Conway/Era.hs:268). It only picks which error
+/// is reported; the same certificates are refused on both sides. H-70.
+pub fn hardfork_conway_deleg_incorrect_deposits_and_refunds(major: u64) -> bool { major > 10 }
+
+/// `hardforkConwayDisallowDuplicatedVRFKeys` (Shelley/Era.hs:262). Up to version 10 two pools could
+/// register one VRF key. H-71.
+pub fn hardfork_conway_disallow_duplicated_vrf_keys(major: u64) -> bool { major > 10 }
+
+/// `processDelegationInternal (pvMajor pv < natVersion @10)` (Conway/Rules/Deleg.hs:291 and :301).
+/// A re-delegation to another DRep left the account in the old DRep's delegator set, and the old
+/// DRep's deregistration then cleared the new delegation. cardano-ledger issue 4772. H-61.
+pub fn preserves_stale_drep_delegations(major: u64) -> bool { major < 10 }
+
+/// `transTxCert` (Conway/TxInfo.hs:573): at version 9 a Plutus V3 script sees no deposit and no
+/// refund for certificates 7 and 8. Exercised on mainnet. cardano-ledger issue 4863. H-60.
+pub fn plutus_v3_omits_cert_deposit(major: u64) -> bool { hardfork_conway_bootstrap_phase(major) }
+
+/// `disjointRefInputs` (Babbage/Rules/Utxo.hs:206). An input may not also be a reference input at
+/// versions 9 and 10 only; Babbage allows it, and so does version 11 outside Plutus V3. H-62.
+pub fn requires_disjoint_reference_inputs(major: u64) -> bool { major == 9 || major == 10 }
+
+/// `checkReferenceInputsNotDisjointFromInputs` (Conway/TxInfo.hs:513). From version 11 the overlap
+/// is refused only when a Plutus V3 script context has to be built. H-62.
+pub fn plutus_v3_context_requires_disjoint_reference_inputs(major: u64) -> bool { major >= 11 }
+
+/// `transValidityInterval` (Alonzo/Plutus/TxInfo.hs:326). Before Conway a validity interval with an
+/// upper bound and no lower bound reaches a script with a closed upper bound. With both bounds the
+/// upper one has always been open. H-33.
+pub fn plutus_upper_only_interval_is_closed(major: u64) -> bool { major < 9 }
+
+/// `ppuWellFormed` (Conway/PParams.hs:950): `coinsPerUTxOByte = 0` may be proposed at version 9
+/// only. H-66.
+pub fn proposal_may_set_zero_coins_per_utxo_byte(major: u64) -> bool {
+    hardfork_conway_bootstrap_phase(major)
+}
+
+/// `ppuWellFormed` (Conway/PParams.hs:953): `nOpt = 0` may be proposed below version 11. H-66.
+pub fn proposal_may_set_zero_n_opt(major: u64) -> bool { major < 11 }
+
+/// `conwayLedgerTransitionTRC` (Conway/Rules/Ledger.hs:401): from version 10 a withdrawal from a
+/// key-hash account requires the account to be delegated to a DRep. H-63.
+pub fn withdrawals_require_drep_delegation(major: u64) -> bool {
+    major >= 9 && !hardfork_conway_bootstrap_phase(major)
+}
+
+/// `checkDRepRegistered` (Conway/Rules/Deleg.hs:228): at version 9 a vote delegation may name a DRep
+/// nobody registered. H-64.
+pub fn vote_delegation_requires_registered_drep(major: u64) -> bool {
+    major >= 9 && !hardfork_conway_bootstrap_phase(major)
+}
+
+/// `resolveInstantStake` (Conway/State/Stake.hs:125): from Conway a pointer address contributes no
+/// stake. H-14.
+pub fn pointer_addresses_carry_stake(major: u64) -> bool { major < 9 }
+
+/// `envelopeCheck` plus `validateKESSignature` in ouroboros-consensus: the operational certificate
+/// counter may grow by at most one per block from Babbage on (`Praos/PolyPraos.hs:1078`); under
+/// TPraos it could jump by any amount (cardano-ledger `TPraos/Rules/OCert.hs:106`). H-53.
+pub fn opcert_counter_step_is_bounded(major: u64) -> bool { major >= 7 }

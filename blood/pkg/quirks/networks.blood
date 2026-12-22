@@ -1,0 +1,45 @@
+/// When each public network changed protocol version.
+namespace pallas.quirks
+
+/// The network magics of the public networks: `networkMagic` in their Shelley genesis files.
+pub const MAINNET_MAGIC: u64 = 764_824_073
+pub const PREPROD_MAGIC: u64 = 1
+pub const PREVIEW_MAGIC: u64 = 2
+
+/// The first slot and epoch in which a protocol version is in force.
+@derive(Copy, Eq, Show)
+pub struct HardFork {
+    pub major: u64
+    pub era: Era
+    /// The first slot of `epoch`, not the slot of the first block.
+    pub slot: u64
+    pub epoch: u64
+}
+
+/// Epochs from "First block of each era" in the cardano-ledger wiki and, for version 11, from
+/// Intersect's announcement (slot 192,844,800). Update proposals in mainnet blocks confirm the
+/// epochs of versions 5 to 8. H-03.
+pub const MAINNET_HARD_FORKS: [HardFork; 12] = [
+    HardFork { major: 0, era: .Byron, slot: 0, epoch: 0 },
+    HardFork { major: 1, era: .Byron, slot: 3_801_600, epoch: 176 },
+    HardFork { major: 2, era: .Shelley, slot: 4_492_800, epoch: 208 },
+    HardFork { major: 3, era: .Allegra, slot: 16_588_800, epoch: 236 },
+    HardFork { major: 4, era: .Mary, slot: 23_068_800, epoch: 251 },
+    HardFork { major: 5, era: .Alonzo, slot: 39_916_800, epoch: 290 },
+    HardFork { major: 6, era: .Alonzo, slot: 43_372_800, epoch: 298 },
+    HardFork { major: 7, era: .Babbage, slot: 72_316_800, epoch: 365 },
+    HardFork { major: 8, era: .Babbage, slot: 84_844_800, epoch: 394 },
+    HardFork { major: 9, era: .Conway, slot: 133_660_800, epoch: 507 },
+    HardFork { major: 10, era: .Conway, slot: 146_620_800, epoch: 537 },
+    HardFork { major: 11, era: .Conway, slot: 192_844_800, epoch: 644 },
+]
+
+/// The major protocol version in force at a mainnet slot. This is what the ledger rules take, and
+/// it can differ from the version in the block's header (H-01).
+pub fn mainnet_major_at(slot: u64) -> u64 {
+    let major: u64 = 0
+    for fork in MAINNET_HARD_FORKS {
+        if slot >= fork.slot { major = fork.major }
+    }
+    major
+}
