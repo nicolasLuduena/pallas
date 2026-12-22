@@ -1,0 +1,5 @@
+namespace pallas.digest
+
+/// Keccak-256 with the original padding (0x01, not the 0x06 of SHA3-256), as the Plutus
+/// builtin `keccak_256` and Ethereum. The sponge is `std`'s.
+pub fn keccak256(data: [u8]) -> [u8; 32] { std.crypto.keccak256(data) }

@@ -1,0 +1,12 @@
+[package]
+name = "pallas-digest-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+hex = "0.4"
+ripemd = "0.1"
+sha3 = "0.10"
