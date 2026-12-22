@@ -1,0 +1,151 @@
+/// Node-to-node version data.
+namespace pallas.network2.handshake.n2n
+
+/// The version Pallas ties the Leios mini-protocols to. The upstream node gives version 15
+/// another meaning (SRV records), so propose it only to peers known to run the Leios prototype.
+pub const LEIOS_MIN_VERSION: u64 = 15
+
+/// First version whose data carries the Peras flag.
+pub const PERAS_MIN_VERSION: u64 = 17
+
+/// What a node tells its peer about itself for one version. The length of the array on the wire
+/// says which fields are present.
+@derive(Eq, Copy, Show)
+pub struct VersionData {
+    pub network_magic: u64
+    /// Whether the side that connects only ever initiates.
+    pub initiator_only_diffusion_mode: bool
+    pub extra: Extra
+}
+
+/// The fields later versions added.
+@derive(Eq, Copy, Show)
+pub enum Extra {
+    /// Versions before 11.
+    Basic
+    /// Versions 11 to 16. `peer_sharing` is 0 or 1; versions 11 and 12 also used 2.
+    PeerSharing { peer_sharing: u8, query: bool }
+    /// Version 17 on.
+    Peras { peer_sharing: u8, query: bool, peras_support: bool }
+}
+
+/// Pallas's constructor: both optional fields, or neither, are written.
+pub fn VersionData.new(network_magic: u64, initiator_only_diffusion_mode: bool, peer_sharing: Option<u8>, query: Option<bool>) -> VersionData {
+    let extra: Extra = .Basic
+    if peer_sharing is .Some(p) && query is .Some(q) { extra = .PeerSharing { peer_sharing: p, query: q } }
+    VersionData { network_magic, initiator_only_diffusion_mode, extra }
+}
+
+pub fn VersionData.peer_sharing(d: VersionData) -> Option<u8> {
+    match d.extra {
+        .Basic => .None
+        .PeerSharing { peer_sharing, .. } => .Some(peer_sharing)
+        .Peras { peer_sharing, .. } => .Some(peer_sharing)
+    }
+}
+
+/// Whether the connection only asks for the supported versions.
+pub fn VersionData.query(d: VersionData) -> Option<bool> {
+    match d.extra {
+        .Basic => .None
+        .PeerSharing { query, .. } => .Some(query)
+        .Peras { query, .. } => .Some(query)
+    }
+}
+
+/// What both sides agree on, or `.None` when they are on different networks. Follows the node's
+/// `acceptableVersion`: the more limited diffusion mode, peer sharing and Peras only when both
+/// want them, a query when either asks.
+pub fn VersionData.agree(local: VersionData, remote: VersionData) -> Option<VersionData> {
+    if local.network_magic != remote.network_magic { return .None }
+    let initiator_only = local.initiator_only_diffusion_mode || remote.initiator_only_diffusion_mode
+    let sharing = std.num.min(local.peer_sharing() ?? 0, remote.peer_sharing() ?? 0)
+    let query = (local.query() ?? false) || (remote.query() ?? false)
+    let extra: Extra = match local.extra {
+        .Basic => .Basic
+        .PeerSharing { .. } => .PeerSharing { peer_sharing: sharing, query }
+        .Peras { peras_support, .. } => {
+            let theirs = if remote.extra is .Peras { peras_support: p, .. } { p } else { false }
+            .Peras { peer_sharing: sharing, query, peras_support: peras_support && theirs }
+        }
+    }
+    .Some(VersionData { network_magic: local.network_magic, initiator_only_diffusion_mode: initiator_only, extra })
+}
+
+/// Versions 7 to 10.
+pub fn v7_to_v10(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t: pallas.network2.handshake.VersionTable<VersionData> = pallas.network2.handshake.VersionTable.new()
+    for v in 7..11 { t.insert(v, VersionData.new(magic, true, .None, .None)) }
+    t
+}
+
+/// Versions 7 to 15.
+pub fn v7_and_above(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> { v7_and_above_with_query(magic, false) }
+
+pub fn v7_and_above_with_query(magic: u64, query: bool) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t = v7_to_v10(magic)
+    push_v11_on(mut t, magic, query)
+    t
+}
+
+/// Versions 11 to 15.
+pub fn v11_and_above(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> { v11_and_above_with_query(magic, false) }
+
+pub fn v11_and_above_with_query(magic: u64, query: bool) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t: pallas.network2.handshake.VersionTable<VersionData> = pallas.network2.handshake.VersionTable.new()
+    push_v11_on(mut t, magic, query)
+    t
+}
+
+priv fn push_v11_on(mut t: pallas.network2.handshake.VersionTable<VersionData>, magic: u64, query: bool) {
+    for v in 11..16 { t.insert(v, VersionData.new(magic, true, .Some(0), .Some(query))) }
+}
+
+/// Old name for `v7_and_above`: versions 4 to 6 are gone from the specification.
+pub fn v4_and_above(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> { v7_and_above(magic) }
+/// Old name for `v7_and_above`: versions 4 to 6 are gone from the specification.
+pub fn v6_and_above(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> { v7_and_above(magic) }
+
+/// What a full peer offers by default: versions 13 and 14, with peer sharing. Pallas offers 13
+/// alone, which the node stopped speaking after the Plomin hard fork.
+pub fn default_table(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t: pallas.network2.handshake.VersionTable<VersionData> = pallas.network2.handshake.VersionTable.new()
+    for v in 13..15 { t.insert(v, VersionData.new(magic, false, .Some(1), .Some(false))) }
+    t
+}
+
+impl pallas.codec.Cbor for VersionData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x.extra {
+            .Basic => e.array(2)
+            .PeerSharing { .. } => e.array(4)
+            .Peras { .. } => e.array(5)
+        }
+        e.u64(x.network_magic)
+        e.bool(x.initiator_only_diffusion_mode)
+        match x.extra {
+            .Basic => {}
+            .PeerSharing { peer_sharing, query } => {
+                e.u64(peer_sharing.to_u64())
+                e.bool(query)
+            }
+            .Peras { peer_sharing, query, peras_support } => {
+                e.u64(peer_sharing.to_u64())
+                e.bool(query)
+                e.bool(peras_support)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let len = d.array(data)? ?? 0
+        if len != 2 && len != 4 && len != 5 { fail start.error("version data has 2, 4 or 5 items") }
+        let network_magic = d.u64(data)?
+        let initiator_only_diffusion_mode = d.bool(data)?
+        if len == 2 { return VersionData { network_magic, initiator_only_diffusion_mode, extra: .Basic } }
+        let peer_sharing = pallas.network2.wire.take_u8(mut d, data)?
+        let query = d.bool(data)?
+        if len == 4 { return VersionData { network_magic, initiator_only_diffusion_mode, extra: .PeerSharing { peer_sharing, query } } }
+        VersionData { network_magic, initiator_only_diffusion_mode, extra: .Peras { peer_sharing, query, peras_support: d.bool(data)? } }
+    }
+}

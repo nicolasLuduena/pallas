@@ -1,0 +1,86 @@
+/// The messages of every node-to-node mini-protocol, as one type.
+namespace pallas.network2
+
+@derive(Eq)
+pub enum AnyMessage {
+    Handshake(handshake.Message<handshake.n2n.VersionData>)
+    KeepAlive(keepalive.Message)
+    ChainSync(chainsync.Message<chainsync.HeaderContent>)
+    PeerSharing(peersharing.Message)
+    BlockFetch(blockfetch.Message)
+    TxSubmission(txsubmission.Message)
+    LeiosNotify(leiosnotify.Message)
+    LeiosFetch(leiosfetch.Message)
+}
+
+/// One message off the front of `payload`. On failure nothing is consumed.
+priv fn take_message<T: pallas.codec.Cbor>(mut payload: Vec<u8>) -> Option<T> {
+    let read: Result<(T, u64), pallas.codec.Error> = try {
+        let d = pallas.codec.Decoder.new(payload)?
+        let m = T.decode(mut d, payload)?
+        (move m, d.at())
+    }
+    match move read {
+        .Ok((m, used)) => {
+            payload.consume(used)
+            .Some(move m)
+        }
+        .Err(_) => .None
+    }
+}
+
+impl Message for AnyMessage {
+    fn channel(m: Self) -> u16 {
+        match m {
+            .Handshake(_) => handshake.CHANNEL_ID
+            .KeepAlive(_) => keepalive.CHANNEL_ID
+            .ChainSync(_) => chainsync.CHANNEL_ID
+            .PeerSharing(_) => peersharing.CHANNEL_ID
+            .BlockFetch(_) => blockfetch.CHANNEL_ID
+            .TxSubmission(_) => txsubmission.CHANNEL_ID
+            .LeiosNotify(_) => leiosnotify.CHANNEL_ID
+            .LeiosFetch(_) => leiosfetch.CHANNEL_ID
+        }
+    }
+
+    fn payload(m: Self) -> Vec<u8> {
+        match m {
+            .Handshake(x) => pallas.codec.to_vec(x)
+            .KeepAlive(x) => pallas.codec.to_vec(x)
+            .ChainSync(x) => pallas.codec.to_vec(x)
+            .PeerSharing(x) => pallas.codec.to_vec(x)
+            .BlockFetch(x) => pallas.codec.to_vec(x)
+            .TxSubmission(x) => pallas.codec.to_vec(x)
+            .LeiosNotify(x) => pallas.codec.to_vec(x)
+            .LeiosFetch(x) => pallas.codec.to_vec(x)
+        }
+    }
+
+    /// Payload of a channel this type does not cover is skipped.
+    fn from_payload(channel: u16, mut payload: Vec<u8>) -> Option<Self> {
+        if channel == handshake.CHANNEL_ID { return .Some(.Handshake(take_message<handshake.Message<handshake.n2n.VersionData>>(mut payload)?)) }
+        if channel == keepalive.CHANNEL_ID { return .Some(.KeepAlive(take_message(mut payload)?)) }
+        if channel == chainsync.CHANNEL_ID { return .Some(.ChainSync(take_message(mut payload)?)) }
+        if channel == peersharing.CHANNEL_ID { return .Some(.PeerSharing(take_message(mut payload)?)) }
+        if channel == blockfetch.CHANNEL_ID { return .Some(.BlockFetch(take_message(mut payload)?)) }
+        if channel == txsubmission.CHANNEL_ID { return .Some(.TxSubmission(take_message(mut payload)?)) }
+        if channel == leiosnotify.CHANNEL_ID { return .Some(.LeiosNotify(take_message(mut payload)?)) }
+        if channel == leiosfetch.CHANNEL_ID { return .Some(.LeiosFetch(take_message(mut payload)?)) }
+        payload.clear()
+        .None
+    }
+}
+
+/// The largest inbound message accepted on `channel`, or `.None` for a channel without a limit
+/// of its own.
+pub fn size_limit(channel: u16) -> Option<u64> {
+    if channel == handshake.CHANNEL_ID { return .Some(handshake.MESSAGE_SIZE_LIMIT) }
+    if channel == chainsync.CHANNEL_ID { return .Some(chainsync.MESSAGE_SIZE_LIMIT) }
+    if channel == blockfetch.CHANNEL_ID { return .Some(blockfetch.MESSAGE_SIZE_LIMIT) }
+    if channel == txsubmission.CHANNEL_ID { return .Some(txsubmission.MESSAGE_SIZE_LIMIT) }
+    if channel == keepalive.CHANNEL_ID { return .Some(keepalive.MESSAGE_SIZE_LIMIT) }
+    if channel == peersharing.CHANNEL_ID { return .Some(peersharing.MESSAGE_SIZE_LIMIT) }
+    if channel == leiosnotify.CHANNEL_ID { return .Some(leiosnotify.MESSAGE_SIZE_LIMIT) }
+    if channel == leiosfetch.CHANNEL_ID { return .Some(leiosfetch.MESSAGE_SIZE_LIMIT) }
+    .None
+}

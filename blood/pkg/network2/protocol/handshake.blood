@@ -1,0 +1,227 @@
+/// Handshake mini-protocol, generic over the version data: `n2n.VersionData` between nodes,
+/// `n2c.VersionData` between a node and its local clients.
+namespace pallas.network2.handshake
+
+pub const CHANNEL_ID: u16 = 0
+
+/// Largest message accepted, in bytes: the network specification's limit for both states.
+pub const MESSAGE_SIZE_LIMIT: u64 = 5_760
+
+@derive(Eq)
+pub struct VersionEntry<D> {
+    pub version: u64
+    pub data: D
+}
+
+/// Protocol versions with their data, in ascending order of version.
+@derive(Eq)
+pub struct VersionTable<D> {
+    priv entries: Vec<VersionEntry<D>>
+    /// Versions received with data this port cannot read, in ascending order.
+    priv undecoded: Vec<u64>
+}
+
+pub fn VersionTable.new<D>() -> VersionTable<D> { VersionTable { entries: [], undecoded: [] } }
+pub fn VersionTable.entries<D>(t: VersionTable<D>) -> [VersionEntry<D>] { t.entries.view_of() }
+pub fn VersionTable.undecoded<D>(t: VersionTable<D>) -> [u64] { t.undecoded.view_of() }
+pub fn VersionTable.is_empty<D>(t: VersionTable<D>) -> bool { t.entries.is_empty() && t.undecoded.is_empty() }
+
+pub fn VersionTable.get<D>(t: VersionTable<D>, version: u64) -> Option<view D> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].version == version { return .Some(t.entries[i].data) }
+    }
+    .None
+}
+
+/// Adds a version, replacing the data it had.
+pub fn VersionTable.insert<D>(mut t: VersionTable<D>, version: u64, move data: D) {
+    let at: u64 = 0
+    while at < t.entries.len() && t.entries[at].version < version { at += 1 }
+    if at < t.entries.len() && t.entries[at].version == version {
+        t.entries[at].data = move data
+        return
+    }
+    t.entries.push(VersionEntry { version, data: move data })
+    let i = t.entries.len() - 1
+    while i > at {
+        t.entries.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// The versions, in ascending order.
+pub fn VersionTable.versions<D>(t: VersionTable<D>) -> Vec<u64> { [e.version for e in t.entries] }
+
+/// Why a handshake was refused.
+@derive(Eq)
+pub enum RefuseReason {
+    /// No version in common; carries the ones the refusing side speaks.
+    VersionMismatch(Vec<u64>)
+    HandshakeDecodeError(u64, str)
+    Refused(u64, str)
+}
+
+@derive(Eq)
+pub enum Message<D> {
+    Propose(VersionTable<D>)
+    Accept(u64, D)
+    Refuse(RefuseReason)
+    /// Answers a proposal that only asked which versions are spoken.
+    QueryReply(VersionTable<D>)
+}
+
+@derive(Eq)
+pub enum DoneState<D> {
+    Accepted(u64, D)
+    Rejected(RefuseReason)
+    QueryReply(VersionTable<D>)
+}
+
+@derive(Eq)
+pub enum State<D> {
+    Propose
+    /// A proposal was made and not answered yet.
+    Confirm(VersionTable<D>)
+    Done(DoneState<D>)
+}
+
+pub fn State.new<D>() -> State<D> { .Propose }
+
+/// The state after `m`. Only a version that was proposed can be accepted.
+pub fn State.apply<D: std.Clone>(s: State<D>, m: Message<D>) -> State<D> fails { pallas.network2.Error } {
+    match s {
+        .Propose => match m {
+            .Propose(table) => .Confirm(table.clone())
+            _ => fail .InvalidOutbound
+        }
+        .Confirm(table) => match m {
+            .Accept(version, data) => {
+                if !(table.get(version) is .Some(_)) { fail .InvalidInbound }
+                .Done(.Accepted(version, data.clone()))
+            }
+            .Refuse(reason) => .Done(.Rejected(reason.clone()))
+            .QueryReply(versions) => .Done(.QueryReply(versions.clone()))
+            .Propose(_) => fail .InvalidInbound
+        }
+        .Done(_) => fail .InvalidInbound
+    }
+}
+
+/// The negotiated version, once a handshake was accepted.
+pub fn State.accepted_version<D>(s: State<D>) -> Option<u64> {
+    if s is .Done(.Accepted(version, _)) { return .Some(version) }
+    .None
+}
+
+impl<D: pallas.codec.Cbor> pallas.codec.Cbor for VersionTable<D> {
+    fn encode(x: Self, mut e: cbor.Encoder) { encode_table(x, mut e) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } { decode_table(mut d, data)? }
+}
+
+/// Leaves out versions whose data could not be read.
+priv fn encode_table<D: pallas.codec.Cbor>(x: VersionTable<D>, mut e: cbor.Encoder) {
+    e.map(x.entries.len())
+    for v in x.entries {
+        e.u64(v.version)
+        D.encode(v.data, mut e)
+    }
+}
+
+/// Like the node: only definite-length maps, versions in ascending order. A version whose data
+/// does not decode is set aside rather than failing the table, so peers can offer versions this
+/// port does not know.
+priv fn decode_table<D: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> VersionTable<D> fails { pallas.codec.Error } {
+    let out: VersionTable<D> = VersionTable.new()
+    let start = d
+    let n = d.map(data)? ?? { fail start.error("a version table has a definite length") }
+    let last: Option<u64> = .None
+    for _ in 0..n {
+        let at_key = d
+        let version = d.u64(data)?
+        if last is .Some(before) && before >= version { fail at_key.error("versions out of order") }
+        last = .Some(version)
+        let own = d
+        let _ = pallas.network2.wire.take_raw(mut d, data)?
+        let read = try D.decode(mut own, data)
+        if own.at() == d.at() && read is .Ok(v) {
+            out.entries.push(VersionEntry { version, data: v })
+        } else {
+            out.undecoded.push(version)
+        }
+    }
+    out
+}
+
+impl<D: pallas.codec.Cbor> pallas.codec.Cbor for Message<D> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Propose(table) => {
+                pallas.network2.wire.push_head(mut e, 2, 0)
+                encode_table(table, mut e)
+            }
+            .Accept(version, data) => {
+                pallas.network2.wire.push_head(mut e, 3, 1)
+                e.u64(version)
+                D.encode(data, mut e)
+            }
+            .Refuse(reason) => {
+                pallas.network2.wire.push_head(mut e, 2, 2)
+                RefuseReason.encode(reason, mut e)
+            }
+            .QueryReply(table) => {
+                pallas.network2.wire.push_head(mut e, 2, 3)
+                encode_table(table, mut e)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 if h.has(2) => .Propose(decode_table(mut d, data)?)
+            1 if h.has(3) => {
+                let version = d.u64(data)?
+                .Accept(version, D.decode(mut d, data)?)
+            }
+            2 if h.has(2) => .Refuse(RefuseReason.decode(mut d, data)?)
+            3 if h.has(2) => .QueryReply(decode_table(mut d, data)?)
+            _ => fail d.error("unknown handshake message")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for RefuseReason {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .VersionMismatch(versions) => {
+                pallas.network2.wire.push_head(mut e, 2, 0)
+                e.array(versions.len())
+                for v in versions { e.u64(v) }
+            }
+            .HandshakeDecodeError(version, text) => {
+                pallas.network2.wire.push_head(mut e, 3, 1)
+                e.u64(version)
+                e.text(text)
+            }
+            .Refused(version, text) => {
+                pallas.network2.wire.push_head(mut e, 3, 2)
+                e.u64(version)
+                e.text(text)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 => .VersionMismatch(pallas.network2.wire.take_list(mut d, data)?)
+            1 => {
+                let version = d.u64(data)?
+                .HandshakeDecodeError(version, d.text(data)?)
+            }
+            2 => {
+                let version = d.u64(data)?
+                .Refused(version, d.text(data)?)
+            }
+            _ => fail d.error("unknown refuse reason")
+        }
+    }
+}

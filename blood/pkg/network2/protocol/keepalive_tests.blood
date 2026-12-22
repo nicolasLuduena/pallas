@@ -1,0 +1,23 @@
+namespace pallas.network2.keepalive
+
+test "keep-alive states follow the network specification" {
+    let s = State.new()
+    s = s.apply(.KeepAlive(7))?
+    assert s == State.Server(7)
+    assert (try s.apply(.ResponseKeepAlive(8))) is .Err(.InvalidInbound)
+    assert (try s.apply(.Done)) is .Err(.InvalidInbound)
+    s = s.apply(.ResponseKeepAlive(7))?
+    assert s == State.Client(.Response(7))
+    assert (try s.apply(.ResponseKeepAlive(7))) is .Err(.InvalidOutbound)
+    assert s.apply(.Done)? == State.Done
+    assert (try State.Done.apply(.KeepAlive(1))) is .Err(.InvalidOutbound)
+}
+
+test "keep-alive wire form" {
+    assert pallas.codec.to_vec(Message.KeepAlive(9)) == b"\x82\x00\x09"
+    assert pallas.codec.to_vec(Message.Done) == b"\x81\x02"
+    assert pallas.codec.decode<Message>(b"\x82\x01\x19\xff\xff")? == Message.ResponseKeepAlive(65535)
+    for bad in [b"\x82\x00\x1a\x00\x01\x00\x00".to_vec(), b"\x81\x00".to_vec(), b"\x81\x03".to_vec(), b"\x00".to_vec()] {
+        assert (try pallas.codec.decode<Message>(bad)).is_err()
+    }
+}

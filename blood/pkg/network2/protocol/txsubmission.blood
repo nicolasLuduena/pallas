@@ -1,0 +1,184 @@
+/// Tx-submission mini-protocol (version 2). The server, which is the responder of the
+/// connection, asks; the client answers.
+namespace pallas.network2.txsubmission
+
+pub const CHANNEL_ID: u16 = 4
+
+/// Largest message accepted, in bytes: the network specification's limit for the tx-ids and txs
+/// states (65,535 in the others).
+pub const MESSAGE_SIZE_LIMIT: u64 = 2_500_000
+
+/// A transaction id with its era index.
+@derive(Eq)
+pub struct EraTxId {
+    pub era: u16
+    pub id: Vec<u8>
+}
+
+/// A transaction as raw CBOR, with its era index.
+@derive(Eq)
+pub struct EraTxBody {
+    pub era: u16
+    pub body: Vec<u8>
+}
+
+@derive(Eq)
+pub struct TxIdAndSize {
+    pub id: EraTxId
+    pub size: u32
+}
+
+@derive(Eq)
+pub enum Message {
+    Init
+    /// The server asks for ids. `ack` counts the oldest ids it is done with.
+    RequestTxIds { blocking: bool, ack: u16, req: u16 }
+    ReplyTxIds(Vec<TxIdAndSize>)
+    RequestTxs(Vec<EraTxId>)
+    ReplyTxs(Vec<EraTxBody>)
+    Done
+}
+
+/// The latest reply, held in the idle state until it is drained.
+@derive(Eq)
+pub enum Reply {
+    Empty
+    TxIds(Vec<TxIdAndSize>)
+    Txs(Vec<EraTxBody>)
+}
+
+@derive(Eq)
+pub enum State {
+    /// Waiting for the client's `Init`.
+    Init
+    /// The server has agency.
+    Idle(Reply)
+    /// The client owes at most this many ids, and may have none.
+    TxIdsNonBlocking(u16)
+    /// The client owes between one and this many ids, or ends the protocol.
+    TxIdsBlocking(u16)
+    /// The client owes at most this many transactions.
+    Txs(u64)
+    Done
+}
+
+pub fn State.new() -> State { .Init }
+
+pub fn State.apply(s: State, m: Message) -> State fails { pallas.network2.Error } {
+    match s {
+        .Init => {
+            if m is .Init { return .Idle(.Empty) }
+            fail .InvalidInbound
+        }
+        .Idle(_) => match m {
+            .RequestTxIds { blocking, req, .. } => if blocking { .TxIdsBlocking(req) } else { .TxIdsNonBlocking(req) }
+            .RequestTxs(ids) => .Txs(ids.len())
+            _ => fail .InvalidInbound
+        }
+        .TxIdsNonBlocking(req) => match m {
+            .ReplyTxIds(ids) if ids.len() <= req => .Idle(.TxIds(ids.clone()))
+            _ => fail .InvalidInbound
+        }
+        .TxIdsBlocking(req) => match m {
+            .ReplyTxIds(ids) if !ids.is_empty() && ids.len() <= req => .Idle(.TxIds(ids.clone()))
+            .Done => .Done
+            _ => fail .InvalidInbound
+        }
+        .Txs(asked) => match m {
+            .ReplyTxs(txs) if txs.len() <= asked => .Idle(.Txs(txs.clone()))
+            _ => fail .InvalidInbound
+        }
+        .Done => fail .InvalidInbound
+    }
+}
+
+/// Takes the pending reply, leaving `Empty`. Gives `Empty` when there is none.
+pub fn State.drain(mut s: State) -> Reply {
+    if !(s is .Idle(_)) { return .Empty }
+    match move std.mem.replace(mut s, .Idle(.Empty)) {
+        .Idle(reply) => move reply
+        _ => .Empty
+    }
+}
+
+impl pallas.codec.Cbor for EraTxId {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.era.to_u64())
+        e.bytes(x.id)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.array(data)? != Option.Some(2) { fail d.error("a transaction id is [era, id]") }
+        let era = pallas.network2.wire.take_u16(mut d, data)?
+        EraTxId { era, id: d.bytes(data)? }
+    }
+}
+
+impl pallas.codec.Cbor for EraTxBody {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.era.to_u64())
+        pallas.network2.wire.push_wrapped(mut e, x.body)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.array(data)? != Option.Some(2) { fail d.error("a transaction is [era, bytes]") }
+        let era = pallas.network2.wire.take_u16(mut d, data)?
+        EraTxBody { era, body: pallas.network2.wire.take_wrapped(mut d, data)? }
+    }
+}
+
+impl pallas.codec.Cbor for TxIdAndSize {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        EraTxId.encode(x.id, mut e)
+        e.u64(x.size.to_u64())
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.array(data)? != Option.Some(2) { fail d.error("expected [id, size]") }
+        let id = EraTxId.decode(mut d, data)?
+        TxIdAndSize { id: move id, size: pallas.network2.wire.take_u32(mut d, data)? }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Init => pallas.network2.wire.push_head(mut e, 1, 6)
+            .RequestTxIds { blocking, ack, req } => {
+                pallas.network2.wire.push_head(mut e, 4, 0)
+                e.bool(blocking)
+                e.u64(ack.to_u64())
+                e.u64(req.to_u64())
+            }
+            .ReplyTxIds(ids) => {
+                pallas.network2.wire.push_head(mut e, 2, 1)
+                pallas.network2.wire.push_indef(mut e, ids)
+            }
+            .RequestTxs(ids) => {
+                pallas.network2.wire.push_head(mut e, 2, 2)
+                pallas.network2.wire.push_indef(mut e, ids)
+            }
+            .ReplyTxs(txs) => {
+                pallas.network2.wire.push_head(mut e, 2, 3)
+                pallas.network2.wire.push_indef(mut e, txs)
+            }
+            .Done => pallas.network2.wire.push_head(mut e, 1, 4)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 if h.has(4) => {
+                let blocking = d.bool(data)?
+                let ack = pallas.network2.wire.take_u16(mut d, data)?
+                .RequestTxIds { blocking, ack, req: pallas.network2.wire.take_u16(mut d, data)? }
+            }
+            1 if h.has(2) => .ReplyTxIds(pallas.network2.wire.take_list(mut d, data)?)
+            2 if h.has(2) => .RequestTxs(pallas.network2.wire.take_list(mut d, data)?)
+            3 if h.has(2) => .ReplyTxs(pallas.network2.wire.take_list(mut d, data)?)
+            4 if h.has(1) => .Done
+            6 if h.has(1) => .Init
+            _ => fail d.error("unknown tx-submission message")
+        }
+    }
+}

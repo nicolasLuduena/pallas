@@ -1,0 +1,73 @@
+/// Keep-alive mini-protocol.
+namespace pallas.network2.keepalive
+
+pub const CHANNEL_ID: u16 = 8
+
+/// Largest message accepted, in bytes: the network specification's limit for every state.
+pub const MESSAGE_SIZE_LIMIT: u64 = 65_535
+
+@derive(Eq, Copy, Show)
+pub enum ClientState {
+    Empty
+    /// A response with this cookie arrived.
+    Response(u16)
+}
+
+@derive(Eq, Copy, Show)
+pub enum Message {
+    KeepAlive(u16)
+    ResponseKeepAlive(u16)
+    Done
+}
+
+@derive(Eq, Copy, Show)
+pub enum State {
+    /// The client has agency.
+    Client(ClientState)
+    /// The server owes a response with this cookie.
+    Server(u16)
+    Done
+}
+
+pub fn State.new() -> State { .Client(.Empty) }
+
+/// The state after `m`. A response must carry the cookie it answers.
+pub fn State.apply(s: State, m: Message) -> State fails { pallas.network2.Error } {
+    match s {
+        .Client(_) => match m {
+            .KeepAlive(cookie) => .Server(cookie)
+            .Done => .Done
+            .ResponseKeepAlive(_) => fail .InvalidOutbound
+        }
+        .Server(cookie) => {
+            if m == Message.ResponseKeepAlive(cookie) { return .Client(.Response(cookie)) }
+            fail .InvalidInbound
+        }
+        .Done => fail .InvalidOutbound
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .KeepAlive(cookie) => {
+                pallas.network2.wire.push_head(mut e, 2, 0)
+                e.u64(cookie.to_u64())
+            }
+            .ResponseKeepAlive(cookie) => {
+                pallas.network2.wire.push_head(mut e, 2, 1)
+                e.u64(cookie.to_u64())
+            }
+            .Done => pallas.network2.wire.push_head(mut e, 1, 2)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 if h.has(2) => .KeepAlive(pallas.network2.wire.take_u16(mut d, data)?)
+            1 if h.has(2) => .ResponseKeepAlive(pallas.network2.wire.take_u16(mut d, data)?)
+            2 if h.has(1) => .Done
+            _ => fail d.error("unknown keep-alive message")
+        }
+    }
+}

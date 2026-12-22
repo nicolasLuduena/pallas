@@ -1,0 +1,116 @@
+/// Small readers and writers the mini-protocol codecs share.
+namespace pallas.network2.wire
+
+/// The array header and label that open every message.
+@derive(Copy)
+pub struct Head {
+    pub label: u16
+    pub len: Option<u64>
+}
+
+/// Whether the message array holds exactly `n` items, its label included.
+pub fn Head.has(h: Head, n: u64) -> bool { h.len == Option.Some(n) }
+
+pub fn head(mut d: pallas.codec.Decoder, data: [u8]) -> Head fails { pallas.codec.Error } {
+    let len = d.array(data)?
+    Head { label: take_u16(mut d, data)?, len }
+}
+
+priv fn take_upto(mut d: pallas.codec.Decoder, data: [u8], max: u64) -> u64 fails { pallas.codec.Error } {
+    let before = d
+    let n = d.u64(data)?
+    if n > max { fail before.error("integer out of range") }
+    n
+}
+
+pub fn take_u8(mut d: pallas.codec.Decoder, data: [u8]) -> u8 fails { pallas.codec.Error } {
+    take_upto(mut d, data, 0xff)?.to_u8()
+}
+
+pub fn take_u16(mut d: pallas.codec.Decoder, data: [u8]) -> u16 fails { pallas.codec.Error } {
+    take_upto(mut d, data, 0xffff)?.to_u16()
+}
+
+pub fn take_u32(mut d: pallas.codec.Decoder, data: [u8]) -> u32 fails { pallas.codec.Error } {
+    take_upto(mut d, data, 0xffff_ffff)?.to_u32()
+}
+
+/// The exact bytes of the next item.
+pub fn take_raw(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    if d.peek(data)? is cbor.Kind.Break { fail d.error("unexpected break") }
+    let from = d.at()
+    d.skip(data)?
+    std.slice.to_vec(data[from..d.at()])
+}
+
+/// A byte string under tag 24 (encoded CBOR).
+pub fn take_wrapped(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let before = d
+    if d.tag(data)? != cbor.TAG_ENCODED_CBOR { fail before.error("expected tag 24") }
+    d.bytes(data)?
+}
+
+pub fn push_wrapped(mut e: cbor.Encoder, bytes: [u8]) {
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(bytes)
+}
+
+/// Opens a message of `len` items, its label included.
+pub fn push_head(mut e: cbor.Encoder, len: u64, label: u64) {
+    e.array(len)
+    e.u64(label)
+}
+
+/// An indefinite-length list, the only form the node accepts for transaction lists.
+pub fn push_indef<T: pallas.codec.Cbor>(mut e: cbor.Encoder, items: Vec<T>) {
+    e.begin_array()
+    for x in items { T.encode(x, mut e) }
+    e.end_indef()
+}
+
+/// A list in either length form.
+pub fn take_list<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<T> fails { pallas.codec.Error } {
+    let out: Vec<T> = []
+    match d.array(data)? {
+        .Some(n) => { for _ in 0..n { out.push(T.decode(mut d, data)?) } }
+        .None => {
+            while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
+            d.skip(data)?
+        }
+    }
+    out
+}
+
+/// A list whose items are kept as raw CBOR, in either length form.
+pub fn take_raw_list(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<Vec<u8>> fails { pallas.codec.Error } {
+    let out: Vec<Vec<u8>> = []
+    match d.array(data)? {
+        .Some(n) => { for _ in 0..n { out.push(take_raw(mut d, data)?) } }
+        .None => {
+            while !(d.peek(data)? is cbor.Kind.Break) { out.push(take_raw(mut d, data)?) }
+            d.skip(data)?
+        }
+    }
+    out
+}
+
+/// A list of byte strings under tag 24, each holding a CBOR item, in either length form.
+pub fn take_wrapped_list(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<Vec<u8>> fails { pallas.codec.Error } {
+    let out: Vec<Vec<u8>> = []
+    match d.array(data)? {
+        .Some(n) => { for _ in 0..n { out.push(take_wrapped_item(mut d, data)?) } }
+        .None => {
+            while !(d.peek(data)? is cbor.Kind.Break) { out.push(take_wrapped_item(mut d, data)?) }
+            d.skip(data)?
+        }
+    }
+    out
+}
+
+/// Keeps the first item inside the byte string, as Pallas's `CborWrap<AnyCbor>` does.
+priv fn take_wrapped_item(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let at = d.at()
+    let bytes = take_wrapped(mut d, data)?
+    let inner = pallas.codec.Decoder.new(bytes) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+    take_raw(mut inner, bytes) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+}

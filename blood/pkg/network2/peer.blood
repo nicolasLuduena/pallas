@@ -1,0 +1,64 @@
+/// Peer identifiers.
+namespace pallas.network2
+
+/// A peer: host name or IP address, and TCP port.
+@derive(Eq, Hash, Show)
+pub struct PeerId {
+    pub host: str
+    pub port: u16
+}
+
+/// The text is not a `host:port` pair.
+@derive(Eq, Show)
+pub struct InvalidPeerId {
+    pub text: str
+}
+
+/// Reads `host:port`, `1.2.3.4:port` or `[ipv6]:port`.
+pub fn PeerId.parse(s: str) -> PeerId fails { InvalidPeerId } {
+    if (try std.sys.SocketAddr.parse(s)) is .Ok(addr) {
+        return PeerId { host: ip_text(addr.ip()), port: addr.port() }
+    }
+    let colon = last_colon(s) ?? { fail InvalidPeerId { text: s.clone() } }
+    let host: view str = s[..colon]
+    if host.is_empty() || host.contains(":") || host.contains("[") || host.contains("]") {
+        fail InvalidPeerId { text: s.clone() }
+    }
+    let port = parse_port(s[colon + 1..]) ?? { fail InvalidPeerId { text: s.clone() } }
+    PeerId { host: host.to_owned(), port }
+}
+
+priv fn ip_text(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(a) => a.text()
+        .V6(a) => a.text()
+    }
+}
+
+priv fn last_colon(s: str) -> Option<u64> {
+    let at = s.len()
+    while at > 0 {
+        at -= 1
+        if s.byte(at) == ':' { return .Some(at) }
+    }
+    .None
+}
+
+/// One to five decimal digits, at most 65535. Leading zeros are kept short by the length.
+priv fn parse_port(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > 65_535 { return .None }
+    .Some(n.to_u16())
+}
+
+/// The form `parse` reads: an IPv6 host goes in brackets.
+pub fn PeerId.text(p: PeerId) -> str {
+    if (try std.sys.Ipv6Addr.parse(p.host)) is .Ok(ip) { return "[${ip.text()}]:${p.port}" }
+    "${p.host}:${p.port}"
+}

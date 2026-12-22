@@ -1,0 +1,250 @@
+/// Leios-fetch mini-protocol, as of `ouroboros-leios` prototype `rc-2026w42`.
+///
+/// The client asks for an endorser block, or for some of its transactions picked by bitmap.
+namespace pallas.network2.leiosfetch
+
+pub const CHANNEL_ID: u16 = 19
+
+/// Largest message accepted, in bytes. The specification sets none yet; this one is Pallas's,
+/// and holds the largest set of transactions CIP-0164 analyses (12 MB).
+pub const MESSAGE_SIZE_LIMIT: u64 = 16_777_216
+
+/// Which 64 transactions a bitmap covers, and which of them it picks: transaction
+/// `64 * index` is the most significant bit.
+@derive(Eq, Copy)
+pub struct Window {
+    pub index: u16
+    pub bits: u64
+}
+
+/// Picks transactions of an endorser block. Sorted by window, each window once.
+///
+/// On the wire this must be an indefinite-length map: the prototype resets the connection on any
+/// other. Decoding takes both; a window given twice keeps its last bitmap.
+@derive(Eq)
+pub struct Bitmaps {
+    priv windows: Vec<Window>
+}
+
+/// The most transactions a request can address.
+pub const MAX_TXS: u64 = 4_194_304
+
+/// A transaction position past what 16-bit window numbers reach.
+@derive(Eq, Copy)
+pub struct TooManyTxs {
+    pub index: u64
+}
+
+pub fn Bitmaps.new() -> Bitmaps { Bitmaps { windows: [] } }
+pub fn Bitmaps.windows(b: Bitmaps) -> [Window] { b.windows.view_of() }
+
+/// Where window `index` is, or where it would go.
+priv fn slot(windows: Vec<Window>, index: u16) -> u64 {
+    let lo: u64 = 0
+    let hi = windows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if windows[mid].index < index { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The bitmap of window `index`, if it is present.
+pub fn Bitmaps.get(b: Bitmaps, index: u16) -> Option<u64> {
+    let at = slot(b.windows, index)
+    if at < b.windows.len() && b.windows[at].index == index { return .Some(b.windows[at].bits) }
+    .None
+}
+
+/// Sets window `index`, replacing its bitmap if it has one.
+pub fn Bitmaps.set(mut b: Bitmaps, index: u16, bits: u64) {
+    let at = slot(b.windows, index)
+    if at < b.windows.len() && b.windows[at].index == index {
+        b.windows[at].bits = bits
+        return
+    }
+    b.windows.push(Window { index, bits })
+    let i = b.windows.len() - 1
+    while i > at {
+        b.windows[i] = b.windows[i - 1]
+        i -= 1
+    }
+    b.windows[at] = Window { index, bits }
+}
+
+/// Picks the first `count` transactions.
+pub fn Bitmaps.all(count: u64) -> Bitmaps fails { TooManyTxs } {
+    if count > MAX_TXS { fail TooManyTxs { index: count } }
+    let windows: Vec<Window> = []
+    let left = count
+    while left > 0 {
+        let index = windows.len().to_u16()
+        if left >= 64 {
+            windows.push(Window { index, bits: std.u64.MAX })
+            left -= 64
+        } else {
+            windows.push(Window { index, bits: std.u64.MAX << (64 - left) })
+            left = 0
+        }
+    }
+    Bitmaps { windows: move windows }
+}
+
+/// Picks the transactions at these positions.
+pub fn Bitmaps.from_indices(indices: [u64]) -> Bitmaps fails { TooManyTxs } {
+    let b = Bitmaps.new()
+    for i in indices {
+        if i >= MAX_TXS { fail TooManyTxs { index: i } }
+        let index = (i / 64).to_u16()
+        let bit = 1u64 << (63 - i % 64)
+        b.set(index, (b.get(index) ?? 0) | bit)
+    }
+    b
+}
+
+@derive(Eq)
+pub enum Message {
+    Done
+    BlockRequest(pallas.network2.Point)
+    /// Raw CBOR of an endorser block.
+    Block(Vec<u8>)
+    BlockTxsRequest(pallas.network2.Point, Bitmaps)
+    /// Raw CBOR of each transaction.
+    BlockTxs(Vec<Vec<u8>>)
+}
+
+@derive(Eq)
+pub enum Response {
+    Block(Vec<u8>)
+    BlockTxs(Vec<Vec<u8>>)
+}
+
+/// A response with the endorser block it answers for.
+@derive(Eq)
+pub struct Delivered {
+    pub eb: pallas.network2.Point
+    pub response: Response
+}
+
+@derive(Eq)
+pub enum State {
+    /// Holds the last response until it is drained.
+    Idle(Option<Delivered>)
+    AwaitingBlock(pallas.network2.Point)
+    AwaitingBlockTxs(pallas.network2.Point, Bitmaps)
+    Done
+}
+
+pub fn State.new() -> State { .Idle(.None) }
+
+pub fn State.apply(s: State, m: Message) -> State fails { pallas.network2.Error } {
+    match s {
+        .Idle(_) => match m {
+            .BlockRequest(p) => .AwaitingBlock(p.clone())
+            .BlockTxsRequest(p, b) => .AwaitingBlockTxs(p.clone(), b.clone())
+            .Done => .Done
+            _ => fail .InvalidOutbound
+        }
+        .AwaitingBlock(eb) => match m {
+            .Block(body) => .Idle(.Some(Delivered { eb: eb.clone(), response: .Block(body.clone()) }))
+            _ => fail .InvalidInbound
+        }
+        .AwaitingBlockTxs(eb, _) => match m {
+            .BlockTxs(txs) => .Idle(.Some(Delivered { eb: eb.clone(), response: .BlockTxs(txs.clone()) }))
+            _ => fail .InvalidInbound
+        }
+        .Done => fail .InvalidOutbound
+    }
+}
+
+/// Takes the pending response, if any.
+pub fn State.drain(mut s: State) -> Option<Delivered> {
+    if !(s is .Idle(.Some(_))) { return .None }
+    match move std.mem.replace(mut s, .Idle(.None)) {
+        .Idle(r) => move r
+        _ => .None
+    }
+}
+
+impl pallas.codec.Cbor for Bitmaps {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.begin_map()
+        for w in x.windows {
+            e.u64(w.index.to_u64())
+            e.u64(w.bits)
+        }
+        e.end_indef()
+    }
+    /// Costs time linear in the message, whatever order a hostile peer gives the windows in.
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let seen: Vec<Window> = []
+        match d.map(data)? {
+            .Some(n) => { for _ in 0..n { seen.push(window(mut d, data)?) } }
+            .None => {
+                while !(d.peek(data)? is cbor.Kind.Break) { seen.push(window(mut d, data)?) }
+                d.skip(data)?
+            }
+        }
+        Bitmaps { windows: in_order(move seen) }
+    }
+}
+
+priv fn window(mut d: pallas.codec.Decoder, data: [u8]) -> Window fails { pallas.codec.Error } {
+    let index = pallas.network2.wire.take_u16(mut d, data)?
+    Window { index, bits: d.u64(data)? }
+}
+
+/// Sorts the windows, keeping the last bitmap of each.
+priv fn in_order(move seen: Vec<Window>) -> Vec<Window> {
+    let sorted = true
+    for i in 1..seen.len() { if seen[i - 1].index >= seen[i].index { sorted = false } }
+    if sorted { return move seen }
+    let last: Vec<Option<u64>> = []
+    for _ in 0..65_536 { last.push(.None) }
+    for w in seen { last[w.index.to_u64()] = .Some(w.bits) }
+    let out: Vec<Window> = []
+    for i in 0..last.len() {
+        if last[i] is .Some(bits) { out.push(Window { index: i.to_u16(), bits }) }
+    }
+    out
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Done => pallas.network2.wire.push_head(mut e, 1, 0)
+            .BlockRequest(point) => {
+                pallas.network2.wire.push_head(mut e, 2, 1)
+                pallas.network2.Point.encode(point, mut e)
+            }
+            .Block(body) => {
+                pallas.network2.wire.push_head(mut e, 2, 2)
+                e.raw(body)
+            }
+            .BlockTxsRequest(point, bitmaps) => {
+                pallas.network2.wire.push_head(mut e, 3, 3)
+                pallas.network2.Point.encode(point, mut e)
+                Bitmaps.encode(bitmaps, mut e)
+            }
+            .BlockTxs(txs) => {
+                pallas.network2.wire.push_head(mut e, 2, 4)
+                e.array(txs.len())
+                for tx in txs { pallas.network2.wire.push_wrapped(mut e, tx) }
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 => .Done
+            1 => .BlockRequest(pallas.network2.Point.decode(mut d, data)?)
+            2 => .Block(pallas.network2.wire.take_raw(mut d, data)?)
+            3 => {
+                let point = pallas.network2.Point.decode(mut d, data)?
+                .BlockTxsRequest(move point, Bitmaps.decode(mut d, data)?)
+            }
+            4 => .BlockTxs(pallas.network2.wire.take_wrapped_list(mut d, data)?)
+            _ => fail d.error("unknown leios-fetch message")
+        }
+    }
+}

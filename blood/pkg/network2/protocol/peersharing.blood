@@ -1,0 +1,132 @@
+/// Peer-sharing mini-protocol.
+namespace pallas.network2.peersharing
+
+pub const CHANNEL_ID: u16 = 10
+
+/// Largest message accepted, in bytes: with its 8-byte segment header it fits 4 TCP segments.
+pub const MESSAGE_SIZE_LIMIT: u64 = 5_752
+
+@derive(Eq)
+pub enum Message {
+    /// The client asks for up to this many addresses.
+    ShareRequest(u8)
+    SharePeers(Vec<PeerAddress>)
+    Done
+}
+
+@derive(Eq)
+pub enum IdleState {
+    Empty
+    Response(Vec<PeerAddress>)
+}
+
+@derive(Eq)
+pub enum State {
+    Idle(IdleState)
+    Busy(u8)
+    Done
+}
+
+@derive(Eq, Copy)
+pub enum PeerAddress {
+    V4(std.sys.Ipv4Addr, u16)
+    V6(std.sys.Ipv6Addr, u16)
+}
+
+pub fn PeerAddress.peer_id(a: PeerAddress) -> pallas.network2.PeerId {
+    match a {
+        .V4(ip, port) => pallas.network2.PeerId { host: ip.text(), port }
+        .V6(ip, port) => pallas.network2.PeerId { host: ip.text(), port }
+    }
+}
+
+pub fn State.new() -> State { .Idle(.Empty) }
+
+pub fn State.apply(s: State, m: Message) -> State fails { pallas.network2.Error } {
+    match s {
+        .Idle(_) => match m {
+            .ShareRequest(amount) => .Busy(amount)
+            .Done => .Done
+            .SharePeers(_) => fail .InvalidOutbound
+        }
+        .Busy(_) => match m {
+            .SharePeers(peers) => .Idle(.Response(peers.clone()))
+            _ => fail .InvalidInbound
+        }
+        .Done => fail .InvalidOutbound
+    }
+}
+
+/// The node sends the four address bytes as one number read in the byte order of its machine,
+/// which is little-endian on every platform it is released for: 1.2.3.4 is `0x04030201`.
+priv fn v4_word(ip: std.sys.Ipv4Addr) -> u32 { ip.bits().swap_bytes() }
+
+priv fn v6_word(octets: [u8; 16], i: u64) -> u64 {
+    let w: u64 = 0
+    for j in 0..4 { w = (w << 8) | octets[i * 4 + j].to_u64() }
+    w
+}
+
+impl pallas.codec.Cbor for PeerAddress {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .V4(ip, port) => {
+                pallas.network2.wire.push_head(mut e, 3, 0)
+                e.u64(v4_word(ip).to_u64())
+                e.u64(port.to_u64())
+            }
+            .V6(ip, port) => {
+                pallas.network2.wire.push_head(mut e, 6, 1)
+                let octets = ip.octets()
+                for i in 0..4 { e.u64(v6_word(octets, i)) }
+                e.u64(port.to_u64())
+            }
+        }
+    }
+    /// Ignores the array length: released Pallas encoders declare 8 items for an IPv6 address
+    /// and write 6, and the node ignores it too.
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 => {
+                let word = pallas.network2.wire.take_u32(mut d, data)?
+                let ip = std.sys.Ipv4Addr.from_bits(word.swap_bytes())
+                .V4(ip, pallas.network2.wire.take_u16(mut d, data)?)
+            }
+            1 => {
+                let octets: [u8; 16] = [0; 16]
+                for i in 0..4 {
+                    let w = pallas.network2.wire.take_u32(mut d, data)?
+                    for j in 0..4 { octets[i * 4 + j] = (w >> (24 - 8 * j).to_u32()).to_u8() }
+                }
+                .V6(std.sys.Ipv6Addr.from_octets(octets), pallas.network2.wire.take_u16(mut d, data)?)
+            }
+            _ => fail d.error("unknown address kind")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .ShareRequest(amount) => {
+                pallas.network2.wire.push_head(mut e, 2, 0)
+                e.u64(amount.to_u64())
+            }
+            .SharePeers(peers) => {
+                pallas.network2.wire.push_head(mut e, 2, 1)
+                pallas.network2.wire.push_indef(mut e, peers)
+            }
+            .Done => pallas.network2.wire.push_head(mut e, 1, 2)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 => .ShareRequest(pallas.network2.wire.take_u8(mut d, data)?)
+            1 => .SharePeers(pallas.network2.wire.take_list(mut d, data)?)
+            2 => .Done
+            _ => fail d.error("unknown peer-sharing message")
+        }
+    }
+}

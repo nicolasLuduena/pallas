@@ -1,0 +1,112 @@
+/// Vocabulary shared by every mini-protocol, behaviour and transport.
+namespace pallas.network2
+
+pub const TESTNET_MAGIC: u64 = 1_097_911_063
+pub const MAINNET_MAGIC: u64 = 764_824_073
+pub const PREVIEW_MAGIC: u64 = 2
+pub const PREPROD_MAGIC: u64 = 1
+pub const PRE_PRODUCTION_MAGIC: u64 = 1
+pub const SANCHONET_MAGIC: u64 = 4
+
+/// Mode bit of segments sent by the side that opened the connection.
+pub const PROTOCOL_CLIENT: u16 = 0
+/// Mode bit of segments sent by the side that accepted the connection.
+pub const PROTOCOL_SERVER: u16 = 0x8000
+
+pub const PROTOCOL_N2C_HANDSHAKE: u16 = 0
+pub const PROTOCOL_N2C_CHAIN_SYNC: u16 = 5
+pub const PROTOCOL_N2C_TX_SUBMISSION: u16 = 6
+pub const PROTOCOL_N2C_STATE_QUERY: u16 = 7
+pub const PROTOCOL_N2C_TX_MONITOR: u16 = 9
+/// DMQ node only.
+pub const PROTOCOL_N2C_MSG_SUBMISSION: u16 = 1
+/// DMQ node only.
+pub const PROTOCOL_N2C_MSG_NOTIFICATION: u16 = 2
+
+/// Largest payload of one multiplexed segment.
+pub const MAX_SEGMENT_PAYLOAD_LENGTH: u64 = 65_535
+
+/// Why a message does not fit the state of its mini-protocol.
+@derive(Eq, Show)
+pub enum Error {
+    AgencyIsOurs
+    AgencyIsTheirs
+    InvalidInbound
+    InvalidOutbound
+    Other(str)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .AgencyIsOurs => "attempted to receive message while agency is ours"
+        .AgencyIsTheirs => "attempted to send message while agency is theirs"
+        .InvalidInbound => "inbound message is not valid for current state"
+        .InvalidOutbound => "outbound message is not valid for current state"
+        .Other(s) => s.clone()
+    }
+}
+
+/// A point within a chain. Also names a Leios endorser block (`EbId` in Pallas).
+@derive(Eq, Hash)
+pub enum Point {
+    Origin
+    /// Slot number and block header hash.
+    Specific(u64, Vec<u8>)
+}
+
+pub fn Point.new(slot: u64, move hash: Vec<u8>) -> Point { .Specific(slot, move hash) }
+
+/// The slot number, or 0 for the origin.
+pub fn Point.slot_or_default(p: Point) -> u64 {
+    match p {
+        .Origin => 0
+        .Specific(slot, _) => slot
+    }
+}
+
+pub fn Point.text(p: Point) -> str {
+    match p {
+        .Origin => "Origin"
+        .Specific(slot, hash) => "($slot, ${std.enc.hex_str(hash)})"
+    }
+}
+
+impl pallas.codec.Cbor for Point {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Origin => e.array(0)
+            .Specific(slot, hash) => {
+                e.array(2)
+                e.u64(slot)
+                e.bytes(hash)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let size = d.array(data)?
+        if size is .Some(0) { return .Origin }
+        if size is .Some(2) {
+            let slot = d.u64(data)?
+            return .Specific(slot, d.bytes(data)?)
+        }
+        fail d.error("a point is an array of 0 or 2 items")
+    }
+}
+
+/// A range of blocks, both ends included.
+@derive(Eq)
+pub struct BlockRange {
+    pub from: Point
+    pub to: Point
+}
+
+impl pallas.codec.Cbor for BlockRange {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        Point.encode(x.from, mut e)
+        Point.encode(x.to, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let from = Point.decode(mut d, data)?
+        BlockRange { from: move from, to: Point.decode(mut d, data)? }
+    }
+}

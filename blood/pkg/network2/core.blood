@@ -1,0 +1,135 @@
+/// The seam between protocol logic and I/O: messages, commands, events, and the manager that
+/// carries them across.
+namespace pallas.network2
+
+/// A mini-protocol message as the transport sees it.
+pub trait Message {
+    /// The mini-protocol number.
+    fn channel(m: Self) -> u16;
+    /// The encoded message: exactly one CBOR item.
+    fn payload(m: Self) -> Vec<u8>;
+    /// Reads one message off the front of `payload` and removes its bytes.
+    ///
+    /// `.None` with bytes consumed skips them, as for a channel that is not handled. `.None` with
+    /// nothing consumed means the bytes are not a message.
+    fn from_payload(channel: u16, mut payload: Vec<u8>) -> Option<Self> from {};
+}
+
+/// What a behaviour asks the network to do.
+pub enum InterfaceCommand<M> {
+    Connect(PeerId)
+    Send(PeerId, M)
+    Disconnect(PeerId)
+}
+
+/// A transport failure on one peer's connection.
+@derive(Eq, Show)
+pub struct InterfaceError {
+    pub text: str
+}
+
+/// What happened on the network.
+pub enum InterfaceEvent<M> {
+    Connected(PeerId)
+    Disconnected(PeerId)
+    /// The whole message was handed to the transport's socket.
+    Sent(PeerId, M)
+    Recv(PeerId, Vec<M>)
+    Error(PeerId, InterfaceError)
+    /// Nothing is happening; a good time for housekeeping.
+    Idle
+}
+
+/// What a behaviour produces: work for the network, or news for the application.
+pub enum BehaviorOutput<M, E> {
+    InterfaceCommand(InterfaceCommand<M>)
+    ExternalEvent(E)
+}
+
+/// The network side. Implementations queue commands and hand out events; the ones backed by
+/// sockets do their I/O in a separate step (`TcpInterface.turn`).
+pub trait Interface<M> {
+    fn dispatch(mut i: Self, move cmd: InterfaceCommand<M>);
+    /// The next event that is ready at `now_ns`.
+    fn next_event(mut i: Self, now_ns: u64) -> Option<InterfaceEvent<M>> from {};
+}
+
+/// The protocol side: messages `M`, events `E` for the application, commands `C` from it.
+/// `now_ns` is a monotonic clock reading and only ever grows.
+pub trait Behavior<M, E, C> {
+    fn handle_io(mut b: Self, move event: InterfaceEvent<M>, now_ns: u64);
+    fn execute(mut b: Self, move cmd: C, now_ns: u64);
+    fn next_output(mut b: Self) -> Option<BehaviorOutput<M, E>> from {};
+}
+
+/// First in, first out. `push_front` puts an item back at the head.
+pub struct Fifo<T> {
+    /// Reversed: the head of the queue is last.
+    priv head: Vec<T>
+    priv tail: Vec<T>
+}
+
+pub fn Fifo.new<T>() -> Fifo<T> { Fifo { head: [], tail: [] } }
+pub fn Fifo.len<T>(q: Fifo<T>) -> u64 { q.head.len() + q.tail.len() }
+pub fn Fifo.is_empty<T>(q: Fifo<T>) -> bool { q.len() == 0 }
+pub fn Fifo.push<T>(mut q: Fifo<T>, move x: T) { q.tail.push(move x) }
+pub fn Fifo.push_front<T>(mut q: Fifo<T>, move x: T) { q.head.push(move x) }
+
+pub fn Fifo.pop<T: std.Storable>(mut q: Fifo<T>) -> Option<T> {
+    if q.head.is_empty() {
+        std.mem.swap(mut q.head, mut q.tail)
+        q.head.reverse()
+    }
+    (try q.head.pop()).ok()
+}
+
+/// The item at the head, if any.
+pub fn Fifo.peek<T: std.Clone>(q: Fifo<T>) -> Option<T> {
+    if !q.head.is_empty() { return q.head.get_cloned(q.head.len() - 1) }
+    q.tail.get_cloned(0)
+}
+
+/// Outputs waiting for the manager, in the order they were produced.
+pub struct OutboundQueue<M, E> {
+    priv items: Fifo<BehaviorOutput<M, E>>
+}
+
+pub fn OutboundQueue.new<M, E>() -> OutboundQueue<M, E> { OutboundQueue { items: Fifo.new() } }
+pub fn OutboundQueue.push<M, E>(mut q: OutboundQueue<M, E>, move x: BehaviorOutput<M, E>) { q.items.push(move x) }
+pub fn OutboundQueue.next<M: std.Storable, E: std.Storable>(mut q: OutboundQueue<M, E>) -> Option<BehaviorOutput<M, E>> { q.items.pop() }
+pub fn OutboundQueue.is_empty<M, E>(q: OutboundQueue<M, E>) -> bool { q.items.is_empty() }
+
+pub fn OutboundQueue.event<M, E>(mut q: OutboundQueue<M, E>, move event: E) { q.push(.ExternalEvent(move event)) }
+
+pub fn OutboundQueue.send<M, E>(mut q: OutboundQueue<M, E>, pid: PeerId, move msg: M) {
+    q.push(.InterfaceCommand(.Send(pid.clone(), move msg)))
+}
+
+pub fn OutboundQueue.connect<M, E>(mut q: OutboundQueue<M, E>, pid: PeerId) {
+    q.push(.InterfaceCommand(.Connect(pid.clone())))
+}
+
+pub fn OutboundQueue.disconnect<M, E>(mut q: OutboundQueue<M, E>, pid: PeerId) {
+    q.push(.InterfaceCommand(.Disconnect(pid.clone())))
+}
+
+/// Carries commands and events between an interface and a behaviour.
+pub struct Manager<I, B> {
+    pub interface: I
+    pub behavior: B
+}
+
+/// Runs both sides until the behaviour has news for the application. `.None` when neither side
+/// has anything ready at `now_ns`.
+pub fn Manager.poll_next<I: Interface<M>, B: Behavior<M, E, C>, M, E, C>(mut m: Manager<I, B>, now_ns: u64) -> Option<E> {
+    loop {
+        match move m.behavior.next_output() {
+            .Some(.ExternalEvent(event)) => { return .Some(move event) }
+            .Some(.InterfaceCommand(cmd)) => { m.interface.dispatch(move cmd) }
+            .None => {
+                let .Some(event) = m.interface.next_event(now_ns) else { return .None }
+                m.behavior.handle_io(move event, now_ns)
+            }
+        }
+    }
+}

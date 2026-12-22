@@ -1,0 +1,127 @@
+/// Leios-notify mini-protocol, as of `ouroboros-leios` prototype `rc-2026w42`.
+///
+/// The client asks for the next notification; the server answers with one announcement, offer or
+/// bundle of votes, or with `Canceled`.
+namespace pallas.network2.leiosnotify
+
+pub const CHANNEL_ID: u16 = 18
+
+/// Largest message accepted, in bytes. The specification sets none yet; this one is Pallas's.
+pub const MESSAGE_SIZE_LIMIT: u64 = 65_535
+
+@derive(Eq)
+pub enum Message {
+    /// The server closes the protocol after the client quits.
+    Done
+    /// The client ends the protocol.
+    Quit
+    /// The server has no notification for this request.
+    Canceled
+    RequestNext
+    /// Raw CBOR of the header of the announcing ranking block.
+    BlockAnnouncement(Vec<u8>)
+    /// An endorser block body is available, with its size in bytes.
+    BlockOffer(pallas.network2.Point, u32)
+    /// The transactions of an endorser block are available.
+    BlockTxsOffer(pallas.network2.Point)
+    /// Raw CBOR of each vote.
+    Votes(Vec<Vec<u8>>)
+}
+
+/// What the server delivered, held in the idle state until it is drained.
+@derive(Eq)
+pub enum Notification {
+    BlockAnnouncement(Vec<u8>)
+    BlockOffer(pallas.network2.Point, u32)
+    BlockTxsOffer(pallas.network2.Point)
+    Votes(Vec<Vec<u8>>)
+}
+
+@derive(Eq)
+pub enum State {
+    Idle(Option<Notification>)
+    Busy
+    /// The client quit; the server closes with `Done`.
+    Quit
+    Done
+}
+
+pub fn State.new() -> State { .Idle(.None) }
+
+pub fn State.apply(s: State, m: Message) -> State fails { pallas.network2.Error } {
+    match s {
+        .Idle(_) => match m {
+            .RequestNext => .Busy
+            .Quit => .Quit
+            _ => fail .InvalidOutbound
+        }
+        .Busy => match m {
+            .BlockAnnouncement(header) => .Idle(.Some(.BlockAnnouncement(header.clone())))
+            .BlockOffer(p, size) => .Idle(.Some(.BlockOffer(p.clone(), size)))
+            .BlockTxsOffer(p) => .Idle(.Some(.BlockTxsOffer(p.clone())))
+            .Votes(votes) => .Idle(.Some(.Votes(votes.clone())))
+            .Canceled => .Idle(.None)
+            _ => fail .InvalidInbound
+        }
+        .Quit => {
+            if m is .Done { return .Done }
+            fail .InvalidInbound
+        }
+        .Done => fail .InvalidOutbound
+    }
+}
+
+/// Takes the pending notification, if any.
+pub fn State.drain(mut s: State) -> Option<Notification> {
+    if !(s is .Idle(.Some(_))) { return .None }
+    match move std.mem.replace(mut s, .Idle(.None)) {
+        .Idle(n) => move n
+        _ => .None
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Done => pallas.network2.wire.push_head(mut e, 1, 0)
+            .Quit => pallas.network2.wire.push_head(mut e, 1, 1)
+            .Canceled => pallas.network2.wire.push_head(mut e, 1, 2)
+            .RequestNext => pallas.network2.wire.push_head(mut e, 1, 3)
+            .BlockAnnouncement(header) => {
+                pallas.network2.wire.push_head(mut e, 2, 4)
+                e.raw(header)
+            }
+            .BlockOffer(point, size) => {
+                pallas.network2.wire.push_head(mut e, 3, 5)
+                pallas.network2.Point.encode(point, mut e)
+                e.u64(size.to_u64())
+            }
+            .BlockTxsOffer(point) => {
+                pallas.network2.wire.push_head(mut e, 2, 6)
+                pallas.network2.Point.encode(point, mut e)
+            }
+            .Votes(votes) => {
+                pallas.network2.wire.push_head(mut e, 2, 7)
+                e.array(votes.len())
+                for v in votes { e.raw(v) }
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 => .Done
+            1 => .Quit
+            2 => .Canceled
+            3 => .RequestNext
+            4 => .BlockAnnouncement(pallas.network2.wire.take_raw(mut d, data)?)
+            5 => {
+                let point = pallas.network2.Point.decode(mut d, data)?
+                .BlockOffer(move point, pallas.network2.wire.take_u32(mut d, data)?)
+            }
+            6 => .BlockTxsOffer(pallas.network2.Point.decode(mut d, data)?)
+            7 => .Votes(pallas.network2.wire.take_raw_list(mut d, data)?)
+            _ => fail d.error("unknown leios-notify message")
+        }
+    }
+}

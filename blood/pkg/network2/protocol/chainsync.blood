@@ -1,0 +1,246 @@
+/// Chain-sync mini-protocol, generic over what a roll forward carries.
+namespace pallas.network2.chainsync
+
+pub const CHANNEL_ID: u16 = 2
+
+/// Largest message accepted, in bytes: the network specification's limit for every state.
+pub const MESSAGE_SIZE_LIMIT: u64 = 65_535
+
+/// The tip of a chain: a point and its block number.
+@derive(Eq)
+pub struct Tip {
+    pub point: pallas.network2.Point
+    pub block_no: u64
+}
+
+@derive(Eq)
+pub enum Message<C> {
+    RequestNext
+    AwaitReply
+    RollForward(C, Tip)
+    RollBackward(pallas.network2.Point, Tip)
+    FindIntersect(Vec<pallas.network2.Point>)
+    IntersectFound(pallas.network2.Point, Tip)
+    IntersectNotFound(Tip)
+    Done
+}
+
+/// Index of an era after Byron.
+pub type LaterEra = u8 where self >= 1
+
+/// A block header as chain-sync carries it. `cbor` is the raw header.
+@derive(Eq)
+pub enum HeaderContent {
+    /// `kind` is 0 for an epoch boundary block, 1 for a main block.
+    Byron { kind: u8, size: u64, cbor: Vec<u8> }
+    Later { era: LaterEra, cbor: Vec<u8> }
+}
+
+/// The era index: 0 for Byron.
+pub fn HeaderContent.variant(h: HeaderContent) -> u8 {
+    match h {
+        .Byron { .. } => 0
+        .Later { era, .. } => era.to_u64().to_u8()
+    }
+}
+
+pub fn HeaderContent.cbor(h: HeaderContent) -> [u8] {
+    match h {
+        .Byron { cbor, .. } => cbor.view_of()
+        .Later { cbor, .. } => cbor.view_of()
+    }
+}
+
+/// A whole block, as raw CBOR.
+@derive(Eq)
+pub struct BlockContent {
+    pub bytes: Vec<u8>
+}
+
+/// Content that is read and dropped.
+@derive(Eq, Copy)
+pub struct SkippedContent {}
+
+/// The latest result held in the idle state.
+@derive(Eq)
+pub enum Data<C> {
+    New
+    Intersection(pallas.network2.Point, Tip)
+    NoIntersection(Tip)
+    Content(C, Tip)
+    Rollback(pallas.network2.Point, Tip)
+    Drained
+}
+
+@derive(Eq)
+pub enum State<C> {
+    Idle(Data<C>)
+    /// A reply is due, which may be `AwaitReply`.
+    CanAwait
+    /// A reply other than `AwaitReply` is due.
+    MustReply
+    Intersect(Vec<pallas.network2.Point>)
+    Done
+}
+
+pub fn State.new<C>() -> State<C> { .Idle(.New) }
+pub fn State.is_new<C>(s: State<C>) -> bool { s is .Idle(.New) }
+pub fn State.is_drained<C>(s: State<C>) -> bool { s is .Idle(.Drained) }
+pub fn State.is_idle<C>(s: State<C>) -> bool { s is .Idle(_) }
+
+/// Takes the idle data out, leaving `Drained`. `.None` when not idle.
+pub fn State.drain<C: std.Storable>(mut s: State<C>) -> Option<Data<C>> {
+    if !s.is_idle() { return .None }
+    match move std.mem.replace(mut s, .Idle(.Drained)) {
+        .Idle(data) => .Some(move data)
+        _ => .None
+    }
+}
+
+pub fn State.apply<C: std.Clone>(s: State<C>, m: Message<C>) -> State<C> fails { pallas.network2.Error } {
+    match s {
+        .Idle(_) => match m {
+            .FindIntersect(points) => .Intersect(points.clone())
+            .RequestNext => .CanAwait
+            .Done => .Done
+            _ => fail .InvalidInbound
+        }
+        .Intersect(_) => match m {
+            .IntersectFound(p, t) => .Idle(.Intersection(p.clone(), t.clone()))
+            .IntersectNotFound(t) => .Idle(.NoIntersection(t.clone()))
+            _ => fail .InvalidInbound
+        }
+        .CanAwait => match m {
+            .AwaitReply => .MustReply
+            _ => .Idle(roll(m)?)
+        }
+        .MustReply => .Idle(roll(m)?)
+        .Done => fail .InvalidInbound
+    }
+}
+
+priv fn roll<C: std.Clone>(m: Message<C>) -> Data<C> fails { pallas.network2.Error } {
+    match m {
+        .RollForward(c, t) => .Content(c.clone(), t.clone())
+        .RollBackward(p, t) => .Rollback(p.clone(), t.clone())
+        _ => fail .InvalidInbound
+    }
+}
+
+impl pallas.codec.Cbor for Tip {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        pallas.network2.Point.encode(x.point, mut e)
+        e.u64(x.block_no)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.array(data)? != Option.Some(2) { fail d.error("a tip is an array of 2 items") }
+        let point = pallas.network2.Point.decode(mut d, data)?
+        Tip { point: move point, block_no: d.u64(data)? }
+    }
+}
+
+impl<C: pallas.codec.Cbor> pallas.codec.Cbor for Message<C> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .RequestNext => pallas.network2.wire.push_head(mut e, 1, 0)
+            .AwaitReply => pallas.network2.wire.push_head(mut e, 1, 1)
+            .RollForward(content, tip) => {
+                pallas.network2.wire.push_head(mut e, 3, 2)
+                C.encode(content, mut e)
+                Tip.encode(tip, mut e)
+            }
+            .RollBackward(point, tip) => {
+                pallas.network2.wire.push_head(mut e, 3, 3)
+                pallas.network2.Point.encode(point, mut e)
+                Tip.encode(tip, mut e)
+            }
+            .FindIntersect(points) => {
+                pallas.network2.wire.push_head(mut e, 2, 4)
+                e.array(points.len())
+                for p in points { pallas.network2.Point.encode(p, mut e) }
+            }
+            .IntersectFound(point, tip) => {
+                pallas.network2.wire.push_head(mut e, 3, 5)
+                pallas.network2.Point.encode(point, mut e)
+                Tip.encode(tip, mut e)
+            }
+            .IntersectNotFound(tip) => {
+                pallas.network2.wire.push_head(mut e, 2, 6)
+                Tip.encode(tip, mut e)
+            }
+            .Done => pallas.network2.wire.push_head(mut e, 1, 7)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let h = pallas.network2.wire.head(mut d, data)?
+        match h.label {
+            0 if h.has(1) => .RequestNext
+            1 if h.has(1) => .AwaitReply
+            2 if h.has(3) => {
+                let content = C.decode(mut d, data)?
+                .RollForward(move content, Tip.decode(mut d, data)?)
+            }
+            3 if h.has(3) => {
+                let point = pallas.network2.Point.decode(mut d, data)?
+                .RollBackward(move point, Tip.decode(mut d, data)?)
+            }
+            4 if h.has(2) => .FindIntersect(pallas.network2.wire.take_list(mut d, data)?)
+            5 if h.has(3) => {
+                let point = pallas.network2.Point.decode(mut d, data)?
+                .IntersectFound(move point, Tip.decode(mut d, data)?)
+            }
+            6 if h.has(2) => .IntersectNotFound(Tip.decode(mut d, data)?)
+            7 if h.has(1) => .Done
+            _ => fail d.error("unknown chain-sync message")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for HeaderContent {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        match x {
+            .Byron { kind, size, cbor } => {
+                e.u64(0)
+                e.array(2)
+                e.array(2)
+                e.u64(kind.to_u64())
+                e.u64(size)
+                pallas.network2.wire.push_wrapped(mut e, cbor)
+            }
+            .Later { era, cbor } => {
+                e.u64(era.to_u64())
+                pallas.network2.wire.push_wrapped(mut e, cbor)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.array(data)? != Option.Some(2) { fail d.error("a header is an array of 2 items") }
+        let variant = pallas.network2.wire.take_u8(mut d, data)?
+        if LaterEra.check(variant) is .Some(era) {
+            return .Later { era, cbor: pallas.network2.wire.take_wrapped(mut d, data)? }
+        }
+        if d.array(data)? != Option.Some(2) || d.array(data)? != Option.Some(2) {
+            fail d.error("a Byron header is [[kind, size], bytes]")
+        }
+        let kind = pallas.network2.wire.take_u8(mut d, data)?
+        let size = d.u64(data)?
+        .Byron { kind, size, cbor: pallas.network2.wire.take_wrapped(mut d, data)? }
+    }
+}
+
+impl pallas.codec.Cbor for BlockContent {
+    fn encode(x: Self, mut e: cbor.Encoder) { pallas.network2.wire.push_wrapped(mut e, x.bytes) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        BlockContent { bytes: pallas.network2.wire.take_wrapped(mut d, data)? }
+    }
+}
+
+impl pallas.codec.Cbor for SkippedContent {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.null() }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let _ = pallas.network2.wire.take_raw(mut d, data)?
+        SkippedContent {}
+    }
+}

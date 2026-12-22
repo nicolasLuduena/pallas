@@ -1,0 +1,61 @@
+/// Node-to-client version data.
+namespace pallas.network2.handshake.n2c
+
+/// Node-to-client version numbers have this bit set, except the first.
+priv const VERSION_BIT: u64 = 32_768
+
+/// The network magic, and from version 15 whether this is only a version query.
+@derive(Eq, Copy, Show)
+pub struct VersionData {
+    pub network_magic: u64
+    pub query: Option<bool>
+}
+
+priv fn data_for(magic: u64, version: u64) -> VersionData {
+    VersionData { network_magic: magic, query: if version >= 15 { .Some(false) } else { .None } }
+}
+
+priv fn range(magic: u64, from: u64) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t: pallas.network2.handshake.VersionTable<VersionData> = pallas.network2.handshake.VersionTable.new()
+    for v in from..24 { t.insert(if v == 1 { 1 } else { VERSION_BIT + v }, data_for(magic, v)) }
+    t
+}
+
+/// Versions 1 to 23.
+pub fn v1_and_above(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> { range(magic, 1) }
+
+/// Versions 10 to 23.
+pub fn v10_and_above(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> { range(magic, 10) }
+
+pub fn only_v10(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t: pallas.network2.handshake.VersionTable<VersionData> = pallas.network2.handshake.VersionTable.new()
+    t.insert(VERSION_BIT + 10, data_for(magic, 10))
+    t
+}
+
+/// Version 15 alone, asking for the versions the node speaks.
+pub fn v15_with_query(magic: u64) -> pallas.network2.handshake.VersionTable<VersionData> {
+    let t: pallas.network2.handshake.VersionTable<VersionData> = pallas.network2.handshake.VersionTable.new()
+    t.insert(VERSION_BIT + 15, VersionData { network_magic: magic, query: .Some(true) })
+    t
+}
+
+impl pallas.codec.Cbor for VersionData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x.query {
+            .None => e.u64(x.network_magic)
+            .Some(query) => {
+                e.array(2)
+                e.u64(x.network_magic)
+                e.bool(query)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.peek(data)? is cbor.Kind.Unsigned { return VersionData { network_magic: d.u64(data)?, query: .None } }
+        let start = d
+        if d.array(data)? != Option.Some(2) { fail start.error("version data is a magic or [magic, query]") }
+        let network_magic = d.u64(data)?
+        VersionData { network_magic, query: .Some(d.bool(data)?) }
+    }
+}
