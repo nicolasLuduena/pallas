@@ -73,3 +73,75 @@ test "hash is a hex string in JSON" {
     assert (try std.json.decode<Hash28>("27")).is_err()
     assert (try std.json.decode<JsonPair>("{\"hash1\":\"$HEX28\"}")).is_err()
 }
+
+test "a 20-byte hash parses, shows and decodes like the others" {
+    let hex = "0123456789abcdef0123456789abcdef01234567"
+    let h = Hash20.from_hex(hex)?
+    assert "$h" == hex && h.to_hex() == hex && Hash20.new(h.bytes) == h
+    assert pallas.codec.decode<Hash20>(pallas.codec.to_vec(h))? == h
+    assert std.json.decode<Hash20>(std.json.encode(h))? == h
+    assert (try Hash20.from_slice(h.bytes[..19])).is_err()
+    assert (try Hash20.from_hex(HEX28)).is_err()
+    assert (try pallas.codec.decode<Hash20>(two_chunks(h.bytes, 19))) == .Ok(h)
+}
+
+test "hash decoding refuses every truncation, wrong type and lying length" {
+    let whole = pallas.codec.to_vec(Hash32.from_hex(HEX32)?)
+    let split = two_chunks(Hash32.from_hex(HEX32)?.bytes, 17)
+    for n in 0..whole.len() { assert (try pallas.codec.decode<Hash32>(whole.view_of()[..n])).is_err() }
+    for n in 0..split.len() { assert (try pallas.codec.decode<Hash32>(split.view_of()[..n])).is_err() }
+    let bad: Vec<str> = [
+        "00", "20", "80", "a0", "c0", "d818", "f4", "f6", "f7", "f94000", "ff",
+        // Array and tagged forms of the right content.
+        "98200000000000000000000000000000000000000000000000000000000000000000",
+        "d81858200000000000000000000000000000000000000000000000000000000000000000",
+        // Lengths far beyond the input, up to 2^64 - 1.
+        "5affffffff00", "5bffffffffffffffff00", "5b7fffffffffffffff00", "5f5bffffffffffffffff00ff",
+        // Chunks that are not definite byte strings.
+        "5f5f4100ffff", "5f6100ff", "5f00ff", "5f",
+    ]
+    for hex in bad {
+        let data = std.enc.hex_decode_vec(hex)?
+        assert (try pallas.codec.decode<Hash32>(data)).is_err()
+        assert (try pallas.codec.decode<Hash28>(data)).is_err()
+        let d = pallas.codec.Decoder.new(data)?.with_long_hashes()
+        assert (try pallas.codec.Cbor.decode<Hash28>(mut d, data)).is_err()
+    }
+    // Ten thousand nested chunks.
+    let deep: Vec<u8> = []
+    for _ in 0..10_000 { deep.push(0x5f) }
+    assert (try pallas.codec.decode<Hash32>(deep)).is_err()
+}
+
+// Preview block 3788477, slot 96972032, from the fork of 20 November 2025: its second transaction
+// delegates to a pool ID written as the same 28 bytes twice.
+test "an oversized hash is refused, except as the forked nodes read it" {
+    provide { std.sys.Host } {
+        let block = std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/conway8.block")?.trim())?
+        let data = block.view_of()[2008..]
+        assert data[0] == 0x58 && data[1] == 56
+        assert (try pallas.codec.decode<Hash28>(data)) is .Err(e) && e.msg == "invalid hash size"
+        let d = pallas.codec.Decoder.new(data)?.with_long_hashes()
+        let pool: Hash28 = pallas.codec.Cbor.decode(mut d, data)?
+        assert pool.to_hex() == "040e1032e2dda149c99fc9d45f06a0457ded6958cd5b2fc2a952ea6e"
+        // The whole string is consumed.
+        assert d.at() == 58
+        // Those nodes refused a string that was too short, where Pallas' `relaxed` panics.
+        let short = pallas.codec.to_vec(Hash20.new([1; 20]))
+        let d = pallas.codec.Decoder.new(short)?.with_long_hashes()
+        assert (try pallas.codec.Cbor.decode<Hash28>(mut d, short)).is_err()
+    }
+}
+
+test "the oversized hash rule reaches into nested CBOR" {
+    let inner: Vec<u8> = [0x55]
+    for i in 0..21 { inner.push(i.to_u8()) }
+    let e = cbor.Encoder.new()
+    e.tag(24)
+    e.bytes(inner)
+    let data = e.finish()
+    assert (try pallas.codec.decode<pallas.codec.CborWrap<Hash20>>(data)).is_err()
+    let d = pallas.codec.Decoder.new(data)?.with_long_hashes()
+    let wrapped: pallas.codec.CborWrap<Hash20> = pallas.codec.Cbor.decode(mut d, data)?
+    assert wrapped.inner.bytes[19] == 19
+}

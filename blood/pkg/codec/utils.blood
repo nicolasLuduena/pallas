@@ -242,7 +242,9 @@ impl<T: Cbor> Cbor for CborWrap<T> {
     /// string definite. Error offsets count from the inner bytes.
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
         d.expect_tag(data, 24)?
-        CborWrap { inner: decode_full(d.definite_bytes(data)?)? }
+        let text = d.definite_bytes(data)?
+        let nested = Decoder.new(text)?
+        CborWrap { inner: decode_to_end(Decoder { long_hashes: d.long_hashes, ..nested }, text)? }
     }
 }
 

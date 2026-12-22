@@ -1,6 +1,8 @@
 use pallas_crypto::key::ed25519::{PublicKey, SecretKey, SecretKeyExtended, Signature};
 use std::io::BufRead;
 
+mod bip32;
+
 fn bytes(s: &str) -> Vec<u8> {
     if s == "-" { vec![] } else { hex::decode(s).unwrap() }
 }
@@ -69,6 +71,7 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("verify") => verify(),
         Some("sign") => sign(),
-        _ => panic!("verify | sign"),
+        Some("bip32") => bip32::print(),
+        _ => panic!("verify | sign | bip32"),
     }
 }

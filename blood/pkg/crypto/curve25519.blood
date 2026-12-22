@@ -130,12 +130,13 @@ pub fn Fe.sub(a: Fe, b: Fe) -> Fe {
 
 pub fn Fe.neg(a: Fe) -> Fe { FE_ZERO.sub(a) }
 
+/// The 512-bit number with these limbs mod p: the high half counts 38 times.
 @inline
-priv fn fe_reduce_wide(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64) -> Fe {
-    let (r0, c) = mac(r0, r4, 38, 0)
-    let (r1, c) = mac(r1, r5, 38, c)
-    let (r2, c) = mac(r2, r6, 38, c)
-    let (r3, c) = mac(r3, r7, 38, c)
+priv fn fe_reduce_wide(w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64, w6: u64, w7: u64) -> Fe {
+    let (r0, c) = mac(w0, w4, 38, 0)
+    let (r1, c) = mac(w1, w5, 38, c)
+    let (r2, c) = mac(w2, w6, 38, c)
+    let (r3, c) = mac(w3, w7, 38, c)
     fe_fold([r0, r1, r2, r3], c)
 }
 

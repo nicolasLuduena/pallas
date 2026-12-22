@@ -4,17 +4,27 @@ namespace pallas.crypto
 test "epoch nonce, without and with extra entropy" {
     let plain = generate_epoch_nonce(
         Hash32.from_hex("e86e133bd48ff5e79bec43af1ac3e348b539172f33e502d2c96735e8c51bd04d")?,
-        Hash32.from_hex("d7a1ff2a365abed59c9ae346cba842b6d3df06d055dba79a113e0704b44cc3e9")?,
+        .Some(Hash32.from_hex("d7a1ff2a365abed59c9ae346cba842b6d3df06d055dba79a113e0704b44cc3e9")?),
         .None,
     )
     assert plain.to_hex() == "e536a0081ddd6d19786e9d708a85819a5c3492c0da7349f59c8ad3e17e4acd98"
     let entropy = Hash32.from_hex("d982e06fd33e7440b43cefad529b7ecafbaa255e38178ad4189a37e4ce9bf1fa")?
     let mixed = generate_epoch_nonce(
         Hash32.from_hex("d1340a9c1491f0face38d41fd5c82953d0eb48320d65e952414a0c5ebaf87587")?,
-        Hash32.from_hex("ee91d679b0a6ce3015b894c575c799e971efac35c7a8cbdc2b3f579005e69abd")?,
+        .Some(Hash32.from_hex("ee91d679b0a6ce3015b894c575c799e971efac35c7a8cbdc2b3f579005e69abd")?),
         .Some(entropy),
     )
     assert mixed.to_hex() == "0022cfa563a5328c4fb5c8017121329e964c26ade5d167b1bd9b2ec967772b60"
+}
+
+test "a neutral nonce changes nothing" {
+    let a = Hash32.new([1; 32])
+    let b = Hash32.new([2; 32])
+    let both: [u8; 64] = [1; 64]
+    for i in 32..64 { both[i] = 2 }
+    assert generate_epoch_nonce(a, .None, .None) == a
+    assert generate_epoch_nonce(a, .Some(b), .None) == Hasher256.hash(both)
+    assert generate_epoch_nonce(a, .None, .Some(b)) == Hasher256.hash(both)
 }
 
 test "rolling nonce over the first thirty Shelley blocks" {

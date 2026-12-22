@@ -7,6 +7,8 @@ Run everything from the `blood/` folder. Nothing here is part of the port.
 | `curve25519.txt` | `python3 oracle/crypto/curve25519.py`, on the textbook arithmetic of `edwards.py` |
 | `ed25519_verdicts.txt` | the pipeline below: cases, then two C verifiers, then Pallas |
 | `ed25519_sign.txt` | `cargo run --manifest-path oracle/crypto/Cargo.toml -- sign` |
+| `bip32_rust.txt` | `cargo run --manifest-path oracle/crypto/Cargo.toml -- bip32`, from the crate `ed25519-bip32` |
+| `bip32_published.txt` | `python3 oracle/crypto/bip32_published.py <cardano-crypto> <CIPs>` |
 | `rolling_nonce.txt` | copied from `pallas-crypto/src/nonce/mod.rs` |
 
 ```sh
@@ -24,6 +26,9 @@ Sources, with the versions used:
   the revision in cardano-base's `flake.lock`. `./configure --disable-shared && make`.
 - donna: `cbits/` of https://github.com/kazu-yamamoto/crypton at the tags `cryptonite-v0.27` and
   `crypton-v1.1.5`. `verdicts` stops if the two ever disagree; they do not on these cases.
+
+- `bip32_published.py` reads https://github.com/IntersectMBO/cardano-crypto at
+  `ac2e12a471b735ad80949bcbf0f6f634e5dbef77` and https://github.com/cardano-foundation/CIPs.
 
 `verdicts` is `verdicts.c` linked with `libsodium.a` and, from each of the two trees,
 `cbits/ed25519/ed25519.c` and `cbits/*_sha512.c` (include paths `cbits` and `cbits/ed25519`).

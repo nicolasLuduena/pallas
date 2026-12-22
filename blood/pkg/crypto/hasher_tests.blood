@@ -1,10 +1,19 @@
 namespace pallas.crypto
 
 // Expected digests are the ones in Pallas' doc tests.
-test "hasher matches Pallas at both sizes" {
+test "hasher matches Pallas at every size" {
     assert Hasher256.hash(b"My transaction").to_hex() == "0d8d00cdd4657ac84d82f0a56067634a7adfdf43da41cb534bcaa45060973d21"
     assert Hasher224.hash(b"My Public Key").to_hex() == "c123c9bc0e9e31a20a4aa23518836ec5fb54bdc85735c56b38eb79a5"
     assert Hasher224.hash(b"my key").to_hex() == "276fd18711931e2c0e21430192dbeac0e458093cd9d1fcd7210f64b3"
+}
+
+test "Blake2b-160 matches hashlib" {
+    // hashlib.blake2b(b"abc", digest_size=20) and of the empty string
+    assert Hasher160.hash(b"abc").to_hex() == "384264f676f39536840523f284921cdc68b6846b"
+    assert Hasher160.hash(b"").to_hex() == "3345524abf6bbe1809449224b5972c41790b6cf2"
+    let x: u64 = 1000
+    assert Hasher160.hash_tagged_cbor(x, 1) == Hasher160.hash_tagged(b"\x19\x03\xe8", 1)
+    assert Hasher160.hash_cbor(x) == Hasher160.hash(b"\x19\x03\xe8")
 }
 
 test "hasher input in pieces equals one input" {

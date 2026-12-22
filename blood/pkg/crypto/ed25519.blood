@@ -81,8 +81,8 @@ priv fn equation_holds(k: PublicKey, message: [u8], r: [u8; 32], s: [u8; 32]) ->
     let .Some(a) = pallas.crypto.curve25519.Point.decompress(k.bytes) else { return false }
     let h = challenge(r, k.bytes, message)
     // B has order L, so reducing s changes nothing.
-    let s = pallas.crypto.curve25519.Scalar.reduce(s)
-    pallas.crypto.curve25519.double_base_mul_vartime(h, a.neg(), s).compress() == r
+    let reduced = pallas.crypto.curve25519.Scalar.reduce(s)
+    pallas.crypto.curve25519.double_base_mul_vartime(h, a.neg(), reduced).compress() == r
 }
 
 /// Whether the y coordinate, taken mod p and whatever the sign, belongs to one of the eight points

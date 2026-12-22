@@ -1,12 +1,56 @@
-/// Blake2b at the two digest sizes the ledger uses: 224 bits for keys and scripts, 256 for the rest.
+/// Blake2b at the digest sizes of Pallas. The ledger uses 224 bits for keys and scripts and 256 for
+/// the rest; no era uses 160.
 namespace pallas.crypto
 
-/// `len` is always 28 or 32 here, both valid Blake2b sizes.
+/// `len` is always 20, 28 or 32 here, all valid Blake2b sizes.
 priv fn blake2b_sized(len: u64) -> std.crypto.Blake2b {
     std.crypto.Blake2b.new_with_len(len) catch {
         std.crypto.Blake2bError.InvalidOutputLength => std.crypto.Blake2b.new()
         std.crypto.Blake2bError.InvalidKeyLength => std.crypto.Blake2b.new()
     }
+}
+
+/// Streaming Blake2b-160. `Hasher160.hash` covers the one-shot case.
+pub struct Hasher160 {
+    priv inner: std.crypto.Blake2b
+}
+
+pub fn Hasher160.new() -> Hasher160 {
+    Hasher160 { inner: blake2b_sized(20) }
+}
+
+pub fn Hasher160.input(mut h: Hasher160, data: [u8]) { h.inner.update(data) }
+
+/// The digest of everything fed so far.
+pub fn Hasher160.finalize(move h: Hasher160) -> Hash20 {
+    let out: [u8; 20] = [0; 20]
+    h.inner.finish_into(mut out)
+    Hash20 { bytes: out }
+}
+
+pub fn Hasher160.hash(data: [u8]) -> Hash20 {
+    let h = Hasher160.new()
+    h.input(data)
+    h.finalize()
+}
+
+/// Hashes the byte `tag`, then `data`.
+pub fn Hasher160.hash_tagged(data: [u8], tag: u8) -> Hash20 {
+    let h = Hasher160.new()
+    let prefix: [u8; 1] = [tag]
+    h.input(prefix)
+    h.input(data)
+    h.finalize()
+}
+
+/// Hashes the CBOR encoding of `x`. A `KeepRaw` hashes the bytes it was decoded from.
+pub fn Hasher160.hash_cbor<T: pallas.codec.Cbor>(x: T) -> Hash20 {
+    Hasher160.hash(pallas.codec.to_vec(x))
+}
+
+/// Hashes the byte `tag`, then the CBOR encoding of `x`.
+pub fn Hasher160.hash_tagged_cbor<T: pallas.codec.Cbor>(x: T, tag: u8) -> Hash20 {
+    Hasher160.hash_tagged(pallas.codec.to_vec(x), tag)
 }
 
 /// Streaming Blake2b-224. `Hasher224.hash` covers the one-shot case.

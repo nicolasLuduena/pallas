@@ -1,5 +1,65 @@
 /// Fixed-size digests. Blood has no const generics, so each size is its own type.
+///
+/// Decoding wants the exact size, in one byte string of either length form. A decoder made with
+/// `with_long_hashes` cuts longer ones, see there.
 namespace pallas.crypto
+
+/// A 20-byte digest. On the wire, a CBOR byte string of exactly 20 bytes; in text and JSON, hex.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Hash20 {
+    pub bytes: [u8; 20]
+}
+
+pub fn Hash20.new(bytes: [u8; 20]) -> Hash20 { Hash20 { bytes } }
+
+/// Fails unless `data` holds exactly 20 bytes.
+pub fn Hash20.from_slice(data: [u8]) -> Hash20 fails { pallas.codec.Error } {
+    if data.len() != 20 {
+        fail pallas.codec.Error { at: 0, msg: "invalid hash size" }
+    }
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20 { out[i] = data[i] }
+    Hash20 { bytes: out }
+}
+
+pub fn Hash20.to_hex(h: Hash20) -> str { std.enc.hex_str(h.bytes) }
+
+/// Parses exactly 40 hex digits of either case.
+pub fn Hash20.from_hex(s: str) -> Hash20 fails { std.Malformed } {
+    if s.len() != 40 { fail std.Malformed { at: std.num.min(s.len(), 40) } }
+    let out: [u8; 20] = [0; 20]
+    let _ = std.enc.hex_decode(s, mut out)?
+    Hash20 { bytes: out }
+}
+
+impl std.Show for Hash20 {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 20) }
+}
+
+impl std.Json for Hash20 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.to_hex(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<Hash20>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let from = at
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        Hash20.from_hex(s) catch { _ => fail std.json.Bad { at: from, expected: "40 hex digits", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "40 hex digits", found: .Missing }
+    }
+}
+
+impl pallas.codec.Cbor for Hash20 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.bytes) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d.at()
+        let raw = d.bytes(data)?
+        let used = if d.takes_long_hashes() && raw.len() > 20 { raw.view_of()[..20] } else { raw.view_of() }
+        Hash20.from_slice(used) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+    }
+}
 
 /// A 28-byte digest. On the wire, a CBOR byte string of exactly 28 bytes; in text and JSON, hex.
 @derive(Copy, Eq, Ord, Hash)
@@ -53,7 +113,8 @@ impl pallas.codec.Cbor for Hash28 {
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let at = d.at()
         let raw = d.bytes(data)?
-        Hash28.from_slice(raw) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+        let used = if d.takes_long_hashes() && raw.len() > 28 { raw.view_of()[..28] } else { raw.view_of() }
+        Hash28.from_slice(used) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
     }
 }
 
@@ -109,6 +170,7 @@ impl pallas.codec.Cbor for Hash32 {
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let at = d.at()
         let raw = d.bytes(data)?
-        Hash32.from_slice(raw) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
+        let used = if d.takes_long_hashes() && raw.len() > 32 { raw.view_of()[..32] } else { raw.view_of() }
+        Hash32.from_slice(used) catch { e => fail pallas.codec.Error { at, msg: e.msg.clone() } }
     }
 }

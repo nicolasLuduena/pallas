@@ -1,0 +1,230 @@
+/// BIP32-Ed25519 key trees as Cardano wallets use them: Icarus master keys (CIP-3) and the "V2"
+/// child derivation behind CIP-1852 paths. Not in Pallas v1.5.2, which lists it as unfinished.
+///
+/// Private derivation is constant time in the keys. Unaudited.
+namespace pallas.crypto.bip32
+
+/// Added to an index to ask for a hardened child, written `44'` or `44H` in paths.
+pub const HARDENED: u32 = 0x8000_0000
+
+/// Why 96 bytes are not an extended private key, or 64 not an extended public one.
+@derive(Copy, Eq, Show)
+pub enum InvalidKey {
+    Length { expected: u64, actual: u64 }
+    /// The scalar is not a multiple of 8, or its top two bits are not 01.
+    BitTweaks
+}
+
+@derive(Copy, Eq, Show)
+pub enum DerivationError {
+    /// A hardened child needs the private key.
+    HardenedIndex
+    /// The parent's public key is not a point on the curve.
+    InvalidPoint
+}
+
+/// An extended private key: scalar, nonce prefix and chain code. End its life with `wipe`.
+pub linear struct XPrv {
+    priv key: pallas.crypto.ed25519.SecretKeyExtended
+    priv chain_code: std.crypto.Secret<[u8; 32]>
+}
+
+/// Reads scalar || prefix || chain code, 96 bytes. The caller still owns, and should wipe, `data`.
+pub fn XPrv.from_slice(data: [u8]) -> XPrv fails { InvalidKey } {
+    if data.len() != 96 { fail InvalidKey.Length { expected: 96, actual: data.len() } }
+    let key: [u8; 64] = [0; 64]
+    let chain_code: [u8; 32] = [0; 32]
+    for i in 0..64 { key[i] = data[i] }
+    for i in 0..32 { chain_code[i] = data[i + 64] }
+    let checked = pallas.crypto.ed25519.SecretKeyExtended.from_bytes(mut key) catch {
+        pallas.crypto.ed25519.InvalidBitTweaks { .. } => {
+            std.mem.volatile_zero(mut key)
+            std.mem.volatile_zero(mut chain_code)
+            fail InvalidKey.BitTweaks
+        }
+    }
+    XPrv.from_parts(move checked, mut chain_code)
+}
+
+/// Joins a key and its chain code, leaving zeros in `chain_code`.
+pub fn XPrv.from_parts(move key: pallas.crypto.ed25519.SecretKeyExtended, mut chain_code: [u8; 32]) -> XPrv {
+    XPrv { key: move key, chain_code: std.crypto.Secret.from_mut(mut chain_code) }
+}
+
+/// The CIP-3 Icarus master key: PBKDF2-HMAC-SHA512 with 4096 rounds, `entropy` as the salt and the
+/// optional second factor as the password. `entropy` is what a mnemonic encodes, without checksum.
+pub fn XPrv.from_icarus(entropy: [u8], password: [u8]) -> XPrv {
+    let data: [u8; 96] = [0; 96]
+    pbkdf2_sha512(password, entropy, 4096, mut data)
+    let key: [u8; 64] = [0; 64]
+    let chain_code: [u8; 32] = [0; 32]
+    for i in 0..64 { key[i] = data[i] }
+    for i in 0..32 { chain_code[i] = data[i + 64] }
+    std.mem.volatile_zero(mut data)
+    key[0] &= 0b1111_1000
+    key[31] &= 0b0001_1111
+    key[31] |= 0b0100_0000
+    XPrv.from_parts(pallas.crypto.ed25519.SecretKeyExtended.from_bytes_unchecked(mut key), mut chain_code)
+}
+
+/// The key without its chain code, to sign with or to store encrypted.
+pub fn XPrv.key(x: XPrv) -> view pallas.crypto.ed25519.SecretKeyExtended from { x } { x.key }
+
+pub fn XPrv.expose_chain_code(x: XPrv) -> [u8] from { x } { x.chain_code.expose_bytes() }
+
+pub fn XPrv.public(x: XPrv) -> XPub {
+    let chain_code: [u8; 32] = [0; 32]
+    let from = x.chain_code.expose_bytes()
+    for i in 0..32 { chain_code[i] = from[i] }
+    XPub { key: x.key.public_key(), chain_code }
+}
+
+pub fn XPrv.sign(x: XPrv, message: [u8]) -> pallas.crypto.ed25519.Signature { x.key.sign(message) }
+
+/// Child `index`; hardened from `HARDENED` up. Every index has a child.
+pub fn XPrv.derive(x: XPrv, index: u32) -> XPrv {
+    let secret = x.key.expose_bytes()
+    let chain_code = x.chain_code.expose_bytes()
+    let z: [u8; 64] = [0; 64]
+    let i_mac: [u8; 64] = [0; 64]
+    if index >= HARDENED {
+        child_mac(chain_code, 0, secret, index, mut z)
+        child_mac(chain_code, 1, secret, index, mut i_mac)
+    } else {
+        let public = x.key.public_key()
+        child_mac(chain_code, 2, public.bytes, index, mut z)
+        child_mac(chain_code, 3, public.bytes, index, mut i_mac)
+    }
+    let key: [u8; 64] = [0; 64]
+    // The scalar grows by 8 * z[..28], which keeps it a multiple of 8.
+    let step = eight_times_28(z)
+    add_256(secret[..32], step, mut key, 0)
+    add_256(secret[32..64], z[32..64], mut key, 32)
+    let child_code: [u8; 32] = [0; 32]
+    for i in 0..32 { child_code[i] = i_mac[i + 32] }
+    std.mem.volatile_zero(mut z)
+    std.mem.volatile_zero(mut i_mac)
+    std.mem.volatile_zero(mut step)
+    XPrv.from_parts(pallas.crypto.ed25519.SecretKeyExtended.from_bytes_unchecked(mut key), mut child_code)
+}
+
+pub fn XPrv.wipe(move x: XPrv) {
+    let XPrv { key, chain_code } = x
+    key.wipe()
+    chain_code.wipe()
+}
+
+impl std.Show for XPrv {
+    fn show(x: Self, mut s: str) { s.push("XPrv(..)") }
+}
+
+/// An extended public key. It can derive the public half of every non-hardened child, so with one
+/// child's private key it also gives away the parent's: share it with care.
+@derive(Copy, Eq, Hash)
+pub struct XPub {
+    pub key: pallas.crypto.ed25519.PublicKey
+    pub chain_code: [u8; 32]
+}
+
+/// Reads public key || chain code, 64 bytes. The point is only checked when deriving.
+pub fn XPub.from_slice(data: [u8]) -> XPub fails { InvalidKey } {
+    if data.len() != 64 { fail InvalidKey.Length { expected: 64, actual: data.len() } }
+    let key: [u8; 32] = [0; 32]
+    let chain_code: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        key[i] = data[i]
+        chain_code[i] = data[i + 32]
+    }
+    XPub { key: pallas.crypto.ed25519.PublicKey.new(key), chain_code }
+}
+
+pub fn XPub.to_bytes(x: XPub) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        out[i] = x.key.bytes[i]
+        out[i + 32] = x.chain_code[i]
+    }
+    out
+}
+
+impl std.Show for XPub {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.to_bytes(), 64) }
+}
+
+/// Child `index`, below `HARDENED`. Equals `derive` then `public` on the private side.
+pub fn XPub.derive(x: XPub, index: u32) -> XPub fails { DerivationError } {
+    if index >= HARDENED { fail DerivationError.HardenedIndex }
+    let .Some(parent) = pallas.crypto.curve25519.Point.decompress(x.key.bytes) else { fail DerivationError.InvalidPoint }
+    let z: [u8; 64] = [0; 64]
+    let i_mac: [u8; 64] = [0; 64]
+    child_mac(x.chain_code, 2, x.key.bytes, index, mut z)
+    child_mac(x.chain_code, 3, x.key.bytes, index, mut i_mac)
+    let child = parent.add(pallas.crypto.curve25519.mul_base(eight_times_28(z)))
+    let chain_code: [u8; 32] = [0; 32]
+    for i in 0..32 { chain_code[i] = i_mac[i + 32] }
+    XPub { key: pallas.crypto.ed25519.PublicKey.new(child.compress()), chain_code }
+}
+
+/// HMAC-SHA512(chain code, tag || key || index as 4 little-endian bytes).
+priv fn child_mac(chain_code: [u8], tag: u8, key: [u8], index: u32, mut out: [u8; 64]) {
+    let m = std.crypto.HmacSha512.new(chain_code)
+    let head: [u8; 1] = [tag]
+    let tail: [u8; 4] = [index.to_u8(), (index >> 8).to_u8(), (index >> 16).to_u8(), (index >> 24).to_u8()]
+    m.update(head)
+    m.update(key)
+    m.update(tail)
+    m.finish_into_wipe(mut out)
+}
+
+/// 8 times the little-endian number in the first 28 bytes of `z`.
+priv fn eight_times_28(z: [u8; 64]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let carry: u32 = 0
+    for i in 0..28 {
+        let r = (z[i].to_u32() << 3) | carry
+        out[i] = r.to_u8()
+        carry = r >> 8
+    }
+    out[28] = carry.to_u8()
+    out
+}
+
+/// Writes a + b mod 2^256, all little-endian, to `out[at..at + 32]`.
+priv fn add_256(a: [u8], b: [u8], mut out: [u8; 64], at: u64) {
+    let carry: u32 = 0
+    for i in 0..32 {
+        let r = a[i].to_u32() + b[i].to_u32() + carry
+        out[at + i] = r.to_u8()
+        carry = r >> 8
+    }
+}
+
+/// RFC 8018 PBKDF2 with HMAC-SHA512, filling `out`.
+priv fn pbkdf2_sha512(password: [u8], salt: [u8], rounds: u64, mut out: [u8]) {
+    let keyed = std.crypto.HmacSha512.new(password)
+    let u: [u8; 64] = [0; 64]
+    let t: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    let block: u32 = 1
+    while at < out.len() {
+        let number: [u8; 4] = [(block >> 24).to_u8(), (block >> 16).to_u8(), (block >> 8).to_u8(), block.to_u8()]
+        let m = keyed.fork()
+        m.update(salt)
+        m.update(number)
+        m.finish_into_wipe(mut u)
+        t = u
+        for _ in 1..rounds {
+            let m = keyed.fork()
+            m.update(u)
+            m.finish_into_wipe(mut u)
+            for i in 0..64 { t[i] ^= u[i] }
+        }
+        let n = std.num.min(out.len() - at, 64)
+        for i in 0..n { out[at + i] = t[i] }
+        at += n
+        block += 1
+    }
+    keyed.wipe()
+    std.mem.volatile_zero(mut u)
+    std.mem.volatile_zero(mut t)
+}

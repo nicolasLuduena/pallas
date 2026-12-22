@@ -15,11 +15,17 @@ priv fn combine_nonces(a: Hash32, b: Hash32) -> Hash32 {
     h.finalize()
 }
 
-/// The epoch nonce, from the candidate nonce `nc` (the rolling nonce frozen at the stability
-/// window), `nh` (the last block hash of the previous epoch, in nonce form) and the protocol
-/// parameter `extra_entropy`, where `.None` is the neutral nonce.
-pub fn generate_epoch_nonce(nc: Hash32, nh: Hash32, extra_entropy: Option<Hash32>) -> Hash32 {
-    let mixed = combine_nonces(nc, nh)
+/// The nonce of epoch `e`, where `.None` is the ledger's neutral nonce:
+///
+/// - `nc`, the candidate nonce: the rolling nonce as it stood when the stability window froze it.
+/// - `nh`, the ledger's `ticknStatePrevHashNonce`: the previous-block hash written in the header of
+///   the last block of epoch `e - 2`. Neutral at the first boundary after the chain enters Shelley.
+/// - `extra_entropy`, the protocol parameter. Praos has none.
+pub fn generate_epoch_nonce(nc: Hash32, nh: Option<Hash32>, extra_entropy: Option<Hash32>) -> Hash32 {
+    let mixed = match nh {
+        .None => nc
+        .Some(h) => combine_nonces(nc, h)
+    }
     match extra_entropy {
         .None => mixed
         .Some(e) => combine_nonces(mixed, e)

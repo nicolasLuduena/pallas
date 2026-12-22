@@ -10,13 +10,34 @@ test "constant-time comparison agrees with plain comparison" {
             a.push(g.below(2).to_u8() * 255)
             b.push(g.below(2).to_u8() * 255)
         }
-        assert memeq(a, a)
-        assert memcmp(a, a) == .Equal
-        assert memeq(a, b) == (a == b)
-        assert memcmp(a, b) == a.cmp(b)
+        assert memeq(a, a)?
+        assert memcmp(a, a)? == .Equal
+        assert memeq(a, b)? == (a == b)
+        assert memcmp(a, b)? == a.cmp(b)
         b = a.clone()
         b[n - 1] ^= 1
-        assert !memeq(a, b)
-        assert memcmp(a, b) == a.cmp(b)
+        assert !memeq(a, b)?
+        assert memcmp(a, b)? == a.cmp(b)
+    }
+}
+
+test "constant-time comparison refuses empty input and unequal lengths" {
+    let empty: Vec<u8> = []
+    let one: Vec<u8> = [1]
+    let two: Vec<u8> = [1, 2]
+    assert (try memeq(empty, empty)) == .Err(BadComparison { a: 0, b: 0 })
+    assert (try memcmp(empty, empty)) is .Err(_)
+    assert (try memeq(one, two)) == .Err(BadComparison { a: 1, b: 2 })
+    assert (try memcmp(two, one)) is .Err(_)
+}
+
+test "constant-time order looks at whole bytes" {
+    for x in 0..256 {
+        for y in 0..256 {
+            let a: [u8; 2] = [x.to_u8(), 9]
+            let b: [u8; 2] = [y.to_u8(), 3]
+            let want = if x == y { Ordering.Greater } else { x.cmp(y) }
+            assert memcmp(a, b)? == want
+        }
     }
 }

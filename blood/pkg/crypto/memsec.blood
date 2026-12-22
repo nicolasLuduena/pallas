@@ -2,15 +2,29 @@
 /// `std.crypto.Secret`; Pallas' `Scrubbed` has no separate counterpart here.
 namespace pallas.crypto
 
+/// The two sides are empty or differ in length. Pallas panics on empty input: "equal" would be a
+/// dangerous answer when a secret went missing.
+@derive(Copy, Eq, Show)
+pub struct BadComparison {
+    pub a: u64
+    pub b: u64
+}
+
+priv fn comparable(a: [u8], b: [u8]) fails { BadComparison } {
+    if a.len() == 0 || a.len() != b.len() { fail BadComparison { a: a.len(), b: b.len() } }
+}
+
 /// Whether two equally long secrets match, in time that depends only on their length.
-pub fn memeq(a: [u8], b: [u8]) -> bool requires a.len() == b.len() {
+pub fn memeq(a: [u8], b: [u8]) -> bool fails { BadComparison } {
+    comparable(a, b)?
     std.crypto.ct_eq_fixed(a, b)
 }
 
 /// Lexicographic order of two equally long secrets, in time that depends only on their length.
 /// Only the result itself is branched on.
 @overflow(wrap)
-pub fn memcmp(a: [u8], b: [u8]) -> Ordering requires a.len() == b.len() {
+pub fn memcmp(a: [u8], b: [u8]) -> Ordering fails { BadComparison } {
+    comparable(a, b)?
     let lt: u64 = 0
     let gt: u64 = 0
     for i in 0..a.len() {

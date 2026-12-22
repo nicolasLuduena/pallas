@@ -25,12 +25,21 @@ priv fn wide_options() -> cbor.Options {
 @derive(Copy)
 pub struct Decoder {
     priv inner: cbor.Decoder
+    priv long_hashes: bool = false
 }
 
 pub fn Decoder.new(data: [u8]) -> Decoder fails { Error } {
     let inner = cbor.Decoder.new(data, wide_options()) catch { e => fail wrap(e) }
     Decoder { inner }
 }
+
+/// This decoder, reading an oversized hash as its leading bytes, as nodes 10.3 to 10.5.1 did. Only
+/// for blocks of the forks they made in November 2025 on Preview and mainnet: every other version
+/// refuses such a hash, and both forks were abandoned. It is the `relaxed` feature of Pallas.
+pub fn Decoder.with_long_hashes(d: Decoder) -> Decoder { Decoder { long_hashes: true, ..d } }
+
+/// Whether hash decoders should take more bytes than they need.
+pub fn Decoder.takes_long_hashes(d: Decoder) -> bool { d.long_hashes }
 
 pub fn Decoder.at(d: Decoder) -> u64 { d.inner.at() }
 
@@ -346,8 +355,10 @@ pub fn to_vec<T: Cbor>(x: T) -> Vec<u8> {
 }
 
 /// Like `decode`, but fails if bytes are left over, as the ledger's `decodeFull` does.
-pub fn decode_full<T: Cbor>(data: [u8]) -> T fails { Error } {
-    let d = Decoder.new(data)?
+pub fn decode_full<T: Cbor>(data: [u8]) -> T fails { Error } { decode_to_end(Decoder.new(data)?, data)? }
+
+priv fn decode_to_end<T: Cbor>(d: Decoder, data: [u8]) -> T fails { Error } {
+    let d = d
     let x = T.decode(mut d, data)?
     if d.at() != data.len() { fail d.error("trailing bytes") }
     x
