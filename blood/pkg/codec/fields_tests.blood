@@ -123,17 +123,18 @@ test "the lenient reader stops at the end of the array" {
     }
 }
 
-test "an exact array is definite and of the stated size" {
+test "a definite array refuses the indefinite form" {
     let data = hex("820102")
     let d = Decoder.new(data)?
-    let a = ArrayFields.open_exact(mut d, data, 2)?
+    let a = ArrayFields.open_definite(mut d, data)?
     let x: u64 = a.next(mut d, data)?
+    assert (try a.close(mut d, data)).is_err()
     let y: u64 = a.next(mut d, data)?
     a.close(mut d, data)?
     assert x == 1 && y == 2
-    for s in ["9f0102ff", "8101", "83010203", "a10102"] {
+    for s in ["9f0102ff", "9fff", "a10102", ""] {
         let other = hex(s)
         let d = Decoder.new(other)?
-        assert (try ArrayFields.open_exact(mut d, other, 2)).is_err()
+        assert (try ArrayFields.open_definite(mut d, other)).is_err()
     }
 }

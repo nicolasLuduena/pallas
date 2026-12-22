@@ -7,6 +7,7 @@ CBOR for the other packages: the port of the Rust crate `pallas-codec`. Namespac
 | `core.blood` | `Decoder`, `Error`, the `Cbor` trait, `decode`, `decode_full`, `to_vec`, scalars, `Vec`, `Option`, tuples |
 | `utils.blood` | the wrappers of `utils.rs`: `KeyValuePairs`, `Set`, `KeepRaw`, `Bytes`, `Int`, ... |
 | `fields.blood` | `ArrayFields` and `MapFields`, for record codecs |
+| `derive.blood` | `@derive(pallas.codec.Cbor)` |
 
 `PORTING.md` maps every Rust item to its place here. `DEVIATIONS.md` lists where we follow the ledger and not Pallas.
 
@@ -19,6 +20,49 @@ CBOR for the other packages: the port of the Rust crate `pallas-codec`. Namespac
 - Anything hashed is `KeepRaw<T>`. Change it with `set` or `edit`, which drop the stale bytes.
 
 ## Writing a record codec
+
+### Derived
+
+Most ledger records and sums need no hand-written codec:
+
+```blood
+/// An array: `[id, index]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Input {
+    pub id: pallas.codec.Bytes
+    pub index: u64
+}
+
+/// A map: `{0: inputs, ? 3: ttl}`. An `Option` field is left out when `.None`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Body {
+    @pallas.codec.Cbor(key: 0) pub inputs: pallas.codec.Set<Input>
+    @pallas.codec.Cbor(key: 3) pub ttl: Option<u64>
+}
+
+/// A sum: `[0] / [2, input, u64]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub enum Cert {
+    @pallas.codec.Cbor(tag: 0) Stop
+    @pallas.codec.Cbor(tag: 2) Register(Input, u64)
+}
+
+/// A bare number: `0 / 1`.
+@derive(Copy, Eq, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum Network {
+    @pallas.codec.Cbor(tag: 0) Testnet
+    @pallas.codec.Cbor(tag: 1) Mainnet
+}
+```
+
+It applies the ledger's rules from the table below: exact arrays, `null` written for an absent
+array element, no unknown and no repeated map keys. `@pallas.codec.Cbor(definite: true)` on the
+type also refuses indefinite arrays: use it for Byron. A type that contains itself is refused at
+compile time; decode it with `decode_tree`.
+
+Write the codec by hand when an array has optional trailing elements, a tag, a choice by CBOR
+type, or a rule that needs `skip_rest`.
 
 ### Array records: `[id, index]`
 
@@ -75,7 +119,7 @@ From another package, qualify the names: `pallas.codec.Cbor`, `pallas.codec.Arra
 
 | | minicbor derive (Pallas) | Ledger | Here |
 |---|---|---|---|
-| Array form | definite or indefinite | same; Byron definite only | `open`; `open_exact` for Byron |
+| Array form | definite or indefinite | same; Byron definite only | `open`; `open_definite` for Byron |
 | Elements left over | skipped | refused | `close` refuses, `skip_rest` skips |
 | Optional element absent | `None` | refused, `null` is written | `next<Option<T>>` refuses, `next_or_none` reads `.None` |
 | Unknown map key | skipped | refused | the `_` arm: `fail d.unknown_key(key)`, or `d.skip(data)?` |

@@ -147,7 +147,34 @@ pub fn Decoder.int(mut d: Decoder, data: [u8]) -> Int fails { Error } {
     }
 }
 
-/// A type with one CBOR wire form.
+/// A type with one CBOR wire form. `@derive(pallas.codec.Cbor)` writes the codec of a ledger
+/// record or sum: see `derive.blood`.
+@deriver(
+    derive_cbor,
+    attrs: CborAttrs,
+    uses: [
+        std.Option,
+        pallas.codec.ArrayFields,
+        pallas.codec.MapFields,
+        pallas.codec.derived.array,
+        pallas.codec.derived.put,
+        pallas.codec.derived.open,
+        pallas.codec.derived.open_definite,
+        pallas.codec.derived.next,
+        pallas.codec.derived.close,
+        pallas.codec.derived.open_map,
+        pallas.codec.derived.next_key,
+        pallas.codec.derived.unknown_key,
+        pallas.codec.derived.unknown_tag,
+        pallas.codec.derived.value,
+        pallas.codec.derived.some,
+        pallas.codec.derived.require,
+        pallas.codec.derived.map,
+        pallas.codec.present,
+        pallas.codec.encode_field,
+        pallas.codec.encode_optional,
+    ],
+)
 pub trait Cbor {
     fn encode(x: Self, mut e: cbor.Encoder);
     fn decode(mut d: Decoder, data: [u8]) -> Self from {} fails { Error };

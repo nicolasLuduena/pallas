@@ -8,6 +8,7 @@ Source: `pallas-codec` of Pallas v1.5.2.
 |---|---|
 | re-export of `minicbor` | replaced by `core.blood` over Blood's `cbor` package |
 | `Fragment` | replaced by the `Cbor` trait |
+| `#[derive(Encode, Decode)]` of `minicbor-derive` | replaced by `@derive(pallas.codec.Cbor)`, `derive.blood`, with the ledger's rules |
 | `codec_by_datatype!` | missing: Blood has no macros. Write `match d.peek(data)?` by hand |
 
 ## `src/utils.rs`

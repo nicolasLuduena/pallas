@@ -1,0 +1,355 @@
+/// `@derive(pallas.codec.Cbor)`: codecs for the shapes most ledger types have. It writes what the
+/// README shows by hand, with the ledger's rules: exact arrays, no unknown and no repeated map keys.
+///
+/// - A struct is an array of its fields, in order.
+/// - A struct whose fields all carry `@pallas.codec.Cbor(key: n)` is a map. An `Option` field is
+///   left out when `.None`.
+/// - An enum whose variants all carry `@pallas.codec.Cbor(tag: n)` is an array of the tag and the
+///   variant's fields.
+/// - Such an enum under `@pallas.codec.Cbor(plain: true)` is the bare tag; no variant has fields.
+///
+/// `@pallas.codec.Cbor(definite: true)` on a struct or enum refuses arrays of indefinite length:
+/// the rule for all of Byron. Write any other shape by hand.
+namespace pallas.codec
+
+/// What `@pallas.codec.Cbor(..)` may say.
+pub struct CborAttrs {
+    /// On a struct field: its map key.
+    pub key: i64 = -1
+    /// On an enum variant: its number on the wire.
+    pub tag: i64 = -1
+    /// On an enum: write the number alone, without an array.
+    pub plain: bool = false
+    /// On a struct or enum written as an array: refuse the indefinite form.
+    pub definite: bool = false
+}
+
+// Derived code runs in the namespace of its type, so what it calls must be public.
+pub fn pallas.codec.derived.array(mut e: cbor.Encoder, n: u64) { e.array(n) }
+pub fn pallas.codec.derived.map(mut e: cbor.Encoder, n: u64) { e.map(n) }
+pub fn pallas.codec.derived.put<T: Cbor>(mut e: cbor.Encoder, x: T) { T.encode(x, mut e) }
+pub fn pallas.codec.derived.open(mut d: Decoder, data: [u8]) -> ArrayFields fails { Error } { ArrayFields.open(mut d, data)? }
+pub fn pallas.codec.derived.open_definite(mut d: Decoder, data: [u8]) -> ArrayFields fails { Error } {
+    ArrayFields.open_definite(mut d, data)?
+}
+pub fn pallas.codec.derived.next<T: Cbor>(mut a: ArrayFields, mut d: Decoder, data: [u8]) -> T fails { Error } { a.next(mut d, data)? }
+pub fn pallas.codec.derived.close(a: ArrayFields, mut d: Decoder, data: [u8]) fails { Error } { a.close(mut d, data)? }
+pub fn pallas.codec.derived.open_map(mut d: Decoder, data: [u8]) -> MapFields fails { Error } { MapFields.open(mut d, data)? }
+pub fn pallas.codec.derived.next_key(mut m: MapFields, mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
+    m.next_key(mut d, data)?
+}
+pub fn pallas.codec.derived.unknown_key(d: Decoder, key: u64) -> Error { d.unknown_key(key) }
+pub fn pallas.codec.derived.unknown_tag(d: Decoder, tag: u64) -> Error { d.error("unknown variant $tag") }
+pub fn pallas.codec.derived.value<T: Cbor>(mut d: Decoder, data: [u8]) -> T fails { Error } { T.decode(mut d, data)? }
+pub fn pallas.codec.derived.some<T: Cbor>(mut d: Decoder, data: [u8]) -> Option<T> fails { Error } { .Some(T.decode(mut d, data)?) }
+pub fn pallas.codec.derived.require<T>(d: Decoder, move x: Option<T>, name: str) -> T fails { Error } {
+    d.require(move x, name)?
+}
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// The number under `key` in each list of attributes: `.None` when no one has it. All must have it
+/// or none, and no two the same.
+priv fn numbers(names: Vec<str>, attrs: Vec<Vec<std.meta.AttrArg>>, key: str) -> Option<Vec<u64>> fails { std.meta.Refused } {
+    let out: Vec<u64> = []
+    let missing: Option<u64> = .None
+    for i in 0..attrs.len() {
+        if !std.meta.has_attr(attrs[i], key)? {
+            missing = .Some(i)
+            continue
+        }
+        let n = std.meta.attr_int(attrs[i], key, -1)?
+        if n < 0 { fail refused(names[i], "`$key` must not be negative") }
+        if out.contains(n.to_u64()) { fail refused(names[i], "`$key: $n` is used twice") }
+        out.push(n.to_u64())
+    }
+    if out.len() == 0 { return .None }
+    if missing is .Some(i) { fail refused(names[i], "`$key` is set on some but not here") }
+    .Some(out)
+}
+
+priv fn no_attr(name: str, attrs: Vec<std.meta.AttrArg>, key: str) fails { std.meta.Refused } {
+    if std.meta.has_attr(attrs, key)? { fail refused(name, "`$key` has no meaning here") }
+}
+
+/// The types written in a definition: its fields' or its variants'.
+priv fn field_types(s: std.meta.Schema, def: std.meta.Def) -> Vec<std.meta.Ty> {
+    match std.meta.def_info(s, def).shape {
+        .Struct { fields, .. } => [f.ty for f in fields]
+        .Enum { variants, .. } => {
+            let out: Vec<std.meta.Ty> = []
+            for v in variants { for f in v.fields { out.push(f.ty) } }
+            out
+        }
+        _ => []
+    }
+}
+
+/// Whether the target can hold a value of its own type, at any depth and through any other type.
+/// Derived code for one would recurse on hostile input.
+priv fn contains_itself(s: std.meta.Schema) -> bool {
+    let pending = field_types(s, s.target)
+    let seen: Vec<u64> = []
+    while (try pending.pop()).ok() is .Some(ty) {
+        match std.meta.ty_node(s, ty) {
+            .Named { def, args } => {
+                if def.id == s.target.id { return true }
+                for a in args { pending.push(a) }
+                if !seen.contains(def.id) {
+                    seen.push(def.id)
+                    for t in field_types(s, def) { pending.push(t) }
+                }
+            }
+            .Tuple { items } => { for t in items { pending.push(t) } }
+            .Slice { elem } | .Array { elem, .. } | .Buf { elem } => { pending.push(elem) }
+            _ => {}
+        }
+    }
+    false
+}
+
+@budget(max_steps: 4_000_000)
+pub fn derive_cbor(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let header = std.meta.def_attrs(s, s.target)
+    no_attr("", header, "key")?
+    no_attr("", header, "tag")?
+    if contains_itself(s) { fail refused("", "a recursive type must decode through `decode_tree`") }
+    match std.meta.def_info(s, s.target).shape {
+        .Struct { linear: false, fields } => {
+            no_attr("", header, "plain")?
+            if fields.len() == 0 { fail refused("", "a record needs a field") }
+            for f in fields {
+                no_attr(f.name, f.attrs, "tag")?
+                no_attr(f.name, f.attrs, "plain")?
+                no_attr(f.name, f.attrs, "definite")?
+                if f.refined is .Some(_) { fail refused(f.name, "refined types are not supported") }
+            }
+            match numbers([f.name.clone() for f in fields], [f.attrs.clone() for f in fields], "key")? {
+                .Some(keys) => {
+                    no_attr("", header, "definite")?
+                    map_plan(s, fields, keys)?
+                }
+                .None => array_plan(s, fields)?
+            }
+        }
+        .Enum { linear: false, variants } => {
+            for v in variants {
+                no_attr(v.name, v.attrs, "key")?
+                no_attr(v.name, v.attrs, "plain")?
+                no_attr(v.name, v.attrs, "definite")?
+            }
+            let tags = numbers([v.name.clone() for v in variants], [v.attrs.clone() for v in variants], "tag")?
+            let .Some(tags) = tags else { fail refused("", "every variant needs `@pallas.codec.Cbor(tag: n)`") }
+            sum_plan(s, variants, tags, std.meta.attr_bool(header, "plain")?)?
+        }
+        _ => fail refused("", "only structs and enums have a derived codec")
+    }
+}
+
+priv fn emit_codec(b: std.meta.Builder, encode: std.meta.Expr, decode: std.meta.Expr) -> std.meta.DerivePlan {
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "encode", overflow: .Default, body: encode },
+        std.meta.ImplFn { name: "decode", overflow: .Default, body: decode },
+    ])
+}
+
+/// `let f<i> = next(..)?` for each field, and the initializers that use them.
+priv fn read_fields(
+    mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, mut steps: Vec<std.meta.Step>,
+) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let next = std.meta.declared_use(s, "pallas.codec.derived.next")?
+    let (d, data) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let a = std.meta.local(mut b, "cb_a")
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let name = std.meta.numbered("cb_f", i)
+        let ty = fields[i].ty
+        steps.push(.Let { name: name.clone(), ty, value: quote { $(next)::<$(ty)>(mut $a, mut $d, $data)? } })
+        let value = std.meta.local(mut b, name)
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: quote { move $value } })
+    }
+    inits
+}
+
+/// The function that opens an array for the target: either form, or definite only.
+priv fn array_open(s: std.meta.Schema) -> std.meta.Def fails { std.meta.Refused } {
+    let definite = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "definite")?
+    std.meta.declared_use(s, if definite { "pallas.codec.derived.open_definite" } else { "pallas.codec.derived.open" })?
+}
+
+priv fn array_plan(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let array = std.meta.declared_use(s, "pallas.codec.derived.array")?
+    let put = std.meta.declared_use(s, "pallas.codec.derived.put")?
+    let open = array_open(s)?
+    let close = std.meta.declared_use(s, "pallas.codec.derived.close")?
+    let cursor = std.meta.named_ty(mut b, std.meta.declared_use(s, "pallas.codec.ArrayFields")?)
+
+    let (x, e) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let count = std.meta.u64_lit(mut b, fields.len())
+    let writes: Vec<std.meta.Expr> = [quote { $(array)(mut $e, $count) }]
+    for f in fields {
+        let (ty, name) = (f.ty, f.name.clone())
+        writes.push(quote { $(put)::<$(ty)>(mut $e, $x.$name) })
+    }
+
+    let (d, data) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let a = std.meta.local(mut b, "cb_a")
+    let steps: Vec<std.meta.Step> = [.Let { name: "cb_a", ty: cursor, value: quote { $(open)(mut $d, $data)? } }]
+    let inits = read_fields(mut b, s, fields, mut steps)?
+    steps.push(.Do { expr: quote { $(close)($a, mut $d, $data)? } })
+    let made = std.meta.quote_record(mut b, s.target, inits)
+    let body = std.meta.seq(mut b, steps, made)
+    emit_codec(b, std.meta.block_stmts(mut b, writes), body)
+}
+
+priv fn map_plan(s: std.meta.Schema, fields: Vec<std.meta.Field>, keys: Vec<u64>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let map = std.meta.declared_use(s, "pallas.codec.derived.map")?
+    let present = std.meta.declared_use(s, "pallas.codec.present")?
+    let field = std.meta.declared_use(s, "pallas.codec.encode_field")?
+    let optional = std.meta.declared_use(s, "pallas.codec.encode_optional")?
+    let open = std.meta.declared_use(s, "pallas.codec.derived.open_map")?
+    let next_key = std.meta.declared_use(s, "pallas.codec.derived.next_key")?
+    let unknown = std.meta.declared_use(s, "pallas.codec.derived.unknown_key")?
+    let some = std.meta.declared_use(s, "pallas.codec.derived.some")?
+    let require = std.meta.declared_use(s, "pallas.codec.derived.require")?
+    let cursor = std.meta.named_ty(mut b, std.meta.declared_use(s, "pallas.codec.MapFields")?)
+    let u64_ty = std.meta.u64_ty(mut b)
+    let opt = option_def(s)?
+
+    let (x, e) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (d, data) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let m = std.meta.local(mut b, "cb_m")
+    let required: u64 = 0
+    let extra: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.Expr> = []
+    let steps: Vec<std.meta.Step> = [.Let { name: "cb_m", ty: cursor, value: quote { $(open)(mut $d, $data)? } }]
+    let arms: Vec<std.meta.MatchArm> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let name = fields[i].name.clone()
+        let key = std.meta.u64_lit(mut b, keys[i])
+        let slot_name = std.meta.numbered("cb_f", i)
+        let slot = std.meta.local(mut b, slot_name)
+        let (inner, is_opt) = match std.meta.instance_item(s, fields[i].ty, "std.Option") {
+            .Some(t) => (t, true)
+            .None => (fields[i].ty, false)
+        }
+        if is_opt {
+            extra.push(quote { $(present)::<$(inner)>($x.$name) })
+            writes.push(quote { $(optional)::<$(inner)>(mut $e, $key, $x.$name) })
+        } else {
+            required += 1
+            writes.push(quote { $(field)::<$(inner)>(mut $e, $key, $x.$name) })
+        }
+        let slot_ty = std.meta.push_ty(mut b, .Named { def: opt, args: [inner] })
+        steps.push(.Let { name: slot_name.clone(), ty: slot_ty, value: quote { $opt.None {} } })
+        let pat = std.meta.push_pat(mut b, .Lit { lit: .U64 { value: keys[i] } })
+        arms.push(std.meta.arm(mut b, pat, quote { $slot = $(some)::<$(inner)>(mut $d, $data)? }))
+        let label = std.meta.str_lit(mut b, name)
+        inits.push(std.meta.FieldInit {
+            name: name.clone(),
+            value: if is_opt { quote { move $slot } } else { quote { $(require)::<$(inner)>($d, move $slot, $label)? } },
+        })
+    }
+    let count = std.meta.u64_lit(mut b, required)
+    for n in extra { count = quote { $count + $n } }
+    let head = quote { $(map)(mut $e, $count) }
+    let all: Vec<std.meta.Expr> = [head]
+    all.append_move(move writes)
+
+    steps.push(.Do {
+        expr: quote {
+            loop {
+                match $(next_key)(mut $m, mut $d, $data)? {
+                    $opt.Some { value: k } => match k { ..$arms, _ => fail $(unknown)($d, k) },
+                    $opt.None => break,
+                }
+            }
+        },
+    })
+    let made = std.meta.quote_record(mut b, s.target, inits)
+    let body = std.meta.seq(mut b, steps, made)
+    emit_codec(b, std.meta.block_stmts(mut b, all), body)
+}
+
+/// `Option`, found in the trait's own signature or the target's fields.
+priv fn option_def(s: std.meta.Schema) -> std.meta.Def fails { std.meta.Refused } {
+    std.meta.declared_use(s, "std.Option")?
+}
+
+priv fn sum_plan(
+    s: std.meta.Schema, variants: Vec<std.meta.Variant>, tags: Vec<u64>, plain: bool,
+) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let array = std.meta.declared_use(s, "pallas.codec.derived.array")?
+    let put = std.meta.declared_use(s, "pallas.codec.derived.put")?
+    let open = array_open(s)?
+    let next = std.meta.declared_use(s, "pallas.codec.derived.next")?
+    let value = std.meta.declared_use(s, "pallas.codec.derived.value")?
+    let close = std.meta.declared_use(s, "pallas.codec.derived.close")?
+    let unknown = std.meta.declared_use(s, "pallas.codec.derived.unknown_tag")?
+    let cursor = std.meta.named_ty(mut b, std.meta.declared_use(s, "pallas.codec.ArrayFields")?)
+    let u64_ty = std.meta.u64_ty(mut b)
+    let self_ty = std.meta.push_ty(mut b, .SelfType)
+    let target = s.target
+
+    let (x, e) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (d, data) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let a = std.meta.local(mut b, "cb_a")
+    let writes: Vec<std.meta.MatchArm> = []
+    let reads: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let v = variants[i].clone()
+        let vname = v.name.clone()
+        if plain && std.meta.has_attr(std.meta.def_attrs(s, target), "definite")? { fail refused("", "a plain enum is no array") }
+        if plain && v.fields.len() != 0 { fail refused(vname, "a plain enum has no fields") }
+        let tag = std.meta.u64_lit(mut b, tags[i])
+        let count = std.meta.u64_lit(mut b, v.fields.len() + 1)
+        let out: Vec<std.meta.Expr> = []
+        if !plain { out.push(quote { $(array)(mut $e, $count) }) }
+        out.push(quote { $(put)::<$(u64_ty)>(mut $e, $tag) })
+        for f in v.fields {
+            if f.refined is .Some(_) { fail refused(vname, "refined types are not supported") }
+            let ty = f.ty
+            let bound = std.meta.local(mut b, "cb_v".concat(f.name))
+            out.push(quote { $(put)::<$(ty)>(mut $e, $bound) })
+        }
+        let pat = std.meta.variant_bind_pat(mut b, target, vname, "cb_v", v.fields)
+        writes.push(std.meta.arm(mut b, pat, std.meta.block_stmts(mut b, out)))
+
+        let steps: Vec<std.meta.Step> = []
+        let inits = read_fields(mut b, s, v.fields, mut steps)?
+        let made = if v.positional {
+            std.meta.positional_variant(mut b, target, vname, inits)
+        } else {
+            std.meta.push_expr(mut b, .EnumInit { ty: target, type_args: [], variant: vname.clone(), fields: inits.clone() })
+        }
+        let key = std.meta.push_pat(mut b, .Lit { lit: .U64 { value: tags[i] } })
+        reads.push(std.meta.arm(mut b, key, std.meta.seq(mut b, steps, made)))
+    }
+    let k = std.meta.local(mut b, "cb_k")
+    let pick = quote { match $k { ..$reads, _ => fail $(unknown)($d, $k) } }
+    let encode = quote { match $x { ..$writes } }
+    let steps: Vec<std.meta.Step> = []
+    if plain {
+        steps.push(.Let { name: "cb_k", ty: u64_ty, value: quote { $(value)::<$(u64_ty)>(mut $d, $data)? } })
+        return emit_codec(b, encode, std.meta.seq(mut b, steps, pick))
+    }
+    steps.push(.Let { name: "cb_a", ty: cursor, value: quote { $(open)(mut $d, $data)? } })
+    steps.push(.Let { name: "cb_k", ty: u64_ty, value: quote { $(next)::<$(u64_ty)>(mut $a, mut $d, $data)? } })
+    steps.push(.Let { name: "cb_out", ty: self_ty, value: pick })
+    steps.push(.Do { expr: quote { $(close)($a, mut $d, $data)? } })
+    let out = std.meta.local(mut b, "cb_out")
+    let decode = std.meta.seq(mut b, steps, quote { move $out })
+    emit_codec(b, encode, decode)
+}

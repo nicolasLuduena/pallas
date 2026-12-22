@@ -1,0 +1,143 @@
+/// The derived codecs, from another namespace as every user of them is.
+namespace pallas.codec_derive_tests
+
+@derive(Eq, Show, pallas.codec.Cbor)
+priv struct Input {
+    id: pallas.codec.Bytes
+    index: u64
+}
+
+@derive(Eq, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(definite: true)
+priv struct ByronInput {
+    id: pallas.codec.Bytes
+    index: u64
+}
+
+@derive(Eq, Show, pallas.codec.Cbor)
+priv struct Body {
+    @pallas.codec.Cbor(key: 0) inputs: pallas.codec.Set<Input>
+    @pallas.codec.Cbor(key: 3) ttl: Option<u64>
+    @pallas.codec.Cbor(key: 7) aux: Option<pallas.codec.Bytes>
+}
+
+@derive(Eq, Show, pallas.codec.Cbor)
+priv enum Cert {
+    @pallas.codec.Cbor(tag: 0) Stop
+    @pallas.codec.Cbor(tag: 2) Register(Input, u64)
+    @pallas.codec.Cbor(tag: 25) Retire { epoch: u64, note: Option<str> }
+}
+
+@derive(Eq, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(definite: true)
+priv enum ByronCert {
+    @pallas.codec.Cbor(tag: 1) Stop
+}
+
+@derive(Copy, Eq, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+priv enum Network {
+    @pallas.codec.Cbor(tag: 0) Testnet
+    @pallas.codec.Cbor(tag: 1) Mainnet
+}
+
+@derive(Eq, Show, pallas.codec.Cbor)
+priv struct Pair<T> {
+    left: T
+    right: Option<T>
+}
+
+priv fn hex(s: str) -> Vec<u8> { (try std.enc.hex_decode_vec(s)).ok() ?? [] }
+
+/// Checks that `s` decodes whole to `want`, that `want` encodes to `s`, and that no shorter input decodes.
+priv fn check_wire<T: pallas.codec.Cbor + Eq>(want: T, s: str) fails { pallas.codec.Error } {
+    let data = hex(s)
+    let got: T = pallas.codec.decode_full(data)?
+    assert got == want
+    assert std.enc.hex_str(pallas.codec.to_vec(want)) == s
+    check_truncated<T>(s)
+}
+
+priv fn check_truncated<T: pallas.codec.Cbor>(s: str) {
+    let data = hex(s)
+    for n in 0..data.len() { assert (try pallas.codec.decode<T>(data.view_of()[..n])).is_err() }
+}
+
+priv fn check_message<T: pallas.codec.Cbor>(s: str, want: str) {
+    let r = try pallas.codec.decode_full<T>(hex(s))
+    let got = match r { .Ok(_) => "decoded", .Err(e) => e.msg.clone() }
+    assert got == want
+}
+
+priv fn input() -> Input { Input { id: pallas.codec.Bytes.of([0xaa]), index: 5 } }
+
+test "a derived array record" {
+    check_wire(input(), "8241aa05")?
+    assert pallas.codec.decode_full<Input>(hex("9f41aa05ff"))? == input()
+    check_truncated<Input>("9f5f41aaff05ff")
+    check_message<Input>("8141aa", "array has no element left for a required field")
+    check_message<Input>("8341aa0500", "array has more elements than the record has fields")
+    check_message<Input>("9f41aa0500ff", "array has more elements than the record has fields")
+    for s in ["820541aa", "a141aa05", "8241aaf6", "9bffffffffffffffff41aa05"] {
+        assert (try pallas.codec.decode<Input>(hex(s))).is_err()
+    }
+}
+
+test "a derived record may refuse indefinite arrays" {
+    check_wire(ByronInput { id: pallas.codec.Bytes.of([0xaa]), index: 5 }, "8241aa05")?
+    check_message<ByronInput>("9f41aa05ff", "expected an array of definite length")
+    check_message<ByronInput>("8141aa", "array has no element left for a required field")
+    check_message<ByronInput>("8341aa0500", "array has more elements than the record has fields")
+    check_wire(ByronCert.Stop, "8101")?
+    check_message<ByronCert>("9f01ff", "expected an array of definite length")
+}
+
+test "a derived map record" {
+    let set: Vec<Input> = [input()]
+    let body = Body { inputs: pallas.codec.Set.from_vec(move set), ttl: .Some(9), aux: .None }
+    check_wire(body, "a200d90102818241aa050309")?
+    for s in ["bf0309009f8241aa05ffff", "a218030900818241aa05"] {
+        assert pallas.codec.decode_full<Body>(hex(s))? == body
+    }
+    check_truncated<Body>("bf0309009f8241aa05ff0741bbff")
+    let empty: Vec<Input> = []
+    check_wire(Body { inputs: pallas.codec.Set.from_vec(move empty), ttl: .None, aux: .Some(pallas.codec.Bytes.of([])) }, "a200d90102800740")?
+    check_message<Body>("a3008003090309", "duplicate map key 3")
+    check_message<Body>("bf00800080ff", "duplicate map key 0")
+    check_message<Body>("a200800409", "unknown map key 4")
+    check_message<Body>("a200801b000000010000000309", "unknown map key 4294967299")
+    check_message<Body>("a10309", "missing required field inputs")
+    check_message<Body>("a0", "missing required field inputs")
+    // An optional field is left out, never null.
+    for s in ["a2008003f6", "820080", "a12080", "a1613080", "bbffffffffffffffff0080"] {
+        assert (try pallas.codec.decode<Body>(hex(s))).is_err()
+    }
+}
+
+test "a derived sum" {
+    check_wire(Cert.Stop, "8100")?
+    check_wire(Cert.Register(input(), 9), "83028241aa0509")?
+    check_wire(Cert.Retire { epoch: 1, note: .Some("a") }, "831819016161")?
+    check_wire(Cert.Retire { epoch: 1, note: .None }, "83181901f6")?
+    assert pallas.codec.decode_full<Cert>(hex("9f029f41aa05ff09ff"))? == Cert.Register(input(), 9)
+    check_message<Cert>("8101", "unknown variant 1")
+    check_message<Cert>("811b0000000100000000", "unknown variant 4294967296")
+    check_message<Cert>("82181901", "array has no element left for a required field")
+    check_message<Cert>("820000", "array has more elements than the record has fields")
+    check_message<Cert>("80", "array has no element left for a required field")
+    for s in ["00", "8120", "816130", "a10000", "9bffffffffffffffff00"] {
+        assert (try pallas.codec.decode_full<Cert>(hex(s))).is_err()
+    }
+}
+
+test "a derived plain enum" {
+    check_wire(Network.Testnet, "00")?
+    check_wire(Network.Mainnet, "01")?
+    check_message<Network>("02", "unknown variant 2")
+    for s in ["20", "8101", "40", "f5"] { assert (try pallas.codec.decode<Network>(hex(s))).is_err() }
+}
+
+test "a derived generic record" {
+    check_wire<Pair<Pair<u64>>>(Pair { left: Pair { left: 1, right: .None }, right: .Some(Pair { left: 2, right: .Some(3) }) }, "828201f6820203")?
+    check_message<Pair<u64>>("8101", "array has no element left for a required field")
+}

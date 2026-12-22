@@ -14,12 +14,12 @@ pub fn ArrayFields.open(mut d: Decoder, data: [u8]) -> ArrayFields fails { Error
     ArrayFields { len: d.array(data)?, read: 0 }
 }
 
-/// Reads the header of an array that must be definite and hold `n` elements: the rule for every
-/// Byron record (`enforceSize`).
-pub fn ArrayFields.open_exact(mut d: Decoder, data: [u8], n: u64) -> ArrayFields fails { Error } {
+/// Reads an array header and refuses the indefinite form: the rule for every Byron record
+/// (`enforceSize`, `decodeListLen`). `close` then checks the count.
+pub fn ArrayFields.open_definite(mut d: Decoder, data: [u8]) -> ArrayFields fails { Error } {
     let start = d
     let a = ArrayFields.open(mut d, data)?
-    if a.len != .Some(n) { fail start.error("expected a definite array of $n") }
+    if a.len is .None { fail start.error("expected an array of definite length") }
     a
 }
 
