@@ -1,0 +1,124 @@
+namespace pallas.codec
+
+/// An input: `[transaction_id, index]`.
+@derive(Eq, Show)
+priv struct Input {
+    id: Bytes
+    index: u64
+}
+
+impl Cbor for Input {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        Cbor.encode(x.id, mut e)
+        Cbor.encode(x.index, mut e)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let a = ArrayFields.open(mut d, data)?
+        let id: Bytes = a.next(mut d, data)?
+        let index: u64 = a.next(mut d, data)?
+        a.close(mut d, data)?
+        Input { id: move id, index }
+    }
+}
+
+/// `{0: set<input>, ? 3: ttl, ? 7: hash}`.
+@derive(Eq, Show)
+priv struct Body {
+    inputs: Set<Input>
+    ttl: Option<u64>
+    aux: Option<Bytes>
+}
+
+impl Cbor for Body {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(1 + present(x.ttl) + present(x.aux))
+        encode_field(mut e, 0, x.inputs)
+        encode_optional(mut e, 3, x.ttl)
+        encode_optional(mut e, 7, x.aux)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let inputs: Option<Set<Input>> = .None
+        let ttl: Option<u64> = .None
+        let aux: Option<Bytes> = .None
+        let m = MapFields.open(mut d, data)?
+        while m.next_key(mut d, data)? is .Some(key) {
+            match key {
+                0 => { inputs = .Some(Cbor.decode(mut d, data)?) }
+                3 => { ttl = .Some(Cbor.decode(mut d, data)?) }
+                7 => { aux = .Some(Cbor.decode(mut d, data)?) }
+                _ => fail d.unknown_key(key)
+            }
+        }
+        Body { inputs: d.require(move inputs, "inputs")?, ttl, aux: move aux }
+    }
+}
+
+priv fn hex(s: str) -> Vec<u8> { (try std.enc.hex_decode_vec(s)).ok() ?? [] }
+
+priv fn message<T>(r: Result<T, Error>) -> str {
+    match r { .Ok(_) => "decoded", .Err(e) => e.msg.clone() }
+}
+
+test "an array record reads either length form and is written definite" {
+    let want = Input { id: Bytes.of([0xaa]), index: 5 }
+    for s in ["8241aa05", "9f41aa05ff", "825f41aaff1805"] {
+        assert decode_full<Input>(hex(s))? == want
+    }
+    assert to_vec(want) == hex("8241aa05")
+}
+
+test "an array record must hold exactly its fields" {
+    for s in ["8141aa", "9f41aaff", "80", "9fff"] {
+        assert message(try decode<Input>(hex(s))) == "array has no element left for a required field"
+    }
+    for s in ["8341aa0500", "9f41aa0500ff"] {
+        assert message(try decode<Input>(hex(s))) == "array has more elements than the record has fields"
+    }
+    for s in ["9f41aa05", "9f41aa", "82", "a0", ""] { assert (try decode<Input>(hex(s))).is_err() }
+}
+
+test "a map record reads keys in any order and either length form" {
+    let want = Body {
+        inputs: Set.from_vec([Input { id: Bytes.of([0xaa]), index: 5 }]), ttl: .Some(9), aux: .None,
+    }
+    for s in ["a200818241aa050309", "bf0309009f8241aa05ffff", "a218030900818241aa05"] {
+        assert decode_full<Body>(hex(s))? == want
+    }
+    assert to_vec(want) == hex("a200d90102818241aa050309")
+}
+
+test "a map record refuses repeated, unknown and missing keys" {
+    assert message(try decode<Body>(hex("a3008003090309"))) == "duplicate map key 3"
+    assert message(try decode<Body>(hex("a200800409"))) == "unknown map key 4"
+    assert message(try decode<Body>(hex("a10309"))) == "missing required field inputs"
+    for s in ["a2008003", "bf008003ff", "a100", "bf0080", "a1613080", "a12080", "bbffffffffffffffff"] {
+        assert (try decode<Body>(hex(s))).is_err()
+    }
+}
+
+/// Pallas `decode_array_reads_either_length_form_to_its_end`: a required and an optional field.
+priv fn decode_pair(data: [u8]) -> ((u8, Option<u8>), u64) fails { Error } {
+    let d = Decoder.new(data)?
+    let a = ArrayFields.open(mut d, data)?
+    let first: u8 = a.next(mut d, data)?
+    let second: Option<u8> = a.next_or_none(mut d, data)?
+    a.skip_rest(mut d, data)?
+    ((first, second), d.at())
+}
+
+test "the lenient reader stops at the end of the array" {
+    let two: Option<u8> = .Some(2)
+    for (s, want) in [
+        ("820102", two), ("9f0102ff", two), ("840102810304", two), ("9f01029fff04ff", two),
+        ("8101", .None), ("9f01ff", .None), ("8201f6", .None),
+    ] {
+        let data = hex(s)
+        let (pair, at) = decode_pair(data)?
+        assert pair.0 == 1 && pair.1 == want
+        assert at == data.len()
+    }
+    for s in ["8001", "9fff"] {
+        assert message(try decode_pair(hex(s))) == "array has no element left for a required field"
+    }
+}

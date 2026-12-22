@@ -17,7 +17,7 @@ test "truncated input fails" {
 test "primitives round-trip" {
     assert to_vec(decode<Int>(b"\x3b\xff\xff\xff\xff\xff\xff\xff\xff")?) == b"\x3b\xff\xff\xff\xff\xff\xff\xff\xff"
     assert decode<Option<u64>>(b"\xf6")? is .None
-    assert decode<Option<u64>>(b"\xf7")? is .None
+    assert (try decode<Option<u64>>(b"\xf7")).is_err()
     assert decode<Option<bool>>(b"\xf5")? is .Some(true)
     assert decode<str>(b"\x62hi")? == "hi"
 }

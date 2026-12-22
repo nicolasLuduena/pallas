@@ -1,0 +1,125 @@
+/// Cursors for hand-written record codecs: arrays read as fields, and maps keyed by small
+/// integers. The package README has a worked example of each.
+namespace pallas.codec
+
+/// The elements of one array, read in order as fields. Works for either length form.
+@derive(Copy)
+pub struct ArrayFields {
+    priv len: Option<u64>
+    priv read: u64
+}
+
+/// Reads an array header.
+pub fn ArrayFields.open(mut d: Decoder, data: [u8]) -> ArrayFields fails { Error } {
+    ArrayFields { len: d.array(data)?, read: 0 }
+}
+
+/// Whether every element has been read.
+pub fn ArrayFields.at_end(a: ArrayFields, d: Decoder, data: [u8]) -> bool fails { Error } {
+    match a.len {
+        .Some(n) => a.read >= n
+        .None => d.peek(data)? is cbor.Kind.Break
+    }
+}
+
+/// Counts one more element and fails if there is none. For an element read by hand: call this,
+/// then read exactly one item from `d`.
+pub fn ArrayFields.step(mut a: ArrayFields, d: Decoder, data: [u8]) fails { Error } {
+    if a.at_end(d, data)? { fail d.error("array has no element left for a required field") }
+    a.read += 1
+}
+
+/// Reads the next element, which the array must hold.
+pub fn ArrayFields.next<T: Cbor>(mut a: ArrayFields, mut d: Decoder, data: [u8]) -> T fails { Error } {
+    a.step(d, data)?
+    T.decode(mut d, data)?
+}
+
+/// Reads the next element if there is one: `.None` for a null, or when the array has ended.
+/// minicbor reads every optional field so. The ledger wants the null written: `next<Option<T>>`.
+pub fn ArrayFields.next_or_none<T: Cbor>(mut a: ArrayFields, mut d: Decoder, data: [u8]) -> Option<T> fails { Error } {
+    if a.at_end(d, data)? { return .None }
+    a.next<Option<T>>(mut d, data)?
+}
+
+/// Ends the array, failing if elements are left: the ledger's rule for every record and sum
+/// (`decodeRecordNamed`, `decodeRecordSum`).
+pub fn ArrayFields.close(a: ArrayFields, mut d: Decoder, data: [u8]) fails { Error } {
+    if !a.at_end(d, data)? { fail d.error("array has more elements than the record has fields") }
+    if a.len is .None { d.skip(data)? }
+}
+
+/// Ends the array, skipping elements left: the rule of minicbor and Pallas. For types the ledger
+/// does not define, such as node query results.
+pub fn ArrayFields.skip_rest(mut a: ArrayFields, mut d: Decoder, data: [u8]) fails { Error } {
+    while !a.at_end(d, data)? {
+        d.skip(data)?
+        a.read += 1
+    }
+    if a.len is .None { d.skip(data)? }
+}
+
+/// The entries of one map keyed by small integers. Works for either length form, in any key
+/// order. A repeated key fails, as in the ledger (`applyField`); minicbor keeps the last.
+@derive(Copy)
+pub struct MapFields {
+    priv len: Option<u64>
+    priv read: u64
+    /// Bit `k` is set once key `k` below 64 was read.
+    priv seen: u64
+}
+
+/// Reads a map header.
+pub fn MapFields.open(mut d: Decoder, data: [u8]) -> MapFields fails { Error } {
+    MapFields { len: d.map(data)?, read: 0, seen: 0 }
+}
+
+/// Reads the next key, leaving `d` at its value, which the caller must read or skip. `.None` ends
+/// the map, its break consumed. Keys of 64 and up are not checked for repeats: no ledger record
+/// has one.
+pub fn MapFields.next_key(mut m: MapFields, mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
+    match m.len {
+        .Some(n) => { if m.read >= n { return .None } }
+        .None => {
+            if d.peek(data)? is cbor.Kind.Break {
+                d.skip(data)?
+                return .None
+            }
+        }
+    }
+    let start = d
+    let key = d.u64(data)?
+    if key < 64 {
+        let bit: u64 = 1 << key
+        if m.seen & bit != 0 { fail start.error("duplicate map key $key") }
+        m.seen |= bit
+    }
+    m.read += 1
+    .Some(key)
+}
+
+/// The failure for a key the record does not have: the ledger refuses those (`invalidField`).
+/// Types the ledger does not define skip the value instead, as minicbor does: `d.skip(data)?`.
+pub fn Decoder.unknown_key(d: Decoder, key: u64) -> Error { d.error("unknown map key $key") }
+
+/// The value of a required field, or a failure naming it.
+pub fn Decoder.require<T>(d: Decoder, move x: Option<T>, name: str) -> T fails { Error } {
+    match move x {
+        .Some(v) => v
+        .None => fail d.error("missing required field $name")
+    }
+}
+
+/// How many entries an optional field adds to a map: one or none.
+pub fn present<T>(x: Option<T>) -> u64 { if x is .Some(_) { 1 } else { 0 } }
+
+/// Writes `key: x`.
+pub fn encode_field<T: Cbor>(mut e: cbor.Encoder, key: u64, x: T) {
+    e.u64(key)
+    T.encode(x, mut e)
+}
+
+/// Writes `key: x`, or nothing for `.None`.
+pub fn encode_optional<T: Cbor>(mut e: cbor.Encoder, key: u64, x: Option<T>) {
+    if x is .Some(v) { encode_field(mut e, key, v) }
+}

@@ -81,6 +81,47 @@ pub fn Decoder.null(mut d: Decoder, data: [u8]) fails { Error } {
     d.inner.null(data) catch { e => fail wrap(e) }
 }
 
+pub fn Decoder.undefined(mut d: Decoder, data: [u8]) fails { Error } {
+    if !(d.peek(data)? is cbor.Kind.Undefined) { fail d.error("expected undefined") }
+    d.skip(data)?
+}
+
+/// An unsigned integer no greater than `max`.
+priv fn bounded(mut d: Decoder, data: [u8], max: u64) -> u64 fails { Error } {
+    let start = d
+    let n = d.u64(data)?
+    if n > max { fail start.error("integer out of range") }
+    n
+}
+
+pub fn Decoder.u8(mut d: Decoder, data: [u8]) -> u8 fails { Error } {
+    bounded(mut d, data, std.u8.MAX.to_u64())?.to_u8()
+}
+
+pub fn Decoder.u16(mut d: Decoder, data: [u8]) -> u16 fails { Error } {
+    bounded(mut d, data, std.u16.MAX.to_u64())?.to_u16()
+}
+
+pub fn Decoder.u32(mut d: Decoder, data: [u8]) -> u32 fails { Error } {
+    bounded(mut d, data, std.u32.MAX.to_u64())?.to_u32()
+}
+
+pub fn Decoder.i64(mut d: Decoder, data: [u8]) -> i64 fails { Error } {
+    d.inner.i64(data) catch { e => fail wrap(e) }
+}
+
+/// Reads a tag header and fails unless it is `number`.
+pub fn Decoder.expect_tag(mut d: Decoder, data: [u8], number: u64) fails { Error } {
+    let start = d
+    let found = d.tag(data)?
+    if found != number { fail start.error("expected tag $number, found $found") }
+}
+
+/// The bytes consumed since `start`, an earlier copy of this decoder.
+pub fn Decoder.since(d: Decoder, start: Decoder, data: [u8]) -> [u8] from { data } {
+    data[start.at()..d.at()]
+}
+
 /// Byte string in either length form.
 pub fn Decoder.bytes(mut d: Decoder, data: [u8]) -> Vec<u8> fails { Error } {
     d.inner.bytes(data) catch { e => fail wrap(e) }
@@ -101,14 +142,6 @@ pub fn Decoder.int(mut d: Decoder, data: [u8]) -> Int fails { Error } {
     }
 }
 
-/// A CBOR integer: `n`, or `-1 - n` when `negative`. Covers the full wire range, which no
-/// machine integer does.
-@derive(Copy, Eq, Hash, Show)
-pub struct Int {
-    pub negative: bool
-    pub n: u64
-}
-
 /// A type with one CBOR wire form.
 pub trait Cbor {
     fn encode(x: Self, mut e: cbor.Encoder);
@@ -118,6 +151,26 @@ pub trait Cbor {
 impl Cbor for u64 {
     fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x) }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.u64(data)? }
+}
+
+impl Cbor for u8 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x.to_u64()) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.u8(data)? }
+}
+
+impl Cbor for u16 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x.to_u64()) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.u16(data)? }
+}
+
+impl Cbor for u32 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x.to_u64()) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.u32(data)? }
+}
+
+impl Cbor for i64 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.i64(x) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.i64(data)? }
 }
 
 impl Cbor for bool {
@@ -130,14 +183,7 @@ impl Cbor for str {
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.text(data)? }
 }
 
-impl Cbor for Int {
-    fn encode(x: Self, mut e: cbor.Encoder) {
-        if x.negative { e.neg(x.n) } else { e.u64(x.n) }
-    }
-    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.int(data)? }
-}
-
-/// `null` or `undefined` is `.None`, as in minicbor.
+/// `null` is `.None`. `undefined` is not: minicbor and the ledger (`decodeNullMaybe`) both refuse it.
 impl<T: Cbor> Cbor for Option<T> {
     fn encode(x: Self, mut e: cbor.Encoder) {
         match x {
@@ -146,7 +192,7 @@ impl<T: Cbor> Cbor for Option<T> {
         }
     }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        if d.peek(data)? is cbor.Kind.Null | .Undefined {
+        if d.peek(data)? is cbor.Kind.Null {
             d.skip(data)?
             return .None
         }
@@ -154,39 +200,106 @@ impl<T: Cbor> Cbor for Option<T> {
     }
 }
 
+/// A CBOR array of either length form. Not a byte string: use `Bytes` for that.
 impl<T: Cbor> Cbor for Vec<T> {
     fn encode(x: Self, mut e: cbor.Encoder) {
         e.array(x.len())
         for v in x { T.encode(v, mut e) }
     }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        let out: Vec<T> = []
-        match d.array(data)? {
-            .Some(n) => { for _ in 0..n { out.push(T.decode(mut d, data)?) } }
-            .None => {
-                while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
-                d.skip(data)?
+        let len = d.array(data)?
+        items(mut d, data, len)?
+    }
+}
+
+/// The elements of an array whose header, already read, gave `len`; consumes the break.
+priv fn items<T: Cbor>(mut d: Decoder, data: [u8], len: Option<u64>) -> Vec<T> fails { Error } {
+    let out: Vec<T> = []
+    match len {
+        .Some(n) => { for _ in 0..n { out.push(T.decode(mut d, data)?) } }
+        .None => {
+            while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
+            d.skip(data)?
+        }
+    }
+    out
+}
+
+/// The entries of a map whose header, already read, gave `len`; consumes the break.
+priv fn entries<K: Cbor, V: Cbor>(mut d: Decoder, data: [u8], len: Option<u64>) -> Vec<(K, V)> fails { Error } {
+    let out: Vec<(K, V)> = []
+    match len {
+        .Some(n) => {
+            for _ in 0..n {
+                let k = K.decode(mut d, data)?
+                let v = V.decode(mut d, data)?
+                out.push((move k, move v))
             }
         }
-        out
+        .None => {
+            while !(d.peek(data)? is cbor.Kind.Break) {
+                let k = K.decode(mut d, data)?
+                let v = V.decode(mut d, data)?
+                out.push((move k, move v))
+            }
+            d.skip(data)?
+        }
     }
+    out
 }
 
-/// A decoded value with the exact bytes it came from, so hashes survive odd encodings.
-/// `raw` is empty for a value built in memory.
-pub struct KeepRaw<T> {
-    pub inner: T
-    pub raw: Vec<u8>
+/// Fails unless the item is a definite array of exactly `n`: how minicbor reads a tuple, and the
+/// ledger too below protocol version 12 (`decodeTuple`).
+priv fn tuple_header(mut d: Decoder, data: [u8], n: u64) fails { Error } {
+    let start = d
+    if d.array(data)? != .Some(n) { fail start.error("expected a definite array of $n") }
 }
 
-impl<T: Cbor> Cbor for KeepRaw<T> {
+impl<A: Cbor, B: Cbor> Cbor for (A, B) {
     fn encode(x: Self, mut e: cbor.Encoder) {
-        if x.raw.is_empty() { T.encode(x.inner, mut e) } else { e.raw(x.raw) }
+        e.array(2)
+        A.encode(x.0, mut e)
+        B.encode(x.1, mut e)
     }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
-        let from = d.at()
-        let inner = T.decode(mut d, data)?
-        KeepRaw { inner: move inner, raw: std.slice.to_vec(data[from..d.at()]) }
+        tuple_header(mut d, data, 2)?
+        let a = A.decode(mut d, data)?
+        let b = B.decode(mut d, data)?
+        (move a, move b)
+    }
+}
+
+impl<A: Cbor, B: Cbor, C: Cbor> Cbor for (A, B, C) {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        A.encode(x.0, mut e)
+        B.encode(x.1, mut e)
+        C.encode(x.2, mut e)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        tuple_header(mut d, data, 3)?
+        let a = A.decode(mut d, data)?
+        let b = B.decode(mut d, data)?
+        let c = C.decode(mut d, data)?
+        (move a, move b, move c)
+    }
+}
+
+impl<A: Cbor, B: Cbor, C: Cbor, D: Cbor> Cbor for (A, B, C, D) {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        A.encode(x.0, mut e)
+        B.encode(x.1, mut e)
+        C.encode(x.2, mut e)
+        D.encode(x.3, mut e)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        tuple_header(mut d, data, 4)?
+        let a = A.decode(mut d, data)?
+        let b = B.decode(mut d, data)?
+        let c = C.decode(mut d, data)?
+        let e = D.decode(mut d, data)?
+        (move a, move b, move c, move e)
     }
 }
 
@@ -200,4 +313,12 @@ pub fn to_vec<T: Cbor>(x: T) -> Vec<u8> {
     let e = cbor.Encoder.new()
     T.encode(x, mut e)
     cbor.Encoder.finish(move e)
+}
+
+/// Like `decode`, but fails if bytes are left over, as the ledger's `decodeFull` does.
+pub fn decode_full<T: Cbor>(data: [u8]) -> T fails { Error } {
+    let d = Decoder.new(data)?
+    let x = T.decode(mut d, data)?
+    if d.at() != data.len() { fail d.error("trailing bytes") }
+    x
 }

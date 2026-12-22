@@ -1,0 +1,628 @@
+/// Wire-preserving containers and small ledger types: the port of `pallas-codec/src/utils.rs`.
+namespace pallas.codec
+
+/// A CBOR integer: `n`, or `-1 - n` when `negative`. Covers the full wire range, which no
+/// machine integer does. Ordered by value.
+@derive(Copy, Eq, Hash)
+pub struct Int {
+    pub negative: bool
+    pub n: u64
+}
+
+pub fn Int.from_u64(n: u64) -> Int { Int { negative: false, n } }
+
+pub fn Int.from_i64(x: i64) -> Int {
+    // For a negative two's complement `x`, `!x` is `-1 - x`.
+    if x < 0 { Int { negative: true, n: ~(x.to_u64()) } } else { Int { negative: false, n: x.to_u64() } }
+}
+
+/// `.None` when out of range.
+pub fn Int.to_u64(x: Int) -> Option<u64> { if x.negative { .None } else { .Some(x.n) } }
+
+/// `.None` when out of range.
+pub fn Int.to_i64(x: Int) -> Option<i64> {
+    if x.n > std.i64.MAX.to_u64() { return .None }
+    .Some(if x.negative { ~(x.n.to_i64()) } else { x.n.to_i64() })
+}
+
+impl Ord for Int {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
+        if a.negative { b.n.cmp(a.n) } else { a.n.cmp(b.n) }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// Decimal, over the full range.
+impl Show for Int {
+    fn show(x: Self, mut s: str) {
+        if !x.negative { s.push_u64(x.n); return }
+        // `n + 1` overflows for the lowest value only, -2^64.
+        if x.n == std.u64.MAX { s.push("-18446744073709551616"); return }
+        s.push("-")
+        s.push_u64(x.n + 1)
+    }
+}
+
+impl Cbor for Int {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        if x.negative { e.neg(x.n) } else { e.u64(x.n) }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.int(data)? }
+}
+
+/// A byte string. Decodes from either length form, encodes as definite, shows as lowercase hex.
+@derive(Eq, Ord, Hash)
+pub struct Bytes {
+    pub inner: Vec<u8>
+}
+
+pub fn Bytes.of(data: [u8]) -> Bytes { Bytes { inner: std.slice.to_vec(data) } }
+pub fn Bytes.len(b: Bytes) -> u64 { b.inner.len() }
+pub fn Bytes.is_empty(b: Bytes) -> bool { b.inner.is_empty() }
+pub fn Bytes.view_of(b: Bytes) -> [u8] { b.inner.view_of() }
+pub fn Bytes.into_vec(move b: Bytes) -> Vec<u8> { match move b { Bytes { inner } => inner } }
+pub fn Bytes.to_hex(b: Bytes) -> str { std.enc.hex_str(b.inner) }
+pub fn Bytes.from_hex(s: str) -> Bytes fails { Malformed } { Bytes { inner: std.enc.hex_decode_vec(s)? } }
+
+impl Show for Bytes {
+    fn show(x: Self, mut s: str) { s.push(x.to_hex()) }
+}
+
+impl Cbor for Bytes {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.bytes(x.inner) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { Bytes { inner: d.bytes(data)? } }
+}
+
+/// Map entries in wire order, duplicates included, with the length form they came in.
+@derive(Eq, Ord, Hash, Show)
+pub enum KeyValuePairs<K, V> {
+    Def(Vec<(K, V)>)
+    Indef(Vec<(K, V)>)
+}
+
+pub fn KeyValuePairs.from_vec<K, V>(move x: Vec<(K, V)>) -> KeyValuePairs<K, V> { .Def(move x) }
+
+pub fn KeyValuePairs.pairs<K, V>(m: KeyValuePairs<K, V>) -> [(K, V)] {
+    match m { .Def(x) => x.view_of(), .Indef(x) => x.view_of() }
+}
+
+pub fn KeyValuePairs.into_vec<K, V>(move m: KeyValuePairs<K, V>) -> Vec<(K, V)> {
+    match move m { .Def(x) => x, .Indef(x) => x }
+}
+
+pub fn KeyValuePairs.len<K, V>(m: KeyValuePairs<K, V>) -> u64 { m.pairs().len() }
+pub fn KeyValuePairs.is_empty<K, V>(m: KeyValuePairs<K, V>) -> bool { m.pairs().len() == 0 }
+
+/// The value of the last entry with key `k`: the one the ledger's `Map.fromList` keeps where it
+/// accepts duplicates. A linear scan.
+pub fn KeyValuePairs.get_view<K: Eq, V>(m: KeyValuePairs<K, V>, k: K) -> Option<view V> from { m } {
+    let xs = m.pairs()
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        if xs[i].0 == k { return .Some(xs[i].1) }
+    }
+    .None
+}
+
+/// Whether two entries share a key. The ledger refuses that from protocol version 9
+/// (`decodeMapLikeEnforceNoDuplicates`) and keeps the last one before.
+pub fn KeyValuePairs.has_duplicates<K: Ord, V>(m: KeyValuePairs<K, V>) -> bool {
+    let xs = m.pairs()
+    let order: Vec<u64> = [i for i in 0..xs.len()]
+    order.sort_by { a, b => xs[a].0.cmp(xs[b].0) }
+    for i in 1..order.len() {
+        if xs[order[i - 1]].0.cmp(xs[order[i]].0) is .Equal { return true }
+    }
+    false
+}
+
+priv fn encode_pairs<K: Cbor, V: Cbor>(xs: [(K, V)], indefinite: bool, mut e: cbor.Encoder) {
+    if indefinite { e.begin_map() } else { e.map(xs.len()) }
+    for p in xs {
+        K.encode(p.0, mut e)
+        V.encode(p.1, mut e)
+    }
+    if indefinite { e.end_indef() }
+}
+
+impl<K: Cbor, V: Cbor> Cbor for KeyValuePairs<K, V> {
+    fn encode(x: Self, mut e: cbor.Encoder) { encode_pairs(x.pairs(), x is .Indef(_), mut e) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let len = d.map(data)?
+        let xs: Vec<(K, V)> = entries(mut d, data, len)?
+        if len is .None { .Indef(move xs) } else { .Def(move xs) }
+    }
+}
+
+/// `KeyValuePairs` with at least one entry. Unlike Pallas, decoding an empty map fails, as in the
+/// ledger.
+@derive(Eq, Ord, Hash, Show)
+pub struct NonEmptyKeyValuePairs<K, V> {
+    priv map: KeyValuePairs<K, V>
+}
+
+/// `.None` when `map` is empty.
+pub fn NonEmptyKeyValuePairs.of<K, V>(move map: KeyValuePairs<K, V>) -> Option<NonEmptyKeyValuePairs<K, V>> {
+    if map.is_empty() { return .None }
+    .Some(NonEmptyKeyValuePairs { map: move map })
+}
+
+/// `.None` when `x` is empty.
+pub fn NonEmptyKeyValuePairs.from_vec<K, V>(move x: Vec<(K, V)>) -> Option<NonEmptyKeyValuePairs<K, V>> {
+    NonEmptyKeyValuePairs.of(KeyValuePairs.from_vec(move x))
+}
+
+pub fn NonEmptyKeyValuePairs.pairs<K, V>(m: NonEmptyKeyValuePairs<K, V>) -> [(K, V)] { m.map.pairs() }
+pub fn NonEmptyKeyValuePairs.len<K, V>(m: NonEmptyKeyValuePairs<K, V>) -> u64 { m.map.len() }
+pub fn NonEmptyKeyValuePairs.into_map<K, V>(move m: NonEmptyKeyValuePairs<K, V>) -> KeyValuePairs<K, V> {
+    match move m { NonEmptyKeyValuePairs { map } => map }
+}
+
+impl<K: Cbor, V: Cbor> Cbor for NonEmptyKeyValuePairs<K, V> {
+    fn encode(x: Self, mut e: cbor.Encoder) { Cbor.encode(x.map, mut e) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        let map: KeyValuePairs<K, V> = KeyValuePairs.decode(mut d, data)?
+        if map.is_empty() { fail start.error("expected a non-empty map") }
+        NonEmptyKeyValuePairs { map: move map }
+    }
+}
+
+/// An array that remembers its length form.
+@derive(Eq, Ord, Hash, Show)
+pub enum MaybeIndefArray<T> {
+    Def(Vec<T>)
+    Indef(Vec<T>)
+}
+
+pub fn MaybeIndefArray.items<T>(a: MaybeIndefArray<T>) -> [T] {
+    match a { .Def(x) => x.view_of(), .Indef(x) => x.view_of() }
+}
+
+pub fn MaybeIndefArray.into_vec<T>(move a: MaybeIndefArray<T>) -> Vec<T> {
+    match move a { .Def(x) => x, .Indef(x) => x }
+}
+
+pub fn MaybeIndefArray.len<T>(a: MaybeIndefArray<T>) -> u64 { a.items().len() }
+pub fn MaybeIndefArray.is_empty<T>(a: MaybeIndefArray<T>) -> bool { a.items().len() == 0 }
+
+priv fn encode_items<T: Cbor>(xs: [T], indefinite: bool, mut e: cbor.Encoder) {
+    if indefinite { e.begin_array() } else { e.array(xs.len()) }
+    for x in xs { T.encode(x, mut e) }
+    if indefinite { e.end_indef() }
+}
+
+impl<T: Cbor> Cbor for MaybeIndefArray<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) { encode_items(x.items(), x is .Indef(_), mut e) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let len = d.array(data)?
+        let xs: Vec<T> = items(mut d, data, len)?
+        if len is .None { .Indef(move xs) } else { .Def(move xs) }
+    }
+}
+
+/// A map read as a list of properties, in wire order. `P` decodes and encodes one key and its
+/// value together.
+@derive(Eq, Ord, Show)
+pub struct OrderPreservingProperties<P> {
+    pub items: Vec<P>
+}
+
+impl<P: Cbor> Cbor for OrderPreservingProperties<P> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(x.items.len())
+        for p in x.items { P.encode(p, mut e) }
+    }
+    /// Pallas reads an indefinite map as empty and leaves its entries unread. That loses data, so
+    /// both forms are read here.
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let len = d.map(data)?
+        OrderPreservingProperties { items: items(mut d, data, len)? }
+    }
+}
+
+/// `#6.24(bytes .cbor T)`: CBOR inside a CBOR byte string.
+@derive(Eq, Ord, Hash, Show)
+pub struct CborWrap<T> {
+    pub inner: T
+}
+
+pub fn CborWrap.into_inner<T>(move x: CborWrap<T>) -> T { match move x { CborWrap { inner } => inner } }
+
+impl<T: Cbor> Cbor for CborWrap<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.tag(24)
+        e.bytes(to_vec(x.inner))
+    }
+    /// The tag must be 24 and the string hold exactly one `T`, as in the ledger
+    /// (`decodeNestedCbor`); Pallas checks neither. Error offsets count from the inner bytes.
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        d.expect_tag(data, 24)?
+        CborWrap { inner: decode_full(d.bytes(data)?)? }
+    }
+}
+
+/// A tag number as a type, for `TagWrap`. Blood has no const generics.
+pub trait TagNumber {
+    fn number() -> u64;
+}
+
+pub struct Tag24 {}
+impl TagNumber for Tag24 { fn number() -> u64 { 24 } }
+
+pub struct Tag258 {}
+impl TagNumber for Tag258 { fn number() -> u64 { 258 } }
+
+pub struct Tag259 {}
+impl TagNumber for Tag259 { fn number() -> u64 { 259 } }
+
+/// A value under the tag `N` names: `TagWrap<Bytes, Tag24>`. Rust's `TagWrap<I, const T: u64>`.
+/// Unlike Pallas, any other tag fails.
+@derive(Eq, Ord, Hash, Show)
+pub struct TagWrap<T, N> {
+    pub inner: T
+}
+
+impl<T: Cbor, N: TagNumber> Cbor for TagWrap<T, N> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.tag(N.number())
+        T.encode(x.inner, mut e)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        d.expect_tag(data, N.number())?
+        TagWrap { inner: T.decode(mut d, data)? }
+    }
+}
+
+/// `{* any => any}` that nobody reads: any one item is skipped, and an empty map written.
+/// Wrap it in `KeepRaw` where the bytes matter.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EmptyMap {}
+
+impl Cbor for EmptyMap {
+    fn encode(_x: Self, mut e: cbor.Encoder) { e.map(0) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        d.skip(data)?
+        EmptyMap {}
+    }
+}
+
+/// An optional value written as an array of zero or one element, always of definite length.
+@derive(Eq, Ord, Hash, Show)
+pub struct ZeroOrOneArray<T> {
+    pub inner: Option<T>
+}
+
+impl<T: Cbor> Cbor for ZeroOrOneArray<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x.inner {
+            .Some(v) => { e.array(1); T.encode(v, mut e) }
+            .None => { e.array(0) }
+        }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        match d.array(data)? {
+            .Some(0) => ZeroOrOneArray { inner: .None }
+            .Some(1) => ZeroOrOneArray { inner: .Some(T.decode(mut d, data)?) }
+            _ => fail start.error("expected a definite array of zero or one element")
+        }
+    }
+}
+
+/// How a set was written: with tag 258 or without, and in which array length form.
+@derive(Copy, Eq, Show)
+pub struct SetForm {
+    pub tagged: bool = true
+    pub indefinite: bool = false
+}
+
+/// An array of items under an optional tag 258, in wire order. Re-encodes in the form it was
+/// decoded from; compares by items only.
+///
+/// Decoding keeps duplicates, because whether they are allowed depends on the protocol version
+/// and the field. Where the ledger refuses them, decode with `Set.decode_unique`.
+pub struct Set<T> {
+    pub items: Vec<T>
+    pub form: SetForm
+}
+
+/// Tagged and of definite length, as Pallas and the ledger write sets from Conway on.
+pub fn Set.from_vec<T>(move items: Vec<T>) -> Set<T> { Set { items: move items, form: SetForm {} } }
+pub fn Set.into_vec<T>(move s: Set<T>) -> Vec<T> { match move s { Set { items, .. } => items } }
+pub fn Set.len<T>(s: Set<T>) -> u64 { s.items.len() }
+pub fn Set.is_empty<T>(s: Set<T>) -> bool { s.items.is_empty() }
+pub fn Set.has_duplicates<T: Ord>(s: Set<T>) -> bool { any_duplicate(s.items) }
+
+/// Decodes a set, failing on duplicate items: the ledger's `decodeSetLikeEnforceNoDuplicates`.
+pub fn Set.decode_unique<T: Cbor + Ord>(mut d: Decoder, data: [u8]) -> Set<T> fails { Error } {
+    let start = d
+    let s: Set<T> = Set.decode(mut d, data)?
+    if s.has_duplicates() { fail start.error("duplicate item in a set") }
+    s
+}
+
+priv fn any_duplicate<T: Ord>(xs: [T]) -> bool {
+    let order: Vec<u64> = [i for i in 0..xs.len()]
+    order.sort_by { a, b => xs[a].cmp(xs[b]) }
+    for i in 1..order.len() {
+        if xs[order[i - 1]].cmp(xs[order[i]]) is .Equal { return true }
+    }
+    false
+}
+
+impl<T: Eq> Eq for Set<T> {
+    fn eq(a: Self, b: Self) -> bool { a.items == b.items }
+}
+
+impl<T: Ord> Ord for Set<T> {
+    fn cmp(a: Self, b: Self) -> Ordering { a.items.cmp(b.items) }
+    fn unordered(v: Self) -> bool { v.items.unordered() }
+}
+
+impl<T: Hash> Hash for Set<T> {
+    fn hash(v: Self) -> u64 { v.items.hash() }
+}
+
+impl<T: Show> Show for Set<T> {
+    fn show(x: Self, mut s: str) { std.Show.show(x.items, mut s) }
+}
+
+impl<T: Cbor> Cbor for Set<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        if x.form.tagged { e.tag(258) }
+        encode_items(x.items, x.form.indefinite, mut e)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let tagged = d.peek(data)? is cbor.Kind.Tag
+        if tagged { d.expect_tag(data, 258)? }
+        let len = d.array(data)?
+        Set { items: items(mut d, data, len)?, form: SetForm { tagged, indefinite: len is .None } }
+    }
+}
+
+/// A `Set` with at least one item. Unlike Pallas, decoding an empty one fails, as in the ledger.
+@derive(Eq, Ord, Hash, Show)
+pub struct NonEmptySet<T> {
+    priv set: Set<T>
+}
+
+/// `.None` when `set` is empty.
+pub fn NonEmptySet.of<T>(move set: Set<T>) -> Option<NonEmptySet<T>> {
+    if set.is_empty() { return .None }
+    .Some(NonEmptySet { set: move set })
+}
+
+/// `.None` when `items` is empty.
+pub fn NonEmptySet.from_vec<T>(move items: Vec<T>) -> Option<NonEmptySet<T>> {
+    NonEmptySet.of(Set.from_vec(move items))
+}
+
+pub fn NonEmptySet.items<T>(s: NonEmptySet<T>) -> [T] { s.set.items.view_of() }
+pub fn NonEmptySet.len<T>(s: NonEmptySet<T>) -> u64 { s.set.items.len() }
+pub fn NonEmptySet.into_set<T>(move s: NonEmptySet<T>) -> Set<T> { match move s { NonEmptySet { set } => set } }
+
+/// Decodes a non-empty set, failing on duplicate items.
+pub fn NonEmptySet.decode_unique<T: Cbor + Ord>(mut d: Decoder, data: [u8]) -> NonEmptySet<T> fails { Error } {
+    let start = d
+    let s: NonEmptySet<T> = NonEmptySet.decode(mut d, data)?
+    if s.set.has_duplicates() { fail start.error("duplicate item in a set") }
+    s
+}
+
+impl<T: Cbor> Cbor for NonEmptySet<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) { Cbor.encode(x.set, mut e) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        let set: Set<T> = Set.decode(mut d, data)?
+        if set.is_empty() { fail start.error("expected a non-empty set") }
+        NonEmptySet { set: move set }
+    }
+}
+
+/// An unsigned integer that remembers how wide it was written.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AnyUInt {
+    /// In the initial byte itself: 0 to 23.
+    MajorByte(u8)
+    U8(u8)
+    U16(u16)
+    U32(u32)
+    U64(u64)
+}
+
+/// The shortest form that holds `n`.
+pub fn AnyUInt.from_u64(n: u64) -> AnyUInt {
+    if n < 24 { .MajorByte(n.to_u8()) }
+    else if n <= 0xff { .U8(n.to_u8()) }
+    else if n <= 0xffff { .U16(n.to_u16()) }
+    else if n <= 0xffff_ffff { .U32(n.to_u32()) }
+    else { .U64(n) }
+}
+
+pub fn AnyUInt.to_u64(x: AnyUInt) -> u64 {
+    match x {
+        .MajorByte(n) => n.to_u64()
+        .U8(n) => n.to_u64()
+        .U16(n) => n.to_u64()
+        .U32(n) => n.to_u64()
+        .U64(n) => n
+    }
+}
+
+/// Writes `head`, then the low `width` bytes of `n`, most significant first.
+priv fn wide(head: u8, n: u64, width: u64, mut e: cbor.Encoder) {
+    e.raw([head])
+    for i in 0..width { e.raw([(n >> (8 * (width - 1 - i))).to_u8()]) }
+}
+
+impl Cbor for AnyUInt {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            // A hand-built `MajorByte` over 23 would not be an integer: write it properly.
+            .MajorByte(n) => e.u64(n.to_u64())
+            .U8(n) => e.raw([0x18, n])
+            .U16(n) => wide(0x19, n.to_u64(), 2, mut e)
+            .U32(n) => wide(0x1a, n.to_u64(), 4, mut e)
+            .U64(n) => wide(0x1b, n, 8, mut e)
+        }
+    }
+    /// Pallas reads `18 05` as `MajorByte(5)`, which re-encodes as `05`; here it is `U8(5)`.
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        let n = d.u64(data)?
+        match data[start.at()] {
+            0x18 => .U8(n.to_u8())
+            0x19 => .U16(n.to_u16())
+            0x1a => .U32(n.to_u32())
+            0x1b => .U64(n)
+            _ => .MajorByte(n.to_u8())
+        }
+    }
+}
+
+/// `1 .. 2^64 - 1`. Decoding zero fails, as in the ledger (`decodePositiveCoin`); Pallas lets it by.
+@derive(Copy, Eq, Ord, Hash)
+pub struct PositiveCoin {
+    priv n: u64
+}
+
+/// `.None` for zero.
+pub fn PositiveCoin.of(n: u64) -> Option<PositiveCoin> { if n == 0 { .None } else { .Some(PositiveCoin { n }) } }
+pub fn PositiveCoin.to_u64(x: PositiveCoin) -> u64 { x.n }
+
+impl Show for PositiveCoin {
+    fn show(x: Self, mut s: str) { s.push_u64(x.n) }
+}
+
+impl Cbor for PositiveCoin {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x.n) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        let n = d.u64(data)?
+        if n == 0 { fail start.error("expected a positive coin, found 0") }
+        PositiveCoin { n }
+    }
+}
+
+/// An `i64` other than zero.
+@derive(Copy, Eq, Ord, Hash)
+pub struct NonZeroInt {
+    priv n: i64
+}
+
+/// `.None` for zero.
+pub fn NonZeroInt.of(n: i64) -> Option<NonZeroInt> { if n == 0 { .None } else { .Some(NonZeroInt { n }) } }
+pub fn NonZeroInt.to_i64(x: NonZeroInt) -> i64 { x.n }
+
+impl Show for NonZeroInt {
+    fn show(x: Self, mut s: str) { s.push_i64(x.n) }
+}
+
+impl Cbor for NonZeroInt {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.i64(x.n) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        let n = d.i64(data)?
+        if n == 0 { fail start.error("expected a non-zero integer") }
+        NonZeroInt { n }
+    }
+}
+
+/// A decoded value with the exact bytes it came from, so hashes survive odd encodings.
+/// `raw` is empty for a value built in memory. Both fields can be read anywhere, but change only
+/// through `set` and `edit`, which drop the stale bytes.
+@derive(Eq, Ord, Hash, Show)
+pub struct KeepRaw<T> {
+    priv inner: T
+    priv raw: Vec<u8>
+}
+
+/// A value with no original bytes: it encodes through `T`.
+pub fn KeepRaw.of<T>(move inner: T) -> KeepRaw<T> { KeepRaw { inner: move inner, raw: [] } }
+pub fn KeepRaw.into_inner<T>(move x: KeepRaw<T>) -> T { match move x { KeepRaw { inner, .. } => inner } }
+/// The original bytes; empty for a value built or changed in memory.
+pub fn KeepRaw.raw_cbor<T>(x: KeepRaw<T>) -> [u8] { x.raw.view_of() }
+pub fn KeepRaw.clear_raw<T>(mut x: KeepRaw<T>) { x.raw = [] }
+/// The bytes this value encodes to: the original ones, or a fresh encoding.
+pub fn KeepRaw.to_cbor<T: Cbor>(x: KeepRaw<T>) -> Vec<u8> { to_vec(x) }
+
+pub fn KeepRaw.set<T>(mut x: KeepRaw<T>, move inner: T) {
+    x.raw = []
+    x.inner = move inner
+}
+
+/// Changes the value in place: `k.edit { v => v.push(3) }`.
+pub fn KeepRaw.edit<T>(mut x: KeepRaw<T>, f: (mut T) -> () fails E) fails E {
+    x.raw = []
+    f(mut x.inner)?
+}
+
+impl<T: Cbor> Cbor for KeepRaw<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        if x.raw.is_empty() { T.encode(x.inner, mut e) } else { e.raw(x.raw) }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        let inner = T.decode(mut d, data)?
+        KeepRaw { inner: move inner, raw: std.slice.to_vec(d.since(start, data)) }
+    }
+}
+
+/// One CBOR item kept as its bytes, to be decoded later.
+@derive(Eq, Ord, Hash)
+pub struct AnyCbor {
+    pub raw: Vec<u8>
+}
+
+pub fn AnyCbor.of<T: Cbor>(x: T) -> AnyCbor { AnyCbor { raw: to_vec(x) } }
+pub fn AnyCbor.into_decode<T: Cbor>(x: AnyCbor) -> T fails { Error } { decode(x.raw)? }
+
+impl Show for AnyCbor {
+    fn show(x: Self, mut s: str) { s.push(std.enc.hex_str(x.raw)) }
+}
+
+impl Cbor for AnyCbor {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.raw(x.raw) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let start = d
+        d.skip(data)?
+        AnyCbor { raw: std.slice.to_vec(d.since(start, data)) }
+    }
+}
+
+/// An optional value that remembers whether its absence was `null` or `undefined`. The ledger
+/// accepts only `null` (`decodeNullMaybe`): use `Option<T>` for ledger fields.
+@derive(Eq, Ord, Hash, Show)
+pub enum Nullable<T> {
+    Some(T)
+    Null
+    Undefined
+}
+
+pub fn Nullable.into_option<T>(move x: Nullable<T>) -> Option<T> {
+    match move x { .Some(v) => .Some(v), .Null | .Undefined => .None }
+}
+
+pub fn Nullable.from_option<T>(move x: Option<T>) -> Nullable<T> {
+    match move x { .Some(v) => .Some(v), .None => .Null }
+}
+
+impl<T: Cbor> Cbor for Nullable<T> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Some(v) => T.encode(v, mut e)
+            .Null => e.null()
+            .Undefined => e.undefined()
+        }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        match d.peek(data)? {
+            .Null => { d.null(data)?; .Null }
+            .Undefined => { d.undefined(data)?; .Undefined }
+            _ => .Some(T.decode(mut d, data)?)
+        }
+    }
+}

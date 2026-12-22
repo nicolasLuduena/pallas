@@ -1,0 +1,341 @@
+namespace pallas.codec
+
+/// Decodes `s` as one whole `T` and checks that it encodes back to the same bytes.
+priv fn check_round_trip<T: Cbor>(s: str) -> T fails { Error } {
+    let x: T = decode_full(hex(s))?
+    let back = std.enc.hex_str(to_vec(x))
+    assert back == s
+    x
+}
+
+priv fn check_refused<T: Cbor>(samples: Vec<str>) {
+    for s in samples {
+        let r = try decode_full<T>(hex(s))
+        if r.is_ok() { let _ = dbg(s.clone()) }
+        assert r.is_err()
+    }
+}
+
+/// Every proper prefix of a whole item is refused.
+priv fn check_truncation<T: Cbor>(s: str) fails { Error } {
+    let data = hex(s)
+    let _whole: T = decode_full(data)?
+    for n in 0..data.len() { assert (try decode<T>(data.view_of()[..n])).is_err() }
+}
+
+test "key value pairs keep order, duplicates and length form" {
+    let m = check_round_trip<KeyValuePairs<u64, str>>("a3026162016161026163")?
+    assert m is .Def(_)
+    assert m.len() == 3 && m.pairs()[0].0 == 2
+    assert m.has_duplicates()
+    let last = m.get_view(2)
+    assert last is .Some(v) && v == "c"
+    assert m.get_view(9) is .None
+    let i = check_round_trip<KeyValuePairs<u64, u64>>("bf020101020309ff")?
+    assert i is .Indef(_)
+    assert !i.has_duplicates()
+    assert check_round_trip<KeyValuePairs<u64, u64>>("bfff")? != check_round_trip<KeyValuePairs<u64, u64>>("a0")?
+    assert to_vec(KeyValuePairs.from_vec<u64, u64>([(1, 2)])) == hex("a10102")
+    assert KeyValuePairs.into_vec(move i).len() == 3
+    check_refused<KeyValuePairs<u64, u64>>(["", "a1", "a101", "a2010203", "bf01ff", "bf0102", "80", "f6", "bbffffffffffffffff0102"])
+    check_truncation<KeyValuePairs<u64, KeyValuePairs<u64, u64>>>("a201bf0102ff02a10304")?
+}
+
+test "a non-empty map refuses an empty one" {
+    let m = check_round_trip<NonEmptyKeyValuePairs<u64, u64>>("bf0102ff")?
+    assert m.len() == 1 && m.pairs()[0].1 == 2
+    check_refused<NonEmptyKeyValuePairs<u64, u64>>(["a0", "bfff"])
+    assert NonEmptyKeyValuePairs.from_vec<u64, u64>([]) is .None
+    assert NonEmptyKeyValuePairs.from_vec<u64, u64>([(1, 2)]) is .Some(_)
+    assert NonEmptyKeyValuePairs.into_map(move m) is .Indef(_)
+}
+
+test "maybe indef array keeps its length form" {
+    assert check_round_trip<MaybeIndefArray<u64>>("820102")? is .Def(_)
+    let i = check_round_trip<MaybeIndefArray<MaybeIndefArray<u64>>>("9f809fff8101ff")?
+    assert i is .Indef(_)
+    assert i.len() == 3 && i.items()[1].is_empty()
+    assert check_round_trip<MaybeIndefArray<u64>>("9fff")?.is_empty()
+    check_refused<MaybeIndefArray<u64>>(["a0", "8201", "9f01", "9bffffffffffffffff", "40", "9f6161ff"])
+    check_truncation<MaybeIndefArray<MaybeIndefArray<u64>>>("9f809fff8101ff")?
+}
+
+/// One entry of a two-key property map.
+@derive(Eq, Show)
+priv enum Property {
+    Path(Bytes)
+    Magic(u64)
+}
+
+impl Cbor for Property {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Path(b) => encode_field(mut e, 1, b)
+            .Magic(n) => encode_field(mut e, 2, n)
+        }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let key = d.u64(data)?
+        match key {
+            1 => .Path(Cbor.decode(mut d, data)?)
+            2 => .Magic(d.u64(data)?)
+            _ => fail d.unknown_key(key)
+        }
+    }
+}
+
+test "order preserving properties keep the order of a map" {
+    let p = check_round_trip<OrderPreservingProperties<Property>>("a202070141aa")?
+    assert p.items[0] == .Magic(7) && p.items[1] == .Path(Bytes.of([0xaa]))
+    assert decode_full<OrderPreservingProperties<Property>>(hex("bf02070141aaff"))? == p
+    check_refused<OrderPreservingProperties<Property>>(["a20207", "a10307", "80", "bf0207", "bb00ffffffffffffff"])
+    check_truncation<OrderPreservingProperties<Property>>("bf02070141aaff")?
+}
+
+test "cbor wrap reads tag 24 around exactly one item" {
+    let w = check_round_trip<CborWrap<(Bytes, u32)>>("d818448241aa05")?
+    assert w.inner.1 == 5
+    // An indefinite outer string, whose chunks join to `1818`.
+    assert decode_full<CborWrap<u64>>(hex("d8185f41184118ff"))?.inner == 24
+    // Another tag, trailing inner bytes, a truncated item, no tag, not a byte string, no item.
+    check_refused<CborWrap<u64>>(["d8194105", "d818420505", "d8184118", "4105", "d81805", "d81840"])
+    check_truncation<CborWrap<(Bytes, u32)>>("d818448241aa05")?
+    assert CborWrap.into_inner(move w).1 == 5
+}
+
+test "tag wrap reads the tag its type names and no other" {
+    let t = check_round_trip<TagWrap<Bytes, Tag24>>("d81842aabb")?
+    assert t.inner == Bytes.of([0xaa, 0xbb])
+    let _set = check_round_trip<TagWrap<MaybeIndefArray<u64>, Tag258>>("d901029f0102ff")?
+    let _aux = check_round_trip<TagWrap<KeyValuePairs<u64, u64>, Tag259>>("d90103a10102")?
+    check_refused<TagWrap<Bytes, Tag24>>(["d81942aabb", "42aabb", "d818", "d81805"])
+    check_truncation<TagWrap<Bytes, Tag24>>("d81842aabb")?
+}
+
+test "empty map skips any one item" {
+    for s in ["a0", "a10102", "bf0102ff", "05"] {
+        let _x: EmptyMap = decode_full(hex(s))?
+    }
+    assert to_vec(EmptyMap {}) == hex("a0")
+    check_refused<EmptyMap>(["", "a101", "bf01"])
+}
+
+test "zero or one array" {
+    assert check_round_trip<ZeroOrOneArray<u64>>("80")?.inner is .None
+    assert check_round_trip<ZeroOrOneArray<u64>>("8107")?.inner == .Some(7)
+    check_refused<ZeroOrOneArray<u64>>(["820102", "9fff", "9f01ff", "81", "07", "9bffffffffffffffff"])
+}
+
+test "a set keeps its tag, length form and duplicates" {
+    for s in ["d9010283030103", "83030103", "9f030103ff", "d901029f030103ff"] {
+        let x = check_round_trip<Set<u64>>(s)?
+        assert x.items.len() == 3 && x.has_duplicates()
+        assert x == Set.from_vec([3, 1, 3])
+        let data = hex(s)
+        let d = Decoder.new(data)?
+        assert (try Set.decode_unique<u64>(mut d, data)).is_err()
+    }
+    // Pallas writes every set tagged and definite; so does a set built here.
+    assert to_vec(Set.from_vec<u64>([3, 1])) == hex("d90102820301")
+    let data = hex("820301")
+    let d = Decoder.new(data)?
+    assert Set.decode_unique<u64>(mut d, data)?.items == [3u64, 1u64]
+    assert Set.into_vec(Set.from_vec<u64>([4])) == [4u64]
+    check_refused<Set<u64>>(["d901038101", "d90102", "d90102a0", "d90102d901028101", "f6", "8201", "9bffffffffffffffff"])
+    check_truncation<Set<Set<u64>>>("d901029f8101d901028102ff")?
+}
+
+test "a non-empty set refuses an empty one" {
+    let s = check_round_trip<NonEmptySet<u64>>("d901028107")?
+    assert s.len() == 1 && s.items()[0] == 7
+    check_refused<NonEmptySet<u64>>(["80", "9fff", "d9010280", "d901029fff"])
+    assert NonEmptySet.from_vec<u64>([]) is .None
+    let twice = hex("820707")
+    assert decode<NonEmptySet<u64>>(twice)?.len() == 2
+    let d = Decoder.new(twice)?
+    assert (try NonEmptySet.decode_unique<u64>(mut d, twice)).is_err()
+    assert NonEmptySet.into_set(move s) == Set.from_vec([7])
+}
+
+test "any uint keeps its width" {
+    assert check_round_trip<AnyUInt>("05")? == .MajorByte(5)
+    assert check_round_trip<AnyUInt>("17")? == .MajorByte(23)
+    assert check_round_trip<AnyUInt>("1805")? == .U8(5)
+    assert check_round_trip<AnyUInt>("18ff")? == .U8(255)
+    assert check_round_trip<AnyUInt>("190001")? == .U16(1)
+    assert check_round_trip<AnyUInt>("1a00010203")? == .U32(0x10203)
+    assert check_round_trip<AnyUInt>("1b0102030405060708")? == .U64(0x0102030405060708)
+    for (n, s) in [(0u64, "00"), (23u64, "17"), (24u64, "1818"), (255u64, "18ff"), (256u64, "190100"), (65535u64, "19ffff"), (65536u64, "1a00010000"), (4294967296u64, "1b0000000100000000"), (std.u64.MAX, "1bffffffffffffffff")] {
+        assert to_vec(AnyUInt.from_u64(n)) == hex(s)
+        assert AnyUInt.from_u64(n).to_u64() == n
+    }
+    check_refused<AnyUInt>(["", "18", "19ff", "1affffff", "1bffffffffffffff", "20", "40", "1c", "1f", "fa00000000"])
+}
+
+test "positive coin and non-zero int refuse zero" {
+    assert check_round_trip<PositiveCoin>("1bffffffffffffffff")?.to_u64() == std.u64.MAX
+    check_refused<PositiveCoin>(["00", "1800", "20", "f6", ""])
+    assert PositiveCoin.of(0) is .None
+    assert check_round_trip<NonZeroInt>("1b7fffffffffffffff")?.to_i64() == std.i64.MAX
+    assert check_round_trip<NonZeroInt>("3b7fffffffffffffff")?.to_i64() == std.i64.MIN
+    assert check_round_trip<NonZeroInt>("20")?.to_i64() == -1
+    check_refused<NonZeroInt>(["00", "1800", "1b8000000000000000", "3b8000000000000000", "40", ""])
+    assert NonZeroInt.of(0) is .None
+}
+
+test "keep raw retains original" {
+    let raw = hex("9f0102ff")
+    let k = decode<KeepRaw<Vec<u32>>>(raw)?
+    assert k.inner == [1u32, 2u32]
+    assert k.raw_cbor() == raw.view_of()
+    // Only the item itself, not its neighbours.
+    let data = hex("83187b821901c8190315187b")
+    let (_, mid, _) = decode_full<(u16, KeepRaw<(u16, u16)>, u16)>(data)?
+    assert mid.raw_cbor() == hex("821901c8190315").view_of()
+    assert decode_full<(u16, u16)>(mid.raw_cbor())?.1 == 789
+}
+
+test "keep raw falls back to encode" {
+    assert to_vec(KeepRaw.of<Vec<u64>>([1, 2])) == hex("820102")
+}
+
+test "keep raw drops the original when changed" {
+    let k = decode<KeepRaw<Vec<u32>>>(hex("9f0102ff"))?
+    let copy = k.clone()
+    k.edit { v => v.push(3) }
+    assert k.inner == [1u32, 2u32, 3u32]
+    assert k.to_cbor() == hex("83010203")
+    copy.set([9])
+    assert copy.to_cbor() == hex("8109")
+}
+
+test "any cbor keeps one item for later" {
+    let data = hex("83187b821901c8190315187b")
+    let (_, any, _) = decode_full<(u16, AnyCbor, u16)>(data)?
+    assert any.into_decode<(u16, u16)>()?.0 == 456
+    assert to_vec(any) == hex("821901c8190315")
+    assert AnyCbor.of(7u64).raw == hex("07")
+    check_refused<AnyCbor>(["", "82", "8201", "9f01", "5f41", "1c"])
+}
+
+test "nullable tells null from undefined" {
+    assert check_round_trip<Nullable<u64>>("f6")? is .Null
+    assert check_round_trip<Nullable<u64>>("f7")? is .Undefined
+    assert check_round_trip<Nullable<u64>>("07")? == .Some(7)
+    assert Nullable.into_option(Nullable.from_option<u64>(.None)) is .None
+    check_refused<Nullable<u64>>(["f5", "40", ""])
+    // The ledger's `decodeNullMaybe`, and minicbor, take `null` only.
+    check_refused<Option<u64>>(["f7", "f5", ""])
+}
+
+test "bytes refuse text and other types" {
+    check_refused<Bytes>(["63616263", "7f6161626263ff", "03", "80", "5f6161ff", "5f5f4101ffff", "5f41", "5bffffffffffffffff"])
+}
+
+test "bytes decode from either length form" {
+    for (s, want) in [("43010203", "010203"), ("5f4201024103ff", "010203"), ("5f43010203ff", "010203"), ("5fff", "")] {
+        let b = decode_full<Bytes>(hex(s))?
+        assert b.to_hex() == want && "$b" == want
+        let same = Bytes.from_hex(want)?
+        assert b == same
+    }
+    check_truncation<Bytes>("5f4201024103ff")?
+    assert Bytes.of([1]) < Bytes.of([1, 0]) && Bytes.of([1, 9]) < Bytes.of([2])
+    assert (try Bytes.from_hex("abc")).is_err() && (try Bytes.from_hex("zz")).is_err()
+    assert to_vec(Bytes.of([1, 2, 3])) == hex("43010203")
+}
+
+test "text refuses bytes and other types" {
+    // The last one splits a character over two chunks; the one before ends mid-character.
+    check_refused<str>(["43616263", "5f4201024103ff", "03", "7f4161ff", "61ff", "7f61c361a9ff"])
+}
+
+test "length form readers join chunks and stop at the end" {
+    for s in ["63616263", "7f6161626263ff", "7f63616263ff"] { assert decode_full<str>(hex(s))? == "abc" }
+    let data = hex("5f4201024103ff00")
+    let d = Decoder.new(data)?
+    assert d.bytes(data)? == [1u8, 2u8, 3u8]
+    assert d.u8(data)? == 0
+}
+
+test "int covers the whole wire range and orders by value" {
+    let top = check_round_trip<Int>("1bffffffffffffffff")?
+    let bottom = check_round_trip<Int>("3bffffffffffffffff")?
+    assert "$top" == "18446744073709551615" && "$bottom" == "-18446744073709551616"
+    assert "${Int.from_i64(-1)}" == "-1" && "${Int.from_i64(0)}" == "0"
+    assert Int.from_i64(std.i64.MIN).to_i64() == .Some(std.i64.MIN)
+    assert Int.from_i64(std.i64.MAX).to_i64() == .Some(std.i64.MAX)
+    assert top.to_i64() is .None && bottom.to_i64() is .None
+    assert Int.from_u64(7).to_u64() == .Some(7) && Int.from_i64(-7).to_u64() is .None
+    let order = [bottom, Int.from_i64(-2), Int.from_i64(-1), Int.from_u64(0), Int.from_u64(1), top]
+    for i in 1..order.len() { assert order[i - 1] < order[i] }
+}
+
+test "narrow integers refuse what does not fit" {
+    assert decode_full<u8>(hex("1b00000000000000ff"))? == 255
+    assert decode_full<i64>(hex("3b7fffffffffffffff"))? == std.i64.MIN
+    check_refused<u8>(["190100", "20", "f6"])
+    check_refused<u16>(["1a00010000", "20"])
+    check_refused<u32>(["1b0000000100000000", "20"])
+    check_refused<u64>(["20", "1c", "1f"])
+    check_refused<i64>(["1b8000000000000000", "3b8000000000000000"])
+}
+
+test "tuples are definite arrays of their exact size" {
+    let t = check_round_trip<(u64, str, bool, Option<u64>)>("84016161f5f6")?
+    assert t.1 == "a" && t.3 is .None
+    let _pair = check_round_trip<(u64, u64)>("820102")?
+    let _triple = check_round_trip<(u64, u64, u64)>("83010203")?
+    check_refused<(u64, u64)>(["8101", "83010203", "9f0102ff", "8201", "a10102"])
+}
+
+/// Pallas `Voted`: a required field, then `T / nil`.
+@derive(Eq, Show)
+priv struct Voted {
+    vote: u8
+    anchor: Option<u8>
+}
+
+impl Cbor for Voted {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        Cbor.encode(x.vote, mut e)
+        Cbor.encode(x.anchor, mut e)
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        let a = ArrayFields.open(mut d, data)?
+        let vote: u8 = a.next(mut d, data)?
+        let anchor: Option<u8> = a.next_or_none(mut d, data)?
+        a.close(mut d, data)?
+        Voted { vote, anchor }
+    }
+}
+
+test "a nullable field is written whether or not it holds a value" {
+    assert check_round_trip<Voted>("8202f6")?.anchor is .None
+    assert check_round_trip<Voted>("820207")?.anchor == .Some(7)
+}
+
+test "a nullable field reads as none when the array ends before it" {
+    assert decode_full<Voted>(hex("8102"))?.anchor is .None
+    assert decode_full<Voted>(hex("9f02ff"))?.anchor is .None
+}
+
+/// Pallas `decode_by_one`: an array of one optional element, read by hand.
+priv fn read_one(data: [u8]) -> Option<u8> fails { Error } {
+    let d = Decoder.new(data)?
+    let a = ArrayFields.open(mut d, data)?
+    a.step(d, data)?
+    let got: Option<u8> = Cbor.decode(mut d, data)?
+    a.close(mut d, data)?
+    if d.at() != data.len() { fail d.error("stopped early") }
+    got
+}
+
+test "a step guards an element read by hand" {
+    assert read_one(hex("8107"))? == .Some(7) && read_one(hex("9f07ff"))? == .Some(7)
+    assert read_one(hex("81f6"))? is .None && read_one(hex("9ff6ff"))? is .None
+    for s in ["80", "9fff"] {
+        assert message(try read_one(hex(s))) == "array has no element left for a required field"
+    }
+}
