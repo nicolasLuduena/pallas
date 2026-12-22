@@ -1,0 +1,480 @@
+/// The multi-asset `value` type: a map from policy to a map from token to quantity. Both levels
+/// are persistent weight-balanced trees in the arena, so inserting one coin copies one path and
+/// leaves the original value intact, as in the Haskell node.
+namespace pallas.uplc
+
+/// One tree node. In the outer map `val` is a `Value` holding the inner map; in an inner map it is
+/// the quantity. The counters cover the whole subtree.
+@derive(Copy)
+priv struct MapNode {
+    key: Con
+    val: Con
+    left: u32
+    right: u32
+    size: u32
+    /// Coins below here.
+    coins: u32
+    /// Coins of the largest inner map.
+    widest: u32
+    /// Negative quantities.
+    negatives: u32
+}
+
+@derive(Copy)
+priv struct Counts { size: u32, coins: u32, widest: u32, negatives: u32 }
+
+/// Longest policy id or token name, in bytes.
+const MAX_KEY_LEN: u64 = 32
+/// Most policy ids `keepPolicies` and `dropPolicies` accept.
+const MAX_POLICY_IDS: u64 = 256
+/// Most coins `valueData` accepts.
+const MAX_VALUE_DATA_COINS: u64 = 40_000
+
+priv fn counts(a: Arena, at: u32) -> Counts {
+    if at == NIL { return Counts { size: 0, coins: 0, widest: 0, negatives: 0 } }
+    let n = a.maps[at.to_u64()]
+    Counts { size: n.size, coins: n.coins, widest: n.widest, negatives: n.negatives }
+}
+
+/// Number of coins in a value.
+priv fn value_coins(a: Arena, root: u32) -> u64 { counts(a, root).coins.to_u64() }
+
+/// Number of policies in a value.
+priv fn value_policies(a: Arena, root: u32) -> u64 { counts(a, root).size.to_u64() }
+
+/// Coins of the policy that has most.
+priv fn value_widest(a: Arena, root: u32) -> u64 { counts(a, root).widest.to_u64() }
+
+priv fn is_negative(a: Arena, q: Con) -> bool {
+    match q {
+        .Small(v) => v < 0
+        .Big(at) => a.ints[at.to_u64()].is_neg()
+        _ => false
+    }
+}
+
+priv fn map_node(mut a: Arena, key: Con, val: Con, left: u32, right: u32) -> u32 {
+    let l = counts(a, left)
+    let r = counts(a, right)
+    let own = if val is .Value(inner) {
+        let c = counts(a, inner)
+        Counts { size: 1, coins: c.size, widest: c.size, negatives: c.negatives }
+    } else {
+        Counts { size: 1, coins: 1, widest: 1, negatives: if is_negative(a, val) { 1 } else { 0 } }
+    }
+    let id = index(a.maps.len())
+    a.maps.push(MapNode {
+        key, val, left, right
+        size: l.size + own.size + r.size
+        coins: l.coins + own.coins + r.coins
+        widest: std.num.max(own.widest, std.num.max(l.widest, r.widest))
+        negatives: l.negatives + own.negatives + r.negatives
+    })
+    id
+}
+
+/// Rebuilds a node whose subtrees differ from balance by at most one insertion or deletion, with
+/// the parameters of Haskell's `Data.Map` (3, 2). The tree stays O(log n) deep, which is what
+/// bounds the recursion in this file.
+priv fn map_balance(mut a: Arena, key: Con, val: Con, left: u32, right: u32) -> u32 {
+    let l = counts(a, left).size.to_u64()
+    let r = counts(a, right).size.to_u64()
+    if l + r <= 1 { return map_node(mut a, key, val, left, right) }
+    if r > 3 * l {
+        let n = a.maps[right.to_u64()]
+        if counts(a, n.left).size.to_u64() < 2 * counts(a, n.right).size.to_u64() {
+            let low = map_node(mut a, key, val, left, n.left)
+            return map_node(mut a, n.key, n.val, low, n.right)
+        }
+        let m = a.maps[n.left.to_u64()]
+        let low = map_node(mut a, key, val, left, m.left)
+        let high = map_node(mut a, n.key, n.val, m.right, n.right)
+        return map_node(mut a, m.key, m.val, low, high)
+    }
+    if l > 3 * r {
+        let n = a.maps[left.to_u64()]
+        if counts(a, n.right).size.to_u64() < 2 * counts(a, n.left).size.to_u64() {
+            let high = map_node(mut a, key, val, n.right, right)
+            return map_node(mut a, n.key, n.val, n.left, high)
+        }
+        let m = a.maps[n.right.to_u64()]
+        let low = map_node(mut a, n.key, n.val, n.left, m.left)
+        let high = map_node(mut a, key, val, m.right, right)
+        return map_node(mut a, m.key, m.val, low, high)
+    }
+    map_node(mut a, key, val, left, right)
+}
+
+priv fn key_cmp(a: Arena, x: Con, y: Con) -> Ordering { a.view(x).cmp(a.view(y)) }
+
+priv fn map_get(a: Arena, root: u32, key: Con) -> Option<Con> {
+    let at = root
+    while at != NIL {
+        let n = a.maps[at.to_u64()]
+        match key_cmp(a, key, n.key) {
+            .Less => { at = n.left }
+            .Greater => { at = n.right }
+            .Equal => { return .Some(n.val) }
+        }
+    }
+    .None
+}
+
+priv fn map_insert(mut a: Arena, root: u32, key: Con, val: Con) -> u32 {
+    if root == NIL { return map_node(mut a, key, val, NIL, NIL) }
+    let n = a.maps[root.to_u64()]
+    match key_cmp(a, key, n.key) {
+        .Less => {
+            let left = map_insert(mut a, n.left, key, val)
+            map_balance(mut a, n.key, n.val, left, n.right)
+        }
+        .Greater => {
+            let right = map_insert(mut a, n.right, key, val)
+            map_balance(mut a, n.key, n.val, n.left, right)
+        }
+        .Equal => map_node(mut a, key, val, n.left, n.right)
+    }
+}
+
+/// The tree without `key`; the same root when it is absent.
+priv fn map_remove(mut a: Arena, root: u32, key: Con) -> u32 {
+    if root == NIL { return NIL }
+    let n = a.maps[root.to_u64()]
+    match key_cmp(a, key, n.key) {
+        .Less => {
+            let left = map_remove(mut a, n.left, key)
+            if left == n.left { root } else { map_balance(mut a, n.key, n.val, left, n.right) }
+        }
+        .Greater => {
+            let right = map_remove(mut a, n.right, key)
+            if right == n.right { root } else { map_balance(mut a, n.key, n.val, n.left, right) }
+        }
+        .Equal => {
+            if n.left == NIL { return n.right }
+            if n.right == NIL { return n.left }
+            // Pull the replacement from the larger side.
+            if counts(a, n.left).size > counts(a, n.right).size {
+                let at = n.left
+                while a.maps[at.to_u64()].right != NIL { at = a.maps[at.to_u64()].right }
+                let m = a.maps[at.to_u64()]
+                let left = map_remove(mut a, n.left, m.key)
+                map_balance(mut a, m.key, m.val, left, n.right)
+            } else {
+                let at = n.right
+                while a.maps[at.to_u64()].left != NIL { at = a.maps[at.to_u64()].left }
+                let m = a.maps[at.to_u64()]
+                let right = map_remove(mut a, n.right, m.key)
+                map_balance(mut a, m.key, m.val, n.left, right)
+            }
+        }
+    }
+}
+
+/// The entries in ascending key order.
+priv fn map_entries(a: Arena, root: u32) -> Vec<(Con, Con)> {
+    let out: Vec<(Con, Con)> = []
+    let path: Vec<u32> = []
+    let at = root
+    loop {
+        while at != NIL {
+            path.push(at)
+            at = a.maps[at.to_u64()].left
+        }
+        let next = (try path.pop()).ok()
+        if next is .Some(top) {
+            let n = a.maps[top.to_u64()]
+            out.push((n.key, n.val))
+            at = n.right
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// A balanced tree of `entries[from..to]`, which must be in strictly ascending key order.
+priv fn map_build(mut a: Arena, entries: Vec<(Con, Con)>, from: u64, to: u64) -> u32 {
+    if from >= to { return NIL }
+    let mid = from + (to - from) / 2
+    let left = map_build(mut a, entries, from, mid)
+    let right = map_build(mut a, entries, mid + 1, to)
+    map_node(mut a, entries[mid].0, entries[mid].1, left, right)
+}
+
+priv fn map_from_sorted(mut a: Arena, entries: Vec<(Con, Con)>) -> u32 {
+    map_build(mut a, entries, 0, entries.len())
+}
+
+/// Whether value `x` of `a` is value `y` of `b`; equal values may differ in tree shape.
+priv fn value_same(a: Arena, x: u32, b: Arena, y: u32) -> bool {
+    let p = map_entries(a, x)
+    let q = map_entries(b, y)
+    if p.len() != q.len() { return false }
+    for i in 0..p.len() {
+        if !a.view(p[i].0).eq(b.view(q[i].0)) { return false }
+        let same = match (p[i].1, q[i].1) {
+            // Inner maps hold quantities only, so this nests once.
+            (.Value(s), .Value(t)) => value_same(a, s, b, t)
+            (s, t) => con_same(a, s, b, t, false)
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// A quantity must fit a signed 128-bit integer.
+priv fn quantity_fits(v: std.bigint.BigInt) -> bool {
+    let bits = v.bit_len()
+    if bits < 128 { return true }
+    // Only -2^127 has 128 bits and still fits.
+    bits == 128 && v.is_neg() && std.bigint.BigInt.add(v, std.bigint.BigInt.one()).bit_len() < 128
+}
+
+priv fn con_quantity_fits(a: Arena, q: Con) -> bool {
+    match q {
+        .Small(_) => true
+        .Big(at) => quantity_fits(a.ints[at.to_u64()])
+        _ => false
+    }
+}
+
+/// Why a value builtin failed.
+priv struct ValueError { msg: str }
+
+priv fn value_insert(mut a: Arena, root: u32, policy: Con, token: Con, qty: Con) -> u32 fails { ValueError } {
+    if qty is .Small(v) && v == 0 { return value_delete(mut a, root, policy, token) }
+    if a.view(policy).len() > MAX_KEY_LEN { fail ValueError { msg: "insertCoin: invalid currency" } }
+    if a.view(token).len() > MAX_KEY_LEN { fail ValueError { msg: "insertCoin: invalid token" } }
+    if !con_quantity_fits(a, qty) { fail ValueError { msg: "insertCoin: quantity out of bounds" } }
+    let inner = if map_get(a, root, policy) is .Some(.Value(r)) { r } else { NIL }
+    let inner = map_insert(mut a, inner, token, qty)
+    map_insert(mut a, root, policy, .Value(inner))
+}
+
+priv fn value_delete(mut a: Arena, root: u32, policy: Con, token: Con) -> u32 {
+    let found = map_get(a, root, policy)
+    if found is .Some(.Value(inner)) {
+        let rest = map_remove(mut a, inner, token)
+        if rest == inner { return root }
+        if rest == NIL { return map_remove(mut a, root, policy) }
+        return map_insert(mut a, root, policy, .Value(rest))
+    }
+    root
+}
+
+priv fn value_lookup(a: Arena, root: u32, policy: Con, token: Con) -> Con {
+    let found = map_get(a, root, policy)
+    if found is .Some(.Value(inner)) { return map_get(a, inner, token) ?? .Small(0) }
+    .Small(0)
+}
+
+priv fn value_union(mut a: Arena, x: u32, y: u32) -> u32 fails { ValueError } {
+    if x == NIL { return y }
+    if y == NIL { return x }
+    let p = map_entries(a, x)
+    let q = map_entries(a, y)
+    let out: Vec<(Con, Con)> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < p.len() && j < q.len() {
+        match key_cmp(a, p[i].0, q[j].0) {
+            .Less => {
+                out.push(p[i])
+                i += 1
+            }
+            .Greater => {
+                out.push(q[j])
+                j += 1
+            }
+            .Equal => {
+                match (p[i].1, q[j].1) {
+                    (.Value(s), .Value(t)) => {
+                        // Inner maps hold quantities only, so this nests once.
+                        let inner = value_union(mut a, s, t)?
+                        if inner != NIL { out.push((p[i].0, .Value(inner))) }
+                    }
+                    (s, t) => {
+                        let sum = add_ints(mut a, s, t)
+                        if !con_quantity_fits(a, sum) {
+                            fail ValueError { msg: "unionValue: quantity out of bounds" }
+                        }
+                        if !(sum is .Small(v) && v == 0) { out.push((p[i].0, sum)) }
+                    }
+                }
+                i += 1
+                j += 1
+            }
+        }
+    }
+    while i < p.len() {
+        out.push(p[i])
+        i += 1
+    }
+    while j < q.len() {
+        out.push(q[j])
+        j += 1
+    }
+    map_from_sorted(mut a, out)
+}
+
+/// Whether `x` holds at least every quantity of `y`. Neither may hold a negative one.
+priv fn value_contains(a: Arena, x: u32, y: u32) -> bool fails { ValueError } {
+    if counts(a, x).negatives > 0 {
+        fail ValueError { msg: "valueContains: first value contains negative amounts" }
+    }
+    if counts(a, y).negatives > 0 {
+        fail ValueError { msg: "valueContains: second value contains negative amounts" }
+    }
+    if value_coins(a, x) < value_coins(a, y) { return false }
+    for policy in map_entries(a, y) {
+        if policy.1 is .Value(wanted) {
+            for coin in map_entries(a, wanted) {
+                let held = value_lookup(a, x, policy.0, coin.0)
+                if cmp_ints(a, held, coin.1) is .Less { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn value_scale(mut a: Arena, by: Con, root: u32) -> u32 fails { ValueError } {
+    if by is .Small(v) && v == 0 { return NIL }
+    let out: Vec<(Con, Con)> = []
+    for policy in map_entries(a, root) {
+        if policy.1 is .Value(inner) {
+            let coins: Vec<(Con, Con)> = []
+            for coin in map_entries(a, inner) {
+                let q = mul_ints(mut a, by, coin.1)
+                if !con_quantity_fits(a, q) { fail ValueError { msg: "scaleValue: quantity out of bounds" } }
+                coins.push((coin.0, q))
+            }
+            let scaled = map_from_sorted(mut a, coins)
+            out.push((policy.0, .Value(scaled)))
+        }
+    }
+    map_from_sorted(mut a, out)
+}
+
+/// `value` as `data`: a map of maps, in key order.
+priv fn value_to_data(mut a: Arena, root: u32) -> Con fails { ValueError } {
+    if value_coins(a, root) > MAX_VALUE_DATA_COINS {
+        fail ValueError { msg: "valueData: maximum input size (40000) exceeded" }
+    }
+    let policies: Vec<Con> = []
+    for policy in map_entries(a, root) {
+        if policy.1 is .Value(inner) {
+            let coins: Vec<Con> = []
+            for coin in map_entries(a, inner) {
+                coins.push(a.pair(TY_PAIR_DATA, to_data(coin.0), to_data(coin.1)))
+            }
+            let head = a.list_from(coins)
+            policies.push(a.pair(TY_PAIR_DATA, to_data(policy.0), .DataMap(head)))
+        }
+    }
+    let head = a.list_from(policies)
+    .DataMap(head)
+}
+
+/// Collects entries that must come in canonical form: keys at most 32 bytes and strictly
+/// ascending, no empty inner map, no zero or oversized quantity.
+priv struct ValueBuilder {
+    outer: Vec<(Con, Con)>
+    inner: Vec<(Con, Con)>
+}
+
+priv fn value_builder() -> ValueBuilder { ValueBuilder { outer: [], inner: [] } }
+
+priv fn check_key(a: Arena, before: Vec<(Con, Con)>, key: Con) fails { ValueError } {
+    if a.view(key).len() > MAX_KEY_LEN { fail ValueError { msg: "value key too long" } }
+    if before.len() > 0 && !(key_cmp(a, before[before.len() - 1].0, key) is .Less) {
+        fail ValueError { msg: "value keys not strictly ascending" }
+    }
+}
+
+/// Adds a coin to the policy being built.
+priv fn value_coin(a: Arena, mut b: ValueBuilder, token: Con, qty: Con) fails { ValueError } {
+    check_key(a, b.inner, token)?
+    if qty is .Small(v) && v == 0 { fail ValueError { msg: "zero quantity" } }
+    if !con_quantity_fits(a, qty) { fail ValueError { msg: "quantity out of bounds" } }
+    b.inner.push((token, qty))
+}
+
+/// Ends the policy whose coins were just added.
+priv fn value_policy(mut a: Arena, mut b: ValueBuilder, policy: Con) fails { ValueError } {
+    check_key(a, b.outer, policy)?
+    if b.inner.is_empty() { fail ValueError { msg: "empty inner map" } }
+    let inner = map_from_sorted(mut a, b.inner)
+    b.inner.clear()
+    b.outer.push((policy, .Value(inner)))
+}
+
+priv fn value_finish(mut a: Arena, b: ValueBuilder) -> Con {
+    let root = map_from_sorted(mut a, b.outer)
+    .Value(root)
+}
+
+priv fn value_from_data(mut a: Arena, d: Con) -> Con fails { ValueError } {
+    let .DataMap(outer) = d else { fail ValueError { msg: "unValueData: non-Map constructor" } }
+    let b = value_builder()
+    let p = outer
+    while p != NIL {
+        let cell = a.cell(p)
+        let .Pair { ty: _, at } = cell.val else { fail ValueError { msg: "unValueData: malformed map" } }
+        let policy = data_key(a.con(at))?
+        let .DataMap(inner) = a.con(at + 1) else { fail ValueError { msg: "unValueData: non-Map constructor" } }
+        let q = inner
+        while q != NIL {
+            let coin = a.cell(q)
+            let .Pair { ty: _, at: c } = coin.val else { fail ValueError { msg: "unValueData: malformed map" } }
+            let token = data_key(a.con(c))?
+            let qty = match a.con(c + 1) {
+                .DataSmall(v) => Con.Small(v)
+                .DataBig(i) => Con.Big(i)
+                _ => fail ValueError { msg: "unValueData: non-I constructor" }
+            }
+            value_coin(a, mut b, token, qty)?
+            q = coin.next
+        }
+        value_policy(mut a, mut b, policy)?
+        p = cell.next
+    }
+    value_finish(mut a, b)
+}
+
+priv fn data_key(d: Con) -> Con fails { ValueError } {
+    match d {
+        .DataBytes { from, len } => .Bytes { from, len }
+        _ => fail ValueError { msg: "unValueData: non-B constructor" }
+    }
+}
+
+/// The policies named in `ids` only. An id the value lacks is ignored.
+priv fn value_keep(mut a: Arena, ids: u32, root: u32) -> u32 fails { ValueError } {
+    if a.list_len(ids) > MAX_POLICY_IDS {
+        fail ValueError { msg: "keepPolicies: maximum number of policy ids (256) exceeded" }
+    }
+    let out = NIL
+    let p = ids
+    while p != NIL {
+        let cell = a.cell(p)
+        let found = map_get(a, root, cell.val)
+        if found is .Some(inner) { out = map_insert(mut a, out, cell.val, inner) }
+        p = cell.next
+    }
+    out
+}
+
+/// The value without the policies named in `ids`.
+priv fn value_drop(mut a: Arena, ids: u32, root: u32) -> u32 fails { ValueError } {
+    if a.list_len(ids) > MAX_POLICY_IDS {
+        fail ValueError { msg: "dropPolicies: maximum number of policy ids (256) exceeded" }
+    }
+    let out = root
+    let p = ids
+    while p != NIL {
+        let cell = a.cell(p)
+        out = map_remove(mut a, out, cell.val)
+        p = cell.next
+    }
+    out
+}

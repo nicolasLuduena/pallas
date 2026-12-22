@@ -1,0 +1,5 @@
+Package {
+    name: "pallas_uplc"
+    version: "0.1.0"
+    deps: []
+}

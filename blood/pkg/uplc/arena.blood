@@ -1,0 +1,368 @@
+/// Storage for everything a program touches: terms, constants and types live in flat tables and
+/// refer to each other by index. See the package README for why.
+namespace pallas.uplc
+
+/// A built-in type. Component types are ids in the same arena.
+@derive(Copy, Eq, Show)
+pub enum Ty {
+    Integer
+    ByteString
+    String
+    Unit
+    Bool
+    Data
+    Value
+    Bls12_381G1Element
+    Bls12_381G2Element
+    Bls12_381MlResult
+    List { elem: u32 }
+    Array { elem: u32 }
+    Pair { fst: u32, snd: u32 }
+}
+
+/// Interned, so equal types have equal ids. The links chain the types built from this one.
+priv struct TyNode {
+    ty: Ty
+    list_of: u32
+    array_of: u32
+    pairs: u32
+    next_pair: u32
+}
+
+pub const TY_INTEGER: u32 = 0
+pub const TY_BYTE_STRING: u32 = 1
+pub const TY_STRING: u32 = 2
+pub const TY_UNIT: u32 = 3
+pub const TY_BOOL: u32 = 4
+pub const TY_DATA: u32 = 5
+pub const TY_VALUE: u32 = 6
+pub const TY_G1: u32 = 7
+pub const TY_G2: u32 = 8
+pub const TY_ML_RESULT: u32 = 9
+pub const TY_LIST_DATA: u32 = 10
+pub const TY_PAIR_DATA: u32 = 11
+
+/// No node: the empty list, the empty map, an absent link.
+pub const NIL: u32 = 0xffff_ffff
+
+/// A constant, or a node of a `data` constant (the `Data*` forms). Copying one is O(1): payloads
+/// stay in the arena. An integer is `Small` exactly when it fits an `i64`.
+@derive(Copy, Show)
+pub enum Con {
+    Unit
+    Bool { b: bool }
+    Small { v: i64 }
+    Big { at: u32 }
+    Bytes { from: u64, len: u64 }
+    Str { from: u64, len: u64 }
+    /// `ty` is the element type, `head` a cell or `NIL`.
+    List { ty: u32, head: u32 }
+    /// Elements are `cons[from..from + len]`.
+    Array { ty: u32, from: u32, len: u32 }
+    /// `ty` is the pair type; the halves are `cons[at]` and `cons[at + 1]`.
+    Pair { ty: u32, at: u32 }
+    /// A multi-asset value: the root of a map, see `value.blood`.
+    Value { root: u32 }
+    G1 { at: u32 }
+    G2 { at: u32 }
+    MlResult { at: u32 }
+    /// `fields` is a list of data nodes.
+    DataConstr { tag: u64, fields: u32 }
+    /// A constructor whose tag, `ints[tag]`, does not fit a `u64`. Only text can produce one.
+    DataConstrBig { tag: u32, fields: u32 }
+    /// `head` is a list of `Pair` nodes of type `TY_PAIR_DATA`.
+    DataMap { head: u32 }
+    DataList { head: u32 }
+    DataSmall { v: i64 }
+    DataBig { at: u32 }
+    DataBytes { from: u64, len: u64 }
+}
+
+/// A list cell. `len` counts the elements from here on.
+@derive(Copy)
+pub struct Cell {
+    pub val: Con
+    pub next: u32
+    pub len: u32
+}
+
+/// A term. Variables are de Bruijn indices counted from 1; `0` marks a free variable.
+@derive(Copy, Show)
+pub enum Term {
+    Var { index: u64 }
+    Lambda { body: u32 }
+    Apply { function: u32, argument: u32 }
+    Force { body: u32 }
+    Delay { body: u32 }
+    /// `cons[con]`.
+    Constant { con: u32 }
+    Builtin { fun: Builtin }
+    Error
+    /// Fields are the terms `kids[from..from + len]`.
+    Constr { tag: u64, from: u32, len: u32 }
+    Case { scrutinee: u32, from: u32, len: u32 }
+}
+
+pub struct Arena {
+    pub terms: Vec<Term>
+    pub kids: Vec<u32>
+    pub cons: Vec<Con>
+    pub cells: Vec<Cell>
+    pub ints: Vec<std.bigint.BigInt>
+    pub bytes: std.bytes.Bytes
+    priv types: Vec<TyNode>
+    priv maps: Vec<MapNode>
+}
+
+pub fn Arena.new() -> Arena {
+    let a = Arena { terms: [], kids: [], cons: [], cells: [], ints: [], bytes: std.bytes.Bytes.new(), types: [], maps: [] }
+    let base: [Ty; 10] = [
+        .Integer, .ByteString, .String, .Unit, .Bool, .Data, .Value,
+        .Bls12_381G1Element, .Bls12_381G2Element, .Bls12_381MlResult
+    ]
+    for ty in base { let _ = push_ty(mut a, ty) }
+    let list = a.list_type(TY_DATA)
+    let pair = a.pair_type(TY_DATA, TY_DATA)
+    assert list == TY_LIST_DATA && pair == TY_PAIR_DATA
+    a
+}
+
+/// The next index of a table. Indices are 32 bits; a table that outgrew them traps here rather
+/// than alias an earlier entry (it would hold over 100 GiB by then).
+priv fn index(len: u64) -> u32 {
+    assert len < NIL.to_u64()
+    len.to_u32()
+}
+
+priv fn push_ty(mut a: Arena, ty: Ty) -> u32 {
+    let id = index(a.types.len())
+    a.types.push(TyNode { ty, list_of: NIL, array_of: NIL, pairs: NIL, next_pair: NIL })
+    id
+}
+
+pub fn Arena.ty(a: Arena, id: u32) -> Ty { a.types[id.to_u64()].ty }
+
+/// The type `list elem`.
+pub fn Arena.list_type(mut a: Arena, elem: u32) -> u32 {
+    let known = a.types[elem.to_u64()].list_of
+    if known != NIL { return known }
+    let id = push_ty(mut a, .List(elem))
+    a.types[elem.to_u64()].list_of = id
+    id
+}
+
+/// The type `array elem`.
+pub fn Arena.array_type(mut a: Arena, elem: u32) -> u32 {
+    let known = a.types[elem.to_u64()].array_of
+    if known != NIL { return known }
+    let id = push_ty(mut a, .Array(elem))
+    a.types[elem.to_u64()].array_of = id
+    id
+}
+
+/// The type `pair fst snd`.
+pub fn Arena.pair_type(mut a: Arena, fst: u32, snd: u32) -> u32 {
+    let at = a.types[fst.to_u64()].pairs
+    while at != NIL {
+        let node = a.types[at.to_u64()].ty
+        if node is .Pair { fst: _, snd: s } && s == snd { return at }
+        at = a.types[at.to_u64()].next_pair
+    }
+    let id = push_ty(mut a, .Pair { fst, snd })
+    a.types[id.to_u64()].next_pair = a.types[fst.to_u64()].pairs
+    a.types[fst.to_u64()].pairs = id
+    id
+}
+
+pub fn Arena.push_con(mut a: Arena, c: Con) -> u32 {
+    let id = index(a.cons.len())
+    a.cons.push(c)
+    id
+}
+
+pub fn Arena.con(a: Arena, at: u32) -> Con { a.cons[at.to_u64()] }
+
+pub fn Arena.cell(a: Arena, at: u32) -> Cell { a.cells[at.to_u64()] }
+
+/// Length of the list starting at `head`.
+pub fn Arena.list_len(a: Arena, head: u32) -> u64 {
+    if head == NIL { 0 } else { a.cells[head.to_u64()].len.to_u64() }
+}
+
+/// `val : next`, in O(1).
+pub fn Arena.cons_cell(mut a: Arena, val: Con, next: u32) -> u32 {
+    let len = index(a.list_len(next) + 1)
+    let id = index(a.cells.len())
+    a.cells.push(Cell { val, next, len })
+    id
+}
+
+/// The list of `items`, in order.
+pub fn Arena.list_from(mut a: Arena, items: [Con]) -> u32 {
+    let head = NIL
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        head = a.cons_cell(items[i], head)
+    }
+    head
+}
+
+pub fn Arena.pair(mut a: Arena, ty: u32, fst: Con, snd: Con) -> Con {
+    let at = a.push_con(fst)
+    let _ = a.push_con(snd)
+    .Pair { ty, at }
+}
+
+/// An integer constant, small when it can be.
+pub fn Arena.integer(mut a: Arena, move v: std.bigint.BigInt) -> Con {
+    if v.bit_len() < 64 { return .Small(v.to_i64_wrapping()) }
+    let small = try v.to_i64_checked()
+    if small is .Ok(s) { return .Small(s) }
+    let at = index(a.ints.len())
+    a.ints.push(move v)
+    .Big(at)
+}
+
+/// The value of a `Small`, `Big`, `DataSmall` or `DataBig`; traps on anything else.
+pub fn Arena.big_int(a: Arena, c: Con) -> std.bigint.BigInt {
+    match c {
+        .Small(v) => std.bigint.BigInt.from_i64(v)
+        .DataSmall(v) => std.bigint.BigInt.from_i64(v)
+        .Big(at) => a.ints[at.to_u64()].clone()
+        .DataBig(at) => a.ints[at.to_u64()].clone()
+        _ => {
+            assert false
+            std.bigint.BigInt.zero()
+        }
+    }
+}
+
+pub fn Arena.byte_string(mut a: Arena, b: [u8]) -> Con {
+    let from = a.bytes.len()
+    a.bytes.push_bytes(b)
+    .Bytes { from, len: b.len() }
+}
+
+/// A string constant holding `s`.
+pub fn Arena.string(mut a: Arena, s: str) -> Con {
+    let from = a.bytes.len()
+    a.bytes.push_str(s)
+    .Str { from, len: s.len() }
+}
+
+/// The payload of a `Bytes`, `Str` or `DataBytes`; empty for anything else.
+pub fn Arena.view(a: Arena, c: Con) -> [u8] {
+    match c {
+        .Bytes { from, len } => a.bytes.view_of()[from..from + len]
+        .Str { from, len } => a.bytes.view_of()[from..from + len]
+        .DataBytes { from, len } => a.bytes.view_of()[from..from + len]
+        _ => a.bytes.view_of()[0..0]
+    }
+}
+
+pub fn Arena.push_term(mut a: Arena, t: Term) -> u32 {
+    let id = index(a.terms.len())
+    a.terms.push(t)
+    id
+}
+
+pub fn Arena.term(a: Arena, id: u32) -> Term { a.terms[id.to_u64()] }
+
+pub fn Arena.kid(a: Arena, at: u32) -> u32 { a.kids[at.to_u64()] }
+
+/// Stores `ids` side by side and returns where they start.
+pub fn Arena.push_kids(mut a: Arena, ids: [u32]) -> u32 {
+    let from = index(a.kids.len() + ids.len()) - ids.len().to_u32()
+    for id in ids { a.kids.push(id) }
+    from
+}
+
+pub fn Arena.constant(mut a: Arena, c: Con) -> u32 {
+    let con = a.push_con(c)
+    a.push_term(.Constant(con))
+}
+
+/// Equality of two constants of one arena, without recursion.
+pub fn Arena.con_eq(a: Arena, x: Con, y: Con) -> bool { con_same(a, x, a, y, true) }
+
+/// Equality of `x` in `a` with `y` in `b`. `one` says the two arenas are the same one, so equal
+/// indices mean equal lists.
+priv fn con_same(a: Arena, x: Con, b: Arena, y: Con, one: bool) -> bool {
+    let todo: Vec<(Con, Con)> = [(x, y)]
+    while (try todo.pop()).ok() is .Some(pair) {
+        let same = match pair {
+            (.Unit, .Unit) => true
+            (.Bool(p), .Bool(q)) => p == q
+            (.Small(p), .Small(q)) => p == q
+            (.DataSmall(p), .DataSmall(q)) => p == q
+            (.Big(p), .Big(q)) => a.ints[p.to_u64()] == b.ints[q.to_u64()]
+            (.DataBig(p), .DataBig(q)) => a.ints[p.to_u64()] == b.ints[q.to_u64()]
+            (.Bytes { .. }, .Bytes { .. }) => a.view(pair.0).eq(b.view(pair.1))
+            (.Str { .. }, .Str { .. }) => a.view(pair.0).eq(b.view(pair.1))
+            (.DataBytes { .. }, .DataBytes { .. }) => a.view(pair.0).eq(b.view(pair.1))
+            (.List { ty: s, head: p }, .List { ty: t, head: q }) => {
+                ty_same(a, s, b, t) && queue_lists(a, p, b, q, one, mut todo)
+            }
+            (.DataList(p), .DataList(q)) => queue_lists(a, p, b, q, one, mut todo)
+            (.DataMap(p), .DataMap(q)) => queue_lists(a, p, b, q, one, mut todo)
+            (.DataConstr { tag: s, fields: p }, .DataConstr { tag: t, fields: q }) => {
+                s == t && queue_lists(a, p, b, q, one, mut todo)
+            }
+            (.DataConstrBig { tag: s, fields: p }, .DataConstrBig { tag: t, fields: q }) => {
+                a.ints[s.to_u64()] == b.ints[t.to_u64()] && queue_lists(a, p, b, q, one, mut todo)
+            }
+            (.Pair { ty: s, at: p }, .Pair { ty: t, at: q }) => {
+                todo.push((a.con(p + 1), b.con(q + 1)))
+                todo.push((a.con(p), b.con(q)))
+                ty_same(a, s, b, t)
+            }
+            (.Array { ty: s, from: p, len: m }, .Array { ty: t, from: q, len: n }) => {
+                if m == n {
+                    for i in 0..m { todo.push((a.con(p + i), b.con(q + i))) }
+                }
+                m == n && ty_same(a, s, b, t)
+            }
+            (.Value(p), .Value(q)) => value_same(a, p, b, q)
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// Queues the elements of two lists for comparison, or answers that their lengths differ.
+priv fn queue_lists(a: Arena, x: u32, b: Arena, y: u32, one: bool, mut todo: Vec<(Con, Con)>) -> bool {
+    if a.list_len(x) != b.list_len(y) { return false }
+    let p = x
+    let q = y
+    while p != NIL && !(one && p == q) {
+        let c = a.cell(p)
+        let d = b.cell(q)
+        todo.push((c.val, d.val))
+        p = c.next
+        q = d.next
+    }
+    true
+}
+
+/// Whether type `x` of `a` is type `y` of `b`. The first twelve ids mean the same everywhere.
+priv fn ty_same(a: Arena, x: u32, b: Arena, y: u32) -> bool {
+    let todo: Vec<(u32, u32)> = [(x, y)]
+    while (try todo.pop()).ok() is .Some(next) {
+        if next.0 <= TY_PAIR_DATA || next.1 <= TY_PAIR_DATA {
+            if next.0 != next.1 { return false }
+            continue
+        }
+        match (a.ty(next.0), b.ty(next.1)) {
+            (.List(p), .List(q)) => todo.push((p, q))
+            (.Array(p), .Array(q)) => todo.push((p, q))
+            (.Pair { fst: p, snd: q }, .Pair { fst: r, snd: s }) => {
+                todo.push((p, r))
+                todo.push((q, s))
+            }
+            _ => { return false }
+        }
+    }
+    true
+}

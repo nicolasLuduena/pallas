@@ -1,0 +1,130 @@
+/// Programs and the operations on terms that do not evaluate them.
+namespace pallas.uplc
+
+/// The Plutus Core language version a program declares.
+@derive(Copy, Eq, Ord, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+pub const VERSION_100: Version = Version { major: 1, minor: 0, patch: 0 }
+/// Adds `constr` and `case`.
+pub const VERSION_110: Version = Version { major: 1, minor: 1, patch: 0 }
+/// Adds `case` on `data`.
+pub const VERSION_120: Version = Version { major: 1, minor: 2, patch: 0 }
+
+/// A term with the arena that holds it. `term` is the root.
+pub struct Program {
+    pub version: Version
+    pub arena: Arena
+    pub term: u32
+}
+
+pub fn Program.new(version: Version, move arena: Arena, term: u32) -> Program {
+    Program { version, arena: move arena, term }
+}
+
+/// Applies the program to `argument`, a term of its own arena.
+pub fn Program.apply(mut p: Program, argument: u32) {
+    p.term = p.arena.push_term(.Apply { function: p.term, argument })
+}
+
+/// Applies the program to a constant.
+pub fn Program.apply_con(mut p: Program, c: Con) {
+    let argument = p.arena.constant(c)
+    p.apply(argument)
+}
+
+/// Where a scope check looks. Before protocol version 12 the ledger does not look inside
+/// `constr` and `case`.
+@derive(Copy, Eq, Show)
+pub enum ScopeMode { NoCaseConstr, Full }
+
+/// The first variable bound by no enclosing lambda, by its de Bruijn index.
+pub fn Program.free_variable(p: Program, mode: ScopeMode) -> Option<u64> {
+    let todo: Vec<(u32, u64)> = [(p.term, 0)]
+    while (try todo.pop()).ok() is .Some(next) {
+        let depth = next.1
+        match p.arena.term(next.0) {
+            .Var(index) => { if index == 0 || index > depth { return .Some(index) } }
+            .Lambda(body) => todo.push((body, depth + 1))
+            .Apply { function, argument } => {
+                todo.push((argument, depth))
+                todo.push((function, depth))
+            }
+            .Force(body) => todo.push((body, depth))
+            .Delay(body) => todo.push((body, depth))
+            .Constant(_) => {}
+            .Builtin(_) => {}
+            .Error => {}
+            .Constr { tag: _, from, len } => {
+                if mode is .Full { push_scoped_kids(p.arena, from, len, depth, mut todo) }
+            }
+            .Case { scrutinee, from, len } => {
+                if mode is .Full {
+                    push_scoped_kids(p.arena, from, len, depth, mut todo)
+                    todo.push((scrutinee, depth))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn push_scoped_kids(a: Arena, from: u32, len: u32, depth: u64, mut todo: Vec<(u32, u64)>) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        todo.push((a.kid(from + i), depth))
+    }
+}
+
+/// Whether two programs are the same up to the names of bound variables, which de Bruijn indices
+/// already erase. Versions must match too.
+pub fn Program.same_as(p: Program, q: Program) -> bool {
+    if p.version != q.version { return false }
+    let todo: Vec<(u32, u32)> = [(p.term, q.term)]
+    while (try todo.pop()).ok() is .Some(next) {
+        let same = match (p.arena.term(next.0), q.arena.term(next.1)) {
+            (.Var(i), .Var(j)) => i == j
+            (.Lambda(x), .Lambda(y)) => {
+                todo.push((x, y))
+                true
+            }
+            (.Force(x), .Force(y)) => {
+                todo.push((x, y))
+                true
+            }
+            (.Delay(x), .Delay(y)) => {
+                todo.push((x, y))
+                true
+            }
+            (.Apply { function: f, argument: x }, .Apply { function: g, argument: y }) => {
+                todo.push((x, y))
+                todo.push((f, g))
+                true
+            }
+            (.Constant(x), .Constant(y)) => con_same(p.arena, p.arena.con(x), q.arena, q.arena.con(y), false)
+            (.Builtin(f), .Builtin(g)) => f == g
+            (.Error, .Error) => true
+            (.Constr { tag: s, from: x, len: m }, .Constr { tag: t, from: y, len: n }) => {
+                s == t && pair_kids(p.arena, x, m, q.arena, y, n, mut todo)
+            }
+            (.Case { scrutinee: s, from: x, len: m }, .Case { scrutinee: t, from: y, len: n }) => {
+                todo.push((s, t))
+                pair_kids(p.arena, x, m, q.arena, y, n, mut todo)
+            }
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn pair_kids(a: Arena, x: u32, m: u32, b: Arena, y: u32, n: u32, mut todo: Vec<(u32, u32)>) -> bool {
+    if m != n { return false }
+    for i in 0..m { todo.push((a.kid(x + i), b.kid(y + i))) }
+    true
+}
