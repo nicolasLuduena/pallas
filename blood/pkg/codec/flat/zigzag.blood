@@ -1,0 +1,19 @@
+/// Signed numbers as unsigned ones with the sign in the lowest bit: 0, -1, 1, -2, ...
+namespace pallas.codec.flat
+
+@overflow(wrap)
+pub fn zigzag(i: i64) -> u64 { ((i << 1) ^ (i >> 63)).to_u64() }
+
+@overflow(wrap)
+pub fn unzigzag(u: u64) -> i64 { ((u >> 1) ^ (0 - (u & 1))).to_i64() }
+
+pub fn zigzag_big(i: std.bigint.BigInt) -> std.bigint.BigInt {
+    let double = i.add(i)
+    if i.is_neg() { double.bit_not() } else { double }
+}
+
+/// `u` must not be negative.
+pub fn unzigzag_big(u: std.bigint.BigInt) -> std.bigint.BigInt requires !u.is_neg() {
+    let half = u.shr(1)
+    if u.to_u64_wrapping() & 1 == 1 { half.bit_not() } else { half }
+}

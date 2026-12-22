@@ -1,0 +1,383 @@
+/// Expectations come from the Haskell library's own tests and docs (paths below are under
+/// `plutus-core/flat`) or from Rust Pallas (`vectors/flat.txt`), never from this encoder.
+namespace pallas.codec.flat
+
+priv fn big(s: str) -> std.bigint.BigInt fails { std.Malformed } { std.bigint.BigInt.parse(s)? }
+
+priv fn power(exponent: u64) -> std.bigint.BigInt { std.bigint.BigInt.one().shl(exponent) }
+
+priv fn repeat(byte: u8, n: u64, last: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(byte) }
+    for b in last { out.push(b) }
+    out
+}
+
+/// The whole of `data` as one unpadded integer, like `unflatRaw`.
+priv fn raw_integer(data: [u8]) -> std.bigint.BigInt fails { Error } {
+    let d = Decoder.new()
+    let x = d.integer(data)?
+    if d.remaining(data) != 0 { fail Error { at_bit: d.at_bit(), fault: .TrailingData } }
+    x
+}
+
+priv fn raw_natural(data: [u8]) -> std.bigint.BigInt fails { Error } {
+    let d = Decoder.new()
+    let x = d.natural(data)?
+    if d.remaining(data) != 0 { fail Error { at_bit: d.at_bit(), fault: .TrailingData } }
+    x
+}
+
+priv fn encoded_integer(x: std.bigint.BigInt) -> Vec<u8> {
+    let e = Encoder.new()
+    e.integer(x)
+    Encoder.finish(move e)
+}
+
+test "bool, byte and filler" {
+    // pallas-codec/tests/flat.rs
+    let e = Encoder.new()
+    e.bool(true)
+    assert Encoder.finish(move e) == b"\x81"
+    let f = Encoder.new()
+    f.bool(false)
+    assert Encoder.finish(move f) == b"\x01"
+    let g = Encoder.new()
+    g.u8(3)
+    assert Encoder.finish(move g) == b"\x03\x01"
+    let h = Encoder.new()
+    h.filler()
+    assert Encoder.finish(move h) == b"\x01\x01"
+
+    let d = Decoder.new()
+    assert d.bool(b"\x81")?
+    d.finish(b"\x81")?
+    let b = Decoder.new()
+    assert b.u8(b"\x03\x01")? == 3
+    b.finish(b"\x03\x01")?
+}
+
+test "documented integers" {
+    // src/PlutusCore/Flat/Instances/Base.hs, each without the closing filler.
+    assert encoded_integer(big("0")?) == b"\x00\x01"
+    assert encoded_integer(big("-1")?) == b"\x01\x01"
+    assert encoded_integer(big("1")?) == b"\x02\x01"
+    assert encoded_integer(big("-16")?) == b"\x1f\x01"
+    assert encoded_integer(big("16")?) == b"\x20\x01"
+    assert encoded_integer(power(120).neg()) == repeat(0xff, 17, b"\x03\x01")
+    assert encoded_integer(power(120)) == repeat(0x80, 17, b"\x04\x01")
+
+    let e = Encoder.new()
+    e.int(std.i64.MIN)
+    e.int(std.i64.MAX)
+    let want = repeat(0xff, 9, b"\x01\xfe")
+    want.append_copy(repeat(0xff, 8, b"\x01\x01"))
+    let got = Encoder.finish(move e)
+    assert got == want
+    let d = Decoder.new()
+    assert d.int(got)? == std.i64.MIN
+    assert d.int(got)? == std.i64.MAX
+    d.finish(got)?
+}
+
+test "documented byte strings and text" {
+    // src/PlutusCore/Flat/Instances/ByteString.hs and Text.hs
+    let e = Encoder.new()
+    e.bool(false)
+    e.bool(true)
+    e.bool(false)
+    e.bytes(b"\x0b\x16\x21")
+    e.bytes(b"")
+    e.utf8("¢¢¢")
+    let got = Encoder.finish(move e)
+    assert got == b"\x41\x03\x0b\x16\x21\x00\x01\x00\x01\x06\xc2\xa2\xc2\xa2\xc2\xa2\x00\x01"
+    let d = Decoder.new()
+    assert d.bits8(got, 3)? == 2
+    assert d.bytes(got)? == b"\x0b\x16\x21"
+    assert d.bytes(got)?.is_empty()
+    assert d.utf8(got)? == "¢¢¢"
+    d.finish(got)?
+}
+
+test "documented characters and lists" {
+    // test/Spec.hs: 'a', U+00E0, U+7ECF, U+10FFFF, then the string "abc" as a list of characters.
+    let data: Vec<u8> = b"\x61\xe0\x01\xcf\xfd\x01\xff\xff\x43"
+    let d = Decoder.new()
+    for c in [0x61u32, 0xe0, 0x7ecf, 0x10ffff] { assert d.char(data)? == c }
+    assert d.remaining(data) == 0
+
+    let e = Encoder.new()
+    e.list<u32, Error>([0x61u32, 0x62, 0x63]) { c, mut inner => inner.char(c)? }?
+    let got = Encoder.finish(move e)
+    assert got == b"\xb0\xd8\xac\x61"
+    let l = Decoder.new()
+    let back = l.list<u32, Error>(got) { mut inner => inner.char(got)? }?
+    assert back == [0x61u32, 0x62, 0x63]
+    l.finish(got)?
+}
+
+test "characters out of range" {
+    let over = Decoder.new()
+    assert (try over.char(b"\x80\x80\x44")) is .Err(Error { fault: .BadChar, .. })
+    let long = Decoder.new()
+    assert (try long.char(b"\x80\x80\x80\x00")) is .Err(Error { fault: .BadChar, .. })
+    let e = Encoder.new()
+    assert (try e.char(0x110000)) is .Err(Error { fault: .BadChar, .. })
+}
+
+test "integers around bit boundaries" {
+    // test/Test/LargeInteger.hs, boundaryTests
+    let one = std.bigint.BigInt.one()
+    for exponent in [0u64, 1, 5, 6, 7, 8, 12, 13, 14, 15, 31, 32, 33, 62, 63, 64, 127, 128, 129, 1023, 4095, 16383] {
+        let p = power(exponent)
+        for x in [p.sub(one), p.clone(), p.add(one), p.neg().sub(one), p.neg(), p.neg().add(one)] {
+            let data = encoded_integer(x)
+            let d = Decoder.new()
+            assert d.integer(data)? == x
+            d.finish(data)?
+        }
+    }
+}
+
+test "explicit long integers" {
+    // test/Test/LargeInteger.hs, explicitEncodingTests and explicitNaturalEncodingTest
+    let one = std.bigint.BigInt.one()
+    for groups in [1u64, 2, 3, 8, 9, 10, 18, 19, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1024, 4096] {
+        let magnitude = power(7 * (groups - 1))
+        assert raw_integer(repeat(0x80, groups - 1, b"\x02"))? == magnitude
+        assert raw_integer(repeat(0xff, groups - 1, b"\x01"))? == magnitude.neg()
+        assert raw_natural(repeat(0xff, groups - 1, b"\x01"))? == power(7 * (groups - 1) + 1).sub(one)
+    }
+}
+
+test "redundant zero groups" {
+    // test/Test/LargeInteger.hs, "accepted redundant high zero chunks"
+    assert raw_integer(b"\x80\x00")?.is_zero()
+    assert raw_integer(repeat(0x80, 4096, b"\x00"))?.is_zero()
+    assert raw_integer(repeat(0x80, 1023, b"\x82\x00"))? == power(7 * 1023)
+    // pallas-codec/src/flat/mod.rs
+    assert raw_natural(b"\x81\x80\x00")? == std.bigint.BigInt.one()
+}
+
+test "malformed long integers" {
+    // test/Test/LargeInteger.hs, "malformed long encodings"
+    assert (try raw_integer(b"")) is .Err(Error { fault: .EndOfBuffer, .. })
+    assert (try raw_integer(repeat(0x81, 4096, b""))) is .Err(Error { fault: .EndOfBuffer, .. })
+    assert (try raw_integer(repeat(0x80, 1023, b"\x02\x00"))) is .Err(Error { fault: .TrailingData, .. })
+}
+
+test "an endless integer stops at the limit" {
+    let d = Decoder.new()
+    let r = try d.natural(repeat(0xff, MAX_NATURAL_GROUPS + 1, b"\x01"))
+    assert r is .Err(Error { fault: .IntegerTooLong, at_bit: 0 })
+    let ok = Decoder.new()
+    assert ok.natural(repeat(0xff, MAX_NATURAL_GROUPS - 1, b"\x01"))?.bit_len() == 7 * (MAX_NATURAL_GROUPS - 1) + 1
+}
+
+test "words fit 64 bits or fail" {
+    // src/PlutusCore/Flat/Decoder/Strict.hs, lastStep
+    let max = repeat(0xff, 9, b"\x01")
+    let d = Decoder.new()
+    assert d.word(max)? == std.u64.MAX
+    let padded = Decoder.new()
+    assert padded.word(repeat(0x81, 1, repeat(0x80, 8, b"\x00")))? == 1
+    for tail in [2u8, 0x7f, 0x80, 0x81, 0xff] {
+        let over = Decoder.new()
+        assert (try over.word(repeat(0x80, 9, [tail, 0]))) is .Err(Error { fault: .IntegerOverflow, .. })
+    }
+}
+
+test "bits at every offset" {
+    let data: Vec<u8> = b"\xb7\xe1\x5a"
+    for at in 0u64..=24 {
+        for n in 0u64..=8 {
+            let d = Decoder.new()
+            for _ in 0..at { let _ = d.bool(data)? }
+            if at + n > 24 {
+                let before = d
+                assert (try d.bits8(data, n)) is .Err(Error { fault: .EndOfBuffer, .. })
+                assert d == before
+                continue
+            }
+            let one_by_one = d
+            let want: u8 = 0
+            for _ in 0..n { want = (want << 1) | (if one_by_one.bool(data)? { 1 } else { 0 }) }
+            assert d.bits8(data, n)? == want
+            assert d == one_by_one
+        }
+    }
+    let nine = Decoder.new()
+    assert (try nine.bits8(data, 9)) is .Err(Error { fault: .BadBitCount, .. })
+    let e = Encoder.new()
+    assert (try e.bits8(9, 0)) is .Err(Error { fault: .BadBitCount, .. })
+    assert (try e.bits8(4, 16)) is .Err(Error { fault: .BadBitCount, .. })
+    assert e.at_bit() == 0
+}
+
+test "byte string blocks" {
+    // Short blocks in the middle are legal; Note [Flat serialisation for strict and lazy bytestrings].
+    let d = Decoder.new()
+    assert d.bytes(b"\x01\x01\x0a\x02\x0b\x0c\x00")? == b"\x0a\x0b\x0c"
+    // A filler longer than a byte is legal, one that stops inside a byte is not.
+    let long = Decoder.new()
+    assert long.bytes(b"\x00\x00\x01\x01\x0a\x00")? == b"\x0a"
+    let short = Decoder.new()
+    assert (try short.bytes(b"\x02\x00")) is .Err(Error { fault: .NotByteAligned, at_bit: 7 })
+    let cut: [[u8]; 6] = [b"", b"\x00", b"\x01", b"\x01\x02\x0a", b"\x01\x01\x0a", b"\x01\xff"]
+    for data in cut {
+        let t = Decoder.new()
+        assert (try t.bytes(data)) is .Err(Error { fault: .EndOfBuffer, .. })
+    }
+    let bad = Decoder.new()
+    assert (try bad.utf8(b"\x01\x01\xff\x00")) is .Err(Error { fault: .BadUtf8, .. })
+}
+
+test "a value must end exactly at the end of the input" {
+    // src/PlutusCore/Flat/Decoder/Run.hs, strictDecoder; Rust Pallas ignores what follows.
+    let after = Decoder.new()
+    assert after.bool(b"\x81\x00")?
+    assert (try after.finish(b"\x81\x00")) is .Err(Error { fault: .TrailingData, .. })
+    let inside = Decoder.new()
+    assert (try inside.finish(b"\x02")) is .Err(Error { fault: .TrailingData, .. })
+    let missing = Decoder.new()
+    assert (try missing.finish(b"\x00")) is .Err(Error { fault: .EndOfBuffer, .. })
+}
+
+test "lists pass on the failure of an item" {
+    let d = Decoder.new()
+    let r = try d.list<u8, Error>(b"\xff") { mut inner => inner.u8(b"\xff")? }
+    assert r is .Err(Error { fault: .EndOfBuffer, .. })
+    let endless = Decoder.new()
+    let s = try endless.list<bool, Error>(b"\xff\xff") { _ => true }
+    assert s is .Err(Error { fault: .EndOfBuffer, at_bit: 16 })
+}
+
+test "zigzag alternates signs" {
+    // src/PlutusCore/Flat/Data/ZigZag.hs
+    let small = [0i64, -1, 1, -2, 2, -3, 3]
+    for i in 0u64..7 {
+        assert zigzag(small[i]) == i
+        assert unzigzag(i) == small[i]
+    }
+    assert zigzag(-256) == 511 && zigzag(256) == 512
+    assert zigzag(std.i64.MIN) == std.u64.MAX && unzigzag(std.u64.MAX) == std.i64.MIN
+    assert zigzag(std.i64.MAX) == std.u64.MAX - 1 && unzigzag(std.u64.MAX - 1) == std.i64.MAX
+}
+
+test "zigzag both ways and against big integers" (seed: u64) {
+    let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0x1234_5678)
+    for _ in 0..200 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let u = state >> (state % 64)
+        let i = unzigzag(u)
+        assert zigzag(i) == u
+        let wide = std.bigint.BigInt.from_i64(i)
+        assert zigzag_big(wide) == std.bigint.BigInt.from_u64(u)
+        assert unzigzag_big(std.bigint.BigInt.from_u64(u)) == wide
+    }
+}
+
+/// Runs the operations of one vector line through the encoder, and when `data` is given reads
+/// them back from it.
+priv fn check_ops(ops: str, want: [u8]) needs { std.test.Asserts } fails { Error, std.Malformed, std.Overflow } {
+    let e = Encoder.new()
+    let d = Decoder.new()
+    for op in ops.split(" ") {
+        let arg = op[1..].clone()
+        let kind = op.byte(0)
+        if kind == 't' || kind == 'f' {
+            e.bool(kind == 't')
+            assert d.bool(want)? == (kind == 't')
+        } else if kind == 'k' {
+            let parts = arg.split(":")
+            let n = std.num.parse_u64(parts[0])?
+            let v = std.num.parse_u64(parts[1])?.to_u8()
+            e.bits8(n, v)?
+            assert d.bits8(want, n)? == v
+        } else if kind == 'u' {
+            let v = std.num.parse_u64(arg)?.to_u8()
+            e.u8(v)
+            assert d.u8(want)? == v
+        } else if kind == 'w' {
+            let v = std.num.parse_u64(arg)?
+            e.word(v)
+            assert d.word(want)? == v
+        } else if kind == 'i' {
+            let v = std.num.parse_i64(arg)?
+            e.int(v)
+            assert d.int(want)? == v
+        } else if kind == 'n' {
+            let v = std.bigint.BigInt.parse_radix(arg, 16)?
+            e.integer(v)
+            assert d.integer(want)? == v
+        } else {
+            assert kind == 'y'
+            let v = std.enc.hex_decode_vec(arg)?
+            e.bytes(v)
+            assert d.bytes(want)? == v
+        }
+        assert e.at_bit() == d.at_bit()
+    }
+    d.finish(want)?
+    assert Encoder.finish(move e) == want
+}
+
+test "every value Rust Pallas encodes" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("pkg/codec/vectors/flat.txt")?.trim().split("\n")
+        assert lines.len() == 389
+        for line in lines {
+            let sides = line.split("|")
+            check_ops(sides[0], std.enc.hex_decode_vec(sides[1])?)?
+        }
+    }
+}
+
+test "no input makes a decoder trap" (seed: u64) {
+    let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0x1234_5678)
+    for _ in 0..300 {
+        let data: Vec<u8> = []
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        for i in 0..(state % 24) {
+            // Small bytes make short blocks and full ones long numbers.
+            let b = (state >> (i % 57)).to_u8()
+            data.push(if i % 3 == 0 { b & 3 } else { b | 128 })
+        }
+        for skip in 0u64..8 {
+            let d = Decoder.new()
+            let _ = try d.bits8(data, skip)
+            for kind in 0u64..9 {
+                let at = d
+                let failed = if kind == 0 {
+                    (try at.natural(data)).is_err()
+                } else if kind == 1 {
+                    (try at.integer(data)).is_err()
+                } else if kind == 2 {
+                    (try at.word(data)).is_err()
+                } else if kind == 3 {
+                    (try at.bytes(data)).is_err()
+                } else if kind == 4 {
+                    (try at.utf8(data)).is_err()
+                } else if kind == 5 {
+                    (try at.char(data)).is_err()
+                } else if kind == 6 {
+                    (try at.finish(data)).is_err()
+                } else if kind == 7 {
+                    (try at.list<u64, Error>(data) { mut inner => inner.word(data)? }).is_err()
+                } else {
+                    (try at.int(data)).is_err()
+                }
+                assert at.at_bit() <= data.len() * 8
+                assert failed || at.at_bit() > d.at_bit()
+            }
+        }
+    }
+    // A cursor handed a shorter slice than it was reading.
+    let d = Decoder.new()
+    let _ = d.word(b"\x80\x80\x01")?
+    assert (try d.u8(b"\x00")) is .Err(Error { fault: .EndOfBuffer, .. })
+}

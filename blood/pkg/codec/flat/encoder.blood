@@ -1,0 +1,126 @@
+namespace pallas.codec.flat
+
+/// Appends bits from the top of each byte down.
+pub struct Encoder {
+    priv out: Vec<u8>
+    /// Bits taken so far, at the top of `current`.
+    priv used: u64
+    priv current: u8
+}
+
+pub fn Encoder.new() -> Encoder { Encoder { out: [], used: 0, current: 0 } }
+
+/// Bits written so far.
+pub fn Encoder.at_bit(e: Encoder) -> u64 { e.out.len() * 8 + e.used }
+
+/// `value` is known to fit `n` bits, `1..=8`.
+priv fn put(mut e: Encoder, n: u64, value: u8) {
+    let window = (e.current.to_u64() << 8) | (value.to_u64() << (16 - n - e.used))
+    e.used += n
+    if e.used < 8 {
+        e.current = (window >> 8).to_u8()
+    } else {
+        e.out.push((window >> 8).to_u8())
+        e.current = window.to_u8()
+        e.used -= 8
+    }
+}
+
+/// The low `n` bits of `value`. Fails when `n` is over 8 or `value` does not fit, where the
+/// reference stops the program.
+pub fn Encoder.bits8(mut e: Encoder, n: u64, value: u8) fails { Error } {
+    if n > 8 || (value.to_u64() >> n) != 0 {
+        fail Error { at_bit: e.at_bit(), fault: .BadBitCount }
+    }
+    if n > 0 { put(mut e, n, value) }
+}
+
+pub fn Encoder.bool(mut e: Encoder, x: bool) { put(mut e, 1, if x { 1 } else { 0 }) }
+
+pub fn Encoder.u8(mut e: Encoder, x: u8) { put(mut e, 8, x) }
+
+pub fn Encoder.word(mut e: Encoder, x: u64) {
+    let rest = x
+    while rest > 127 {
+        e.u8((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    e.u8(rest.to_u8())
+}
+
+pub fn Encoder.int(mut e: Encoder, x: i64) { e.word(zigzag(x)) }
+
+/// Fails on a negative number.
+pub fn Encoder.natural(mut e: Encoder, x: std.bigint.BigInt) fails { Error } {
+    if x.is_neg() { fail Error { at_bit: e.at_bit(), fault: .NegativeNatural } }
+    put_natural(mut e, x)
+}
+
+priv fn put_natural(mut e: Encoder, x: std.bigint.BigInt) {
+    if x.bit_len() <= 64 {
+        e.word(x.to_u64_wrapping())
+        return
+    }
+    // One pass over the digits, from the least significant: shifting the whole number once per
+    // group is quadratic.
+    let hex = x.to_str_radix(16)
+    let left = hex.len()
+    let acc: u64 = 0
+    let bits: u64 = 0
+    while left > 0 {
+        left -= 1
+        acc |= (std.enc.hex_nibble(hex.byte(left)) ?? 0).to_u64() << bits
+        bits += 4
+        if bits >= 7 {
+            // More groups follow while a nonzero digit is still to come; the top one never is zero.
+            let more = left > 0 || (acc >> 7) != 0
+            e.u8((acc & 127).to_u8() | (if more { 128 } else { 0 }))
+            if !more { return }
+            acc >>= 7
+            bits -= 7
+        }
+    }
+    e.u8(acc.to_u8())
+}
+
+pub fn Encoder.integer(mut e: Encoder, x: std.bigint.BigInt) { put_natural(mut e, zigzag_big(x)) }
+
+/// Zero bits, then a one bit that ends the byte. A whole byte when already aligned.
+pub fn Encoder.filler(mut e: Encoder) { put(mut e, 8 - e.used, 1) }
+
+/// Filler, blocks of 255 bytes and a shorter last one, each after its length, then a zero byte.
+pub fn Encoder.bytes(mut e: Encoder, x: [u8]) {
+    e.filler()
+    let i: u64 = 0
+    while i < x.len() {
+        let n = std.num.min(x.len() - i, 255)
+        e.out.push(n.to_u8())
+        for b in x[i..i + n] { e.out.push(b) }
+        i += n
+    }
+    e.out.push(0)
+}
+
+pub fn Encoder.utf8(mut e: Encoder, x: str) { e.bytes(x) }
+
+/// Fails above 0x10ffff.
+pub fn Encoder.char(mut e: Encoder, x: u32) fails { Error } {
+    if x > 0x10ffff { fail Error { at_bit: e.at_bit(), fault: .BadChar } }
+    e.word(x.to_u64())
+}
+
+/// A one bit before each item and a zero bit after the last. Name the types, as in `Decoder.list`.
+pub fn Encoder.list<T, E>(mut e: Encoder, items: [T], item: (T, mut Encoder) -> () fails E) fails E {
+    for x in items {
+        e.bool(true)
+        item(x, mut e)?
+    }
+    e.bool(false)
+}
+
+/// Ends a top-level value with the filler and returns its bytes.
+pub fn Encoder.finish(move e: Encoder) -> Vec<u8> {
+    let last = e
+    last.filler()
+    last.out
+}

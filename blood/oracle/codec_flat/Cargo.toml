@@ -1,0 +1,12 @@
+# cargo run > ../../pkg/codec/vectors/flat.txt (set CARGO_TARGET_DIR to a folder outside the repository)
+[package]
+name = "codec-flat-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pallas-codec = { path = "../../../pallas-codec", features = ["num-bigint"] }
+num-bigint = "0.4"
+
+[workspace]

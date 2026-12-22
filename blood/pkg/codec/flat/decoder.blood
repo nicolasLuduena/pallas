@@ -1,0 +1,203 @@
+/// The Flat bit-level format, as Plutus scripts use it. The reference is the `flat` library
+/// vendored in Plutus (`plutus-core/flat/src/PlutusCore/Flat`), not Rust Pallas.
+namespace pallas.codec.flat
+
+/// Most 7-bit groups one arbitrary-precision number may take, 8 MiB of input. The reference has
+/// no limit; no transaction comes near this one, and below it `std.bigint.BigInt` cannot trap.
+pub const MAX_NATURAL_GROUPS: u64 = 8_388_608
+
+@derive(Eq, Show)
+pub enum Fault {
+    /// The value needs more bits than are left.
+    EndOfBuffer
+    /// A byte string started, or the input ended, inside a byte.
+    NotByteAligned
+    /// More than 8 bits asked of `bits8`, or a value too wide for the bits given to it.
+    BadBitCount
+    /// A fixed-width integer that does not fit its type.
+    IntegerOverflow
+    /// A number longer than `MAX_NATURAL_GROUPS`.
+    IntegerTooLong
+    /// A negative number where the format has only naturals.
+    NegativeNatural
+    BadUtf8
+    BadChar
+    /// Input left over after the final filler.
+    TrailingData
+    /// A failure of the type being decoded, such as an unknown tag.
+    Message(str)
+}
+
+/// What went wrong and the offset in bits where it did.
+@derive(Eq, Show)
+pub struct Error {
+    pub at_bit: u64
+    pub fault: Fault
+}
+
+/// Forward cursor over a slice, counted in bits from the top bit of its first byte. `Copy`: save
+/// it to look ahead. Every method takes the same `data`.
+@derive(Copy, Eq, Show)
+pub struct Decoder {
+    priv bit: u64
+}
+
+pub fn Decoder.new() -> Decoder { Decoder { bit: 0 } }
+
+pub fn Decoder.at_bit(d: Decoder) -> u64 { d.bit }
+
+/// Bits not yet read.
+pub fn Decoder.remaining(d: Decoder, data: [u8]) -> u64 {
+    (data.len() * 8).saturating_sub(d.bit)
+}
+
+/// An error at the cursor, for a type that cannot accept what it read.
+pub fn Decoder.error(d: Decoder, msg: str) -> Error {
+    Error { at_bit: d.bit, fault: .Message(msg.clone()) }
+}
+
+priv fn fault_at(d: Decoder, fault: Fault) -> Error {
+    Error { at_bit: d.bit, fault: fault.clone() }
+}
+
+/// The next `n` bits, up to 8, as the low bits of a byte.
+pub fn Decoder.bits8(mut d: Decoder, data: [u8], n: u64) -> u8 fails { Error } {
+    if n > 8 { fail fault_at(d, .BadBitCount) }
+    if n > d.remaining(data) { fail fault_at(d, .EndOfBuffer) }
+    if n == 0 { return 0 }
+    let i = d.bit / 8
+    let next: u64 = if i + 1 < data.len() { data[i + 1].to_u64() } else { 0 }
+    let window = (data[i].to_u64() << 8) | next
+    let value = ((window << (d.bit % 8)) & 0xffff) >> (16 - n)
+    d.bit += n
+    value.to_u8()
+}
+
+pub fn Decoder.bool(mut d: Decoder, data: [u8]) -> bool fails { Error } {
+    d.bits8(data, 1)? == 1
+}
+
+pub fn Decoder.u8(mut d: Decoder, data: [u8]) -> u8 fails { Error } {
+    d.bits8(data, 8)?
+}
+
+/// A `Word64`: at most ten 7-bit groups, least significant first. Like the reference, takes
+/// redundant zero groups inside those ten and refuses anything that does not fit 64 bits.
+pub fn Decoder.word(mut d: Decoder, data: [u8]) -> u64 fails { Error } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let from = d
+        let byte = d.u8(data)?
+        if shift == 63 && byte > 1 { fail fault_at(from, .IntegerOverflow) }
+        value |= (byte & 127).to_u64() << shift
+        if byte < 128 { return value }
+        shift += 7
+    }
+}
+
+/// An `Int64`, zigzag over `word`.
+pub fn Decoder.int(mut d: Decoder, data: [u8]) -> i64 fails { Error } {
+    unzigzag(d.word(data)?)
+}
+
+/// A `Natural` of any size.
+pub fn Decoder.natural(mut d: Decoder, data: [u8]) -> std.bigint.BigInt fails { Error } {
+    let from = d
+    // Whole bytes, least significant first.
+    let bytes: Vec<u8> = []
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let groups: u64 = 0
+    loop {
+        if groups == MAX_NATURAL_GROUPS { fail fault_at(from, .IntegerTooLong) }
+        let byte = d.u8(data)?
+        groups += 1
+        acc |= (byte & 127).to_u64() << bits
+        bits += 7
+        if byte < 128 { break }
+        // A word's worth of groups never touches the heap.
+        if bits > 56 {
+            while bits >= 8 {
+                bytes.push(acc.to_u8())
+                acc >>= 8
+                bits -= 8
+            }
+        }
+    }
+    if bytes.is_empty() { return std.bigint.BigInt.from_u64(acc) }
+    while bits > 0 {
+        bytes.push(acc.to_u8())
+        acc >>= 8
+        bits = bits.saturating_sub(8)
+    }
+    bytes.reverse()
+    // The only linear way into a `BigInt` that std offers.
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes), 16) catch {
+        std.Malformed { .. } => fail fault_at(from, .IntegerTooLong)
+    }
+}
+
+/// An `Integer` of any size, zigzag over `natural`.
+pub fn Decoder.integer(mut d: Decoder, data: [u8]) -> std.bigint.BigInt fails { Error } {
+    unzigzag_big(d.natural(data)?)
+}
+
+/// Zero bits up to and including the first one bit. Like the reference, does not insist that it
+/// ends on a byte boundary, nor that it is shorter than a byte.
+pub fn Decoder.filler(mut d: Decoder, data: [u8]) fails { Error } {
+    while !d.bool(data)? {}
+}
+
+/// Filler, then blocks of up to 255 bytes, each after its length, until an empty one. Block
+/// sizes need not be canonical.
+pub fn Decoder.bytes(mut d: Decoder, data: [u8]) -> Vec<u8> fails { Error } {
+    d.filler(data)?
+    if d.bit % 8 != 0 { fail fault_at(d, .NotByteAligned) }
+    let out: Vec<u8> = []
+    loop {
+        let n = d.u8(data)?.to_u64()
+        if n == 0 { return out }
+        if n * 8 > d.remaining(data) { fail fault_at(d, .EndOfBuffer) }
+        let i = d.bit / 8
+        for b in data[i..i + n] { out.push(b) }
+        d.bit += n * 8
+    }
+}
+
+/// A string as the byte string of its UTF-8.
+pub fn Decoder.utf8(mut d: Decoder, data: [u8]) -> str fails { Error } {
+    let from = d
+    let bytes = d.bytes(data)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail fault_at(from, .BadUtf8)
+    }
+}
+
+/// A Haskell `Char`: a code point in at most three groups. Surrogates pass, as in the reference.
+pub fn Decoder.char(mut d: Decoder, data: [u8]) -> u32 fails { Error } {
+    let from = d
+    let value: u32 = 0
+    for shift in [0u32, 7, 14] {
+        let byte = d.u8(data)?
+        value |= (byte & 127).to_u32() << shift
+        if byte < 128 {
+            if value > 0x10ffff { fail fault_at(from, .BadChar) }
+            return value
+        }
+    }
+    fail fault_at(from, .BadChar)
+}
+
+/// Items while a one bit precedes them. Name the types: `d.list<u8, Error>(data) { mut d => .. }`.
+pub fn Decoder.list<T, E>(mut d: Decoder, data: [u8], item: (mut Decoder) -> T fails E) -> Vec<T> fails { Error, E } {
+    let out: Vec<T> = []
+    while d.bool(data)? { out.push(item(mut d)?) }
+    out
+}
+
+/// Ends a top-level value: a filler that must stop exactly at the end of `data`.
+pub fn Decoder.finish(mut d: Decoder, data: [u8]) fails { Error } {
+    d.filler(data)?
+    if d.remaining(data) != 0 { fail fault_at(d, .TrailingData) }
+}
