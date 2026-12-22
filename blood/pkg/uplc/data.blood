@@ -1,0 +1,136 @@
+/// The CBOR form of `data`, as `encodeData` and `decodeData` of `PlutusCore.Data` have it. Nesting
+/// is unbounded in both directions, so neither recurses.
+namespace pallas.uplc
+
+@derive(Eq, Show)
+pub struct DataError {
+    pub at: u64
+    pub msg: str
+}
+
+/// Longest byte string that may appear in one piece.
+const CHUNK_LEN: u64 = 64
+
+/// Appends a CBOR head: major type and argument, in the shortest form.
+priv fn push_head(mut out: std.bytes.Bytes, major: u8, n: u64) {
+    let m = major << 5
+    if n < 24 {
+        out.push_byte(m | n.to_u8())
+    } else if n < 0x100 {
+        out.push_byte(m | 24)
+        out.push_byte(n.to_u8())
+    } else if n < 0x1_0000 {
+        out.push_byte(m | 25)
+        out.push_u16_be(n.to_u16())
+    } else if n < 0x1_0000_0000 {
+        out.push_byte(m | 26)
+        out.push_u32_be(n.to_u32())
+    } else {
+        out.push_byte(m | 27)
+        out.push_u64_be(n)
+    }
+}
+
+/// A byte string, in 64-byte pieces when it is longer than that.
+priv fn push_chunked(mut out: std.bytes.Bytes, b: [u8]) {
+    if b.len() <= CHUNK_LEN {
+        push_head(mut out, 2, b.len())
+        out.push_bytes(b)
+        return
+    }
+    out.push_byte(0x5f)
+    let at: u64 = 0
+    while at < b.len() {
+        let to = std.num.min(at + CHUNK_LEN, b.len())
+        push_head(mut out, 2, to - at)
+        out.push_bytes(b[at..to])
+        at = to
+    }
+    out.push_byte(0xff)
+}
+
+priv fn push_cbor_int(mut out: std.bytes.Bytes, v: std.bigint.BigInt) {
+    // A negative number is stored as `-1 - v`.
+    let n = if v.is_neg() { std.bigint.BigInt.sub(v.abs(), std.bigint.BigInt.one()) } else { v.clone() }
+    let word = try n.to_u64_checked()
+    if word is .Ok(w) {
+        push_head(mut out, if v.is_neg() { 1 } else { 0 }, w)
+    } else {
+        push_head(mut out, 6, if v.is_neg() { 3 } else { 2 })
+        push_chunked(mut out, magnitude_be(n))
+    }
+}
+
+/// The bytes `serialiseData` produces: definite lengths, shortest heads, constructors as tags.
+pub fn Arena.data_to_cbor(a: Arena, d: Con) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Nodes to write next, and lists to go on with. A list is resumed after its last element.
+    let node = d
+    let rests: Vec<u32> = []
+    // The second half of a map entry waits here while the first is written.
+    let seconds: Vec<Option<Con>> = []
+    loop {
+        let children = NIL
+        match node {
+            .DataConstr { tag, fields } => {
+                if tag < 7 {
+                    push_head(mut out, 6, 121 + tag)
+                } else if tag < 128 {
+                    push_head(mut out, 6, 1280 + tag - 7)
+                } else {
+                    push_head(mut out, 6, 102)
+                    push_head(mut out, 4, 2)
+                    push_head(mut out, 0, tag)
+                }
+                push_head(mut out, 4, a.list_len(fields))
+                children = fields
+            }
+            .DataConstrBig { tag, fields } => {
+                push_head(mut out, 6, 102)
+                push_head(mut out, 4, 2)
+                push_cbor_int(mut out, a.ints[tag.to_u64()])
+                push_head(mut out, 4, a.list_len(fields))
+                children = fields
+            }
+            .DataMap(head) => {
+                push_head(mut out, 5, a.list_len(head))
+                children = head
+            }
+            .DataList(head) => {
+                push_head(mut out, 4, a.list_len(head))
+                children = head
+            }
+            .DataBytes { .. } => push_chunked(mut out, a.view(node))
+            _ => push_cbor_int(mut out, a.big_int(node))
+        }
+        if children != NIL {
+            rests.push(children)
+            seconds.push(.None)
+        }
+        // Find the next node: a pending second half, or the next cell of the innermost list.
+        loop {
+            let n = rests.len()
+            if n == 0 { return std.bytes.Bytes.into_vec(move out) }
+            let waiting = seconds[n - 1]
+            if waiting is .Some(second) {
+                seconds[n - 1] = .None
+                node = second
+                break
+            }
+            let at = rests[n - 1]
+            if at == NIL {
+                rests.truncate(n - 1)
+                seconds.truncate(n - 1)
+                continue
+            }
+            let cell = a.cell(at)
+            rests[n - 1] = cell.next
+            node = cell.val
+            if node is .Pair { ty: _, at: p } {
+                seconds[n - 1] = .Some(a.con(p + 1))
+                node = a.con(p)
+            }
+            break
+        }
+    }
+}

@@ -1,0 +1,79 @@
+/// The Plutus conformance suite: every case of `plutus-conformance/test-cases/uplc/evaluation`,
+/// packed by `oracle/uplc/gen_conformance.py`, checked for its result and its cost.
+namespace pallas.uplc
+
+priv struct Case {
+    name: str
+    /// `ok`, `eval` or `parse`.
+    outcome: str
+    budget: ExBudget
+    text: str
+    expected: str
+    /// Absent for programs that only exist as text.
+    flat: Option<Vec<u8>>
+}
+
+priv fn load_cases() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let raw = std.sys.Fs.read("pkg/uplc/vectors/conformance.txt")?
+    let out: Vec<Case> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let eol = at
+        while raw[eol] != '\n' { eol += 1 }
+        let head = std.text.from_utf8_slice(raw[at..eol])?.split(" ")
+        assert head.len() == 8 && head[0] == "case"
+        let text_len = std.num.parse_u64(head[5])?
+        let expected_len = std.num.parse_u64(head[6])?
+        let flat_len = std.num.parse_i64(head[7])?
+        let from = eol + 1
+        let mid = from + text_len + 1
+        let tail = mid + expected_len + 1
+        let end = tail + (if flat_len < 0 { 0 } else { flat_len.to_u64() })
+        let flat: Option<Vec<u8>> = .None
+        if flat_len >= 0 { flat = .Some(std.enc.hex_decode_vec(std.text.from_utf8_slice(raw[tail..end])?)?) }
+        out.push(Case {
+            name: head[1].clone()
+            outcome: head[2].clone()
+            budget: ExBudget { cpu: std.num.parse_i64(head[3])?, mem: std.num.parse_i64(head[4])? }
+            text: std.text.from_utf8_slice(raw[from..from + text_len])?
+            expected: std.text.from_utf8_slice(raw[mid..mid + expected_len])?
+            flat: move flat
+        })
+        at = end + 1
+    }
+    out
+}
+
+/// What went wrong with a case, or an empty string. The suite is run the way the Haskell runner
+/// does: newest protocol version, cost model E, counting.
+priv fn judge(c: Case, move parsed: Option<Program>) -> str {
+    let .Some(p) = parsed else { return if c.outcome == "parse" { "" } else { "does not parse" } }
+    if c.outcome == "parse" { return "parses, but should not" }
+    let ctx = Context.with_shipped_costs(.V3, 12) catch { LanguageNotAvailable { .. } => return "no context" }
+    let e = p.eval(ctx, .Counting)
+    if c.outcome == "eval" { return if e.error.is_some() { "" } else { "succeeds, but should fail" } }
+    if e.error is .Some(why) { return "fails: ${std.text.show(why)}" }
+    let spent = e.spent
+    let expected = parse_program(c.expected) catch { ParseError { msg, .. } => return "expectation does not parse: $msg" }
+    let .Some(got) = e.into_program() else { return "no result" }
+    if !got.same_as(expected) { return "wrong result: ${got.to_text()}" }
+    if spent != c.budget {
+        return "wrong cost: ${std.text.show(spent)}, expected ${std.text.show(c.budget)}"
+    }
+    ""
+}
+
+test "conformance: text programs" {
+    provide { std.sys.Host } {
+        let cases = load_cases()?
+        assert cases.len() == 1102
+        let wrong: Vec<str> = []
+        for c in cases {
+            let fault = judge(c, (try parse_program(c.text)).ok())
+            if fault != "" { wrong.push("${c.name}: $fault") }
+        }
+        let report = std.text.join(wrong, "\n")
+        if wrong.len() > 0 { let _ = dbg("${wrong.len()} wrong\n$report") }
+        assert wrong.is_empty()
+    }
+}

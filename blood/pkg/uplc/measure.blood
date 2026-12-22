@@ -1,0 +1,95 @@
+/// Sizes of builtin arguments, as `ExMemoryUsage` counts them.
+namespace pallas.uplc
+
+/// A size as the cost functions take it.
+priv fn size_of_len(n: u64) -> i64 { if n > std.i64.MAX.to_u64() { std.i64.MAX } else { n.to_i64() } }
+
+/// 64-bit words of an integer; zero takes one.
+priv fn int_words(a: Arena, c: Con) -> i64 {
+    match c {
+        .Big(at) | .DataBig(at) => ((a.ints[at.to_u64()].bit_len() - 1) / 64 + 1).to_i64()
+        _ => 1
+    }
+}
+
+/// 64-bit words of a byte string; the empty one takes one.
+priv fn byte_words(n: u64) -> i64 { if n == 0 { 1 } else { size_of_len((n - 1) / 8 + 1) } }
+
+/// Characters of a string.
+priv fn char_count(s: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in s { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// `|v|`, at most `i64.MAX`.
+priv fn literal_size(a: Arena, v: Con) -> i64 {
+    match v {
+        .Small(n) => if n == std.i64.MIN { std.i64.MAX } else { n.abs() }
+        _ => std.i64.MAX
+    }
+}
+
+/// `v` bytes in 64-bit words, by the node's `(|v| - 1) div 8 + 1`: zero bytes take none.
+priv fn literal_words(a: Arena, v: Con) -> i64 {
+    let n = literal_size(a, v)
+    if n == 0 { return 0 }
+    // Past `i64` the exact quotient still matters.
+    if v is .Big(at) {
+        let words = std.bigint.BigInt.shr(std.bigint.BigInt.sub(a.ints[at.to_u64()].abs(), std.bigint.BigInt.one()), 3)
+        let small = try words.to_i64_checked()
+        return if small is .Ok(w) { add(w, 1) } else { std.i64.MAX }
+    }
+    (n - 1) / 8 + 1
+}
+
+/// Bits of `n`: 0 for 0, otherwise the integer logarithm plus one.
+priv fn depth_of(n: u64) -> i64 { 64 - n.leading_zeros().to_i64() }
+
+/// Walks a `data` value node by node, adding up its size. A value can share parts and be
+/// exponentially larger written out than it is in memory, so whoever walks it decides when to stop.
+priv struct DataWalk {
+    /// The rests of the lists being walked.
+    cells: Vec<u32>
+    /// Nodes seen but not measured.
+    nodes: Vec<Con>
+    nodes_seen: i64
+    /// Four per node, plus the words of its integer or bytes.
+    size: i64
+}
+
+priv fn data_walk(d: Con) -> DataWalk { DataWalk { cells: [], nodes: [d], nodes_seen: 0, size: 0 } }
+
+/// Measures one more node. `false` when none is left.
+priv fn walk_data(a: Arena, mut w: DataWalk) -> bool {
+    let next = (try w.nodes.pop()).ok()
+    let node: Con = .Unit
+    if next is .Some(n) {
+        node = n
+    } else {
+        let head = (try w.cells.pop()).ok()
+        let .Some(at) = head else { return false }
+        let cell = a.cell(at)
+        if cell.next != NIL { w.cells.push(cell.next) }
+        node = cell.val
+        if node is .Pair { ty: _, at: p } {
+            w.nodes.push(a.con(p + 1))
+            node = a.con(p)
+        }
+    }
+    w.nodes_seen = add(w.nodes_seen, 1)
+    let own: i64 = match node {
+        .DataConstr { tag: _, fields } | .DataConstrBig { tag: _, fields } => {
+            if fields != NIL { w.cells.push(fields) }
+            0
+        }
+        .DataMap(head) | .DataList(head) => {
+            if head != NIL { w.cells.push(head) }
+            0
+        }
+        .DataBytes { from: _, len } => byte_words(len)
+        _ => int_words(a, node)
+    }
+    w.size = add(w.size, add(4, own))
+    true
+}

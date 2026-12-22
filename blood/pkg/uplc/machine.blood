@@ -1,0 +1,382 @@
+/// The CEK machine. Values, environments and constructor fields live in append-only tables and
+/// refer to each other by index, and pending work is an explicit stack, so evaluation never
+/// recurses. See the package README.
+namespace pallas.uplc
+
+@derive(Eq, Show)
+pub enum MachineError {
+    /// The budget went below zero; `left` is what remained of it.
+    OutOfBudget { left: ExBudget }
+    ExplicitError
+    OpenTermEvaluated { index: u64 }
+    MissingCaseBranch { tag: u64 }
+    NonConstrScrutinized
+    /// `case` on a constant that this version or this number of branches does not allow.
+    CaseBuiltin { msg: str }
+    NonFunctionalApplication
+    NonPolymorphicInstantiation
+    BuiltinTermArgumentExpected
+    UnexpectedBuiltinTermArgument
+    /// An argument has the wrong type or does not fit the range the builtin takes.
+    Unlifting { fun: Builtin, msg: str }
+    /// The builtin ran and failed.
+    BuiltinFailure { fun: Builtin, msg: str }
+}
+
+/// A finished value. Copying one is O(1).
+@derive(Copy)
+priv enum Val {
+    Con { c: Con }
+    Lambda { body: u32, env: u32 }
+    Delay { body: u32, env: u32 }
+    /// `args` is a chain of the arguments so far, latest first.
+    Builtin { fun: Builtin, forces: u8, taken: u8, args: u32 }
+    /// Fields are `fields[from..from + len]`.
+    Constr { tag: u64, from: u64, len: u64 }
+}
+
+/// An environment: a value and the environment it extends. `jump` skips back over a stretch of
+/// them (Myers' skew-binary scheme), so a lookup takes O(log depth), as in the Haskell machine.
+@derive(Copy)
+priv struct Env {
+    val: Val
+    next: u32
+    jump: u32
+    /// Variables bound from here on.
+    depth: u32
+}
+
+@derive(Copy)
+priv struct Link {
+    val: Val
+    next: u32
+}
+
+/// Work waiting for a value.
+@derive(Copy)
+priv enum Frame {
+    /// The value is a function; evaluate its argument next.
+    ApplyTerm { env: u32, argument: u32 }
+    /// The value is the argument of `function`.
+    ApplyTo { function: Val }
+    /// The value is a function to apply to `fields[from..from + left]`, one by one.
+    ApplyFields { from: u64, left: u64 }
+    Force
+    /// The value is the next field of a constructor; `done` chains the earlier ones.
+    Constr { env: u32, tag: u64, next: u32, left: u32, done: u32 }
+    Cases { env: u32, from: u32, len: u32 }
+}
+
+@derive(Copy)
+priv enum State {
+    Compute { env: u32, term: u32 }
+    Return { val: Val }
+}
+
+/// Which constants `case` accepts.
+@derive(Copy, Eq)
+priv enum CaseMode { Unavailable, NoData, Full }
+
+/// How a run treats its costs.
+@derive(Copy, Eq, Show)
+pub enum Budget {
+    /// Stops when the limit is exceeded.
+    Restricting { limit: ExBudget }
+    /// Runs to the end, however long that takes, and reports the cost.
+    Counting
+}
+
+priv struct Machine {
+    arena: Arena
+    envs: Vec<Env>
+    fields: Vec<Val>
+    links: Vec<Link>
+    frames: Vec<Frame>
+    costs: CostModel
+    semantics: Semantics
+    cases: CaseMode
+    counting: bool
+    /// What is left, or what was spent when counting.
+    budget: ExBudget
+    /// Steps not yet paid for, by kind.
+    steps: [i64; 9]
+    unpaid: u64
+    logs: Vec<str>
+}
+
+/// Steps are paid for in batches of this many.
+const SLIPPAGE: u64 = 200
+
+const STEP_CONSTANT: u64 = 0
+const STEP_VAR: u64 = 1
+const STEP_LAMBDA: u64 = 2
+const STEP_APPLY: u64 = 3
+const STEP_DELAY: u64 = 4
+const STEP_FORCE: u64 = 5
+const STEP_BUILTIN: u64 = 6
+const STEP_CONSTR: u64 = 7
+const STEP_CASE: u64 = 8
+
+priv fn spend(mut m: Machine, cost: ExBudget) fails { MachineError } {
+    if m.counting {
+        m.budget = ExBudget { cpu: add(m.budget.cpu, cost.cpu), mem: add(m.budget.mem, cost.mem) }
+        return
+    }
+    m.budget = ExBudget { cpu: sub(m.budget.cpu, cost.cpu), mem: sub(m.budget.mem, cost.mem) }
+    if m.budget.cpu < 0 || m.budget.mem < 0 { fail .OutOfBudget(m.budget) }
+}
+
+priv fn step(mut m: Machine, kind: u64) fails { MachineError } {
+    m.steps[kind] += 1
+    m.unpaid += 1
+    if m.unpaid >= SLIPPAGE { pay_steps(mut m)? }
+}
+
+priv fn pay_steps(mut m: Machine) fails { MachineError } {
+    for kind in 0u64..9 {
+        let each = m.costs.step(kind)
+        let n = m.steps[kind]
+        m.steps[kind] = 0
+        spend(mut m, ExBudget { cpu: mul(each.cpu, n), mem: mul(each.mem, n) })?
+    }
+    m.unpaid = 0
+}
+
+priv fn env_depth(m: Machine, env: u32) -> u32 { if env == NIL { 0 } else { m.envs[env.to_u64()].depth } }
+
+/// `env` extended with `val`.
+priv fn bind_val(mut m: Machine, env: u32, val: Val) -> u32 {
+    let id = index(m.envs.len())
+    let depth = env_depth(m, env) + 1
+    // When the last two jumps cover equal stretches, jump over both.
+    let jump = env
+    if env != NIL {
+        let one = m.envs[env.to_u64()].jump
+        if one != NIL {
+            let two = m.envs[one.to_u64()].jump
+            let at = env_depth(m, env)
+            let mid = env_depth(m, one)
+            if at - mid == mid - env_depth(m, two) { jump = two }
+        }
+    }
+    m.envs.push(Env { val, next: env, jump, depth })
+    id
+}
+
+/// The environment node that variable `idx` (counted from 1) refers to.
+priv fn find_var(m: Machine, env: u32, idx: u64) -> Option<u32> {
+    let depth = env_depth(m, env).to_u64()
+    if idx == 0 || idx > depth { return .None }
+    let want = (depth - idx + 1).to_u32()
+    let at = env
+    while m.envs[at.to_u64()].depth != want {
+        let node = m.envs[at.to_u64()]
+        at = if env_depth(m, node.jump) >= want { node.jump } else { node.next }
+    }
+    .Some(at)
+}
+
+priv fn run_machine(mut m: Machine, root: u32) -> Val fails { MachineError } {
+    spend(mut m, m.costs.step(STARTUP))?
+    let state: State = .Compute { env: NIL, term: root }
+    loop {
+        match state {
+            .Compute { env, term } => { state = compute(mut m, env, m.arena.term(term))? }
+            .Return(val) => {
+                let top = (try m.frames.pop()).ok()
+                if top is .Some(frame) {
+                    state = resume(mut m, frame, val)?
+                } else {
+                    pay_steps(mut m)?
+                    return val
+                }
+            }
+        }
+    }
+}
+
+priv fn compute(mut m: Machine, env: u32, t: Term) -> State fails { MachineError } {
+    match t {
+        .Var(at) => {
+            step(mut m, STEP_VAR)?
+            let .Some(node) = find_var(m, env, at) else { fail .OpenTermEvaluated(at) }
+            .Return(m.envs[node.to_u64()].val)
+        }
+        .Lambda(body) => {
+            step(mut m, STEP_LAMBDA)?
+            .Return(.Lambda { body, env })
+        }
+        .Apply { function, argument } => {
+            step(mut m, STEP_APPLY)?
+            m.frames.push(.ApplyTerm { env, argument })
+            .Compute { env, term: function }
+        }
+        .Force(body) => {
+            step(mut m, STEP_FORCE)?
+            m.frames.push(.Force)
+            .Compute { env, term: body }
+        }
+        .Delay(body) => {
+            step(mut m, STEP_DELAY)?
+            .Return(.Delay { body, env })
+        }
+        .Constant(con) => {
+            step(mut m, STEP_CONSTANT)?
+            .Return(.Con(m.arena.con(con)))
+        }
+        .Builtin(fun) => {
+            step(mut m, STEP_BUILTIN)?
+            .Return(.Builtin { fun, forces: 0, taken: 0, args: NIL })
+        }
+        .Error => fail .ExplicitError
+        .Constr { tag, from, len } => {
+            step(mut m, STEP_CONSTR)?
+            if len == 0 { return .Return(.Constr { tag, from: 0, len: 0 }) }
+            m.frames.push(.Constr { env, tag, next: from + 1, left: len - 1, done: NIL })
+            .Compute { env, term: m.arena.kid(from) }
+        }
+        .Case { scrutinee, from, len } => {
+            step(mut m, STEP_CASE)?
+            m.frames.push(.Cases { env, from, len })
+            .Compute { env, term: scrutinee }
+        }
+    }
+}
+
+priv fn resume(mut m: Machine, frame: Frame, val: Val) -> State fails { MachineError } {
+    match frame {
+        .ApplyTerm { env, argument } => {
+            m.frames.push(.ApplyTo(val))
+            .Compute { env, term: argument }
+        }
+        .ApplyTo(function) => apply_val(mut m, function, val)?
+        .ApplyFields { from, left } => {
+            if left > 1 { m.frames.push(.ApplyFields { from: from + 1, left: left - 1 }) }
+            let argument = m.fields[from]
+            apply_val(mut m, val, argument)?
+        }
+        .Force => force_val(mut m, val)?
+        .Constr { env, tag, next, left, done } => {
+            let done = push_link(mut m, val, done)
+            if left > 0 {
+                m.frames.push(.Constr { env, tag, next: next + 1, left: left - 1, done })
+                return .Compute { env, term: m.arena.kid(next) }
+            }
+            let from = m.fields.len()
+            let p = done
+            while p != NIL {
+                m.fields.push(m.links[p.to_u64()].val)
+                p = m.links[p.to_u64()].next
+            }
+            // The chain has the last field first.
+            let len = m.fields.len() - from
+            for i in 0..len / 2 {
+                let other = m.fields[from + len - 1 - i]
+                m.fields[from + len - 1 - i] = m.fields[from + i]
+                m.fields[from + i] = other
+            }
+            .Return(.Constr { tag, from, len })
+        }
+        .Cases { env, from, len } => match val {
+            .Constr { tag, from: first, len: n } => {
+                if tag >= len.to_u64() { fail .MissingCaseBranch(tag) }
+                if n > 0 { m.frames.push(.ApplyFields { from: first, left: n }) }
+                .Compute { env, term: m.arena.kid(from + tag.to_u32()) }
+            }
+            .Con(c) => {
+                let branch = case_constant(mut m, c, len)?
+                .Compute { env, term: m.arena.kid(from + branch) }
+            }
+            _ => fail .NonConstrScrutinized
+        }
+    }
+}
+
+priv fn push_link(mut m: Machine, val: Val, next: u32) -> u32 {
+    let id = index(m.links.len())
+    m.links.push(Link { val, next })
+    id
+}
+
+/// Selects the branch for a constant out of `len`, and leaves the parts it is taken apart into on
+/// the stack as arguments of that branch. Follows `caseBuiltin` of `PlutusCore.Default.Universe`.
+priv fn case_constant(mut m: Machine, c: Con, len: u32) -> u32 fails { MachineError } {
+    if m.cases is .Unavailable {
+        fail .CaseBuiltin("`case` on values of built-in types is not available in this protocol version")
+    }
+    match c {
+        .Unit => { if len == 1 { return 0 } }
+        // One branch is enough as long as the scrutinee is `False`.
+        .Bool(b) => { if len == 2 || (len == 1 && !b) { return if b { 1 } else { 0 } } }
+        .Small(v) => { if v >= 0 && v < len.to_i64() { return v.to_u32() } }
+        .Big(_) => {}
+        .List { ty, head } => {
+            if len == 1 || len == 2 {
+                if head == NIL {
+                    if len == 2 { return 1 }
+                    fail .CaseBuiltin("expected a non-empty list")
+                }
+                let cell = m.arena.cell(head)
+                let from = m.fields.len()
+                m.fields.push(.Con(cell.val))
+                m.fields.push(.Con(.List { ty, head: cell.next }))
+                m.frames.push(.ApplyFields { from, left: 2 })
+                return 0
+            }
+        }
+        .Pair { ty: _, at } => {
+            if len == 1 {
+                let from = m.fields.len()
+                m.fields.push(.Con(m.arena.con(at)))
+                m.fields.push(.Con(m.arena.con(at + 1)))
+                m.frames.push(.ApplyFields { from, left: 2 })
+                return 0
+            }
+        }
+        .DataConstr { tag, fields } => {
+            if !(m.cases is .Full) { fail .CaseBuiltin("casing on data is not supported") }
+            if tag < len.to_u64() {
+                let from = m.fields.len()
+                m.fields.push(.Con(.List { ty: TY_DATA, head: fields }))
+                m.frames.push(.ApplyFields { from, left: 1 })
+                return tag.to_u32()
+            }
+        }
+        _ => fail .CaseBuiltin("casing on this type is not supported")
+    }
+    fail .CaseBuiltin("out of bounds for the given number of branches")
+}
+
+priv fn force_val(mut m: Machine, val: Val) -> State fails { MachineError } {
+    match val {
+        .Delay { body, env } => .Compute { env, term: body }
+        .Builtin { fun, forces, taken, args } => {
+            // Every builtin takes at least one argument after its last force.
+            if forces.to_u64() >= fun.force_count() { fail .BuiltinTermArgumentExpected }
+            .Return(.Builtin { fun, forces: forces + 1, taken, args })
+        }
+        _ => fail .NonPolymorphicInstantiation
+    }
+}
+
+priv fn apply_val(mut m: Machine, function: Val, argument: Val) -> State fails { MachineError } {
+    match function {
+        .Lambda { body, env } => .Compute { env: bind_val(mut m, env, argument), term: body }
+        .Builtin { fun, forces, taken, args } => {
+            if forces.to_u64() < fun.force_count() { fail .UnexpectedBuiltinTermArgument }
+            let chain = push_link(mut m, argument, args)
+            let n = taken + 1
+            if n.to_u64() < fun.arity() { return .Return(.Builtin { fun, forces, taken: n, args: chain }) }
+            let all: [Val; 6] = [argument; 6]
+            let i = n.to_u64()
+            let p = chain
+            while p != NIL {
+                i -= 1
+                all[i] = m.links[p.to_u64()].val
+                p = m.links[p.to_u64()].next
+            }
+            .Return(call_builtin(mut m, fun, all)?)
+        }
+        _ => fail .NonFunctionalApplication
+    }
+}

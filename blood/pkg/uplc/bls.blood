@@ -12,3 +12,7 @@ priv fn parse_g2(mut p: Parser, s: [u8]) -> Con fails { ParseError } {
 }
 
 priv fn print_point(_a: Arena, _c: Con, mut out: std.bytes.Bytes) { out.push_str("0x") }
+
+priv fn call_bls(mut _m: Machine, f: Builtin, _args: [Val; 6]) -> Val fails { MachineError } {
+    failed(f, "unsupported builtin")?
+}
