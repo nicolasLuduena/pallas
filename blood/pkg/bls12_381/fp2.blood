@@ -51,7 +51,8 @@ priv fn fp2_inverse(a: Fp2) -> Fp2 {
     fp2_scale(fp2_conjugate(a), fp_inverse(fp_mul2(a.c0, a.c0, a.c1, a.c1)))
 }
 
-/// A square root of `a`, if it has one.
+/// A square root of `a`, if it has one. For `a1 != 0`, `a` is a square of `Fp2` exactly when its
+/// norm `a0^2 + a1^2` is a square of `Fp`, so nothing is left to check once the norm has a root.
 ///
 /// For `a = a0 + a1 u` with `a1 != 0`, let `n = sqrt(a0^2 + a1^2)` and `d = (a0 + n) / 2`. With
 /// `t = d^((p - 3) / 4)`, a square `d` has `d t^2 = 1` and the root `d t + (a1 t / 2) u`. Otherwise
@@ -68,12 +69,11 @@ priv fn fp2_sqrt(a: Fp2) -> Option<Fp2> {
     let t = fp_pow(d, P_MINUS_3_OVER_4)
     let dt = fp_mul(d, t)
     let half = fp_mul(fp_mul(a.c1, t), FP_HALF)
-    let root = if fp_mul(dt, t) == FP_ONE {
-        Fp2 { c0: dt, c1: half }
+    if fp_mul(dt, t) == FP_ONE {
+        .Some(Fp2 { c0: dt, c1: half })
     } else {
-        Fp2 { c0: half, c1: fp_neg(dt) }
+        .Some(Fp2 { c0: half, c1: fp_neg(dt) })
     }
-    if fp2_square(root) == a { .Some(root) } else { .None }
 }
 
 /// RFC 9380's `sgn0` for a quadratic extension: the parity of `c0`, or of `c1` when `c0` is zero.
