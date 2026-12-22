@@ -53,9 +53,12 @@ priv const EPOCH_208: str = "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9
 /// Mainnet epoch 259, the one that mixed in extra entropy. From Pallas' nonce tests.
 priv const EPOCH_259: str = "0022cfa563a5328c4fb5c8017121329e964c26ade5d167b1bd9b2ec967772b60"
 
+/// Mainnet epoch 235. From gouroboros' tests, for this same block.
+priv const EPOCH_235: str = "829749cb2701843214ae3aee67ae12ec9bdb3502e060ac0b75275d0f52af349c"
+
 test "mainnet TPraos headers verify with two seeds" {
     provide { std.sys.Host } {
-        for (name, epoch_nonce) in [("alonzo10", EPOCH_208), ("alonzo15", EPOCH_208), ("alonzo17", EPOCH_259)] {
+        for (name, epoch_nonce) in [("alonzo10", EPOCH_208), ("alonzo15", EPOCH_208), ("alonzo16", EPOCH_235), ("alonzo17", EPOCH_259)] {
             let block = std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/$name.block")?.trim())?
             let d = pallas.codec.Decoder.new(block)?
             let .Some(h) = read_block(mut d, block)? else {
@@ -79,18 +82,22 @@ test "mainnet TPraos headers verify with two seeds" {
     }
 }
 
-/// Preprod blocks 2667636 to 2667639, across an epoch boundary. Headers and nonces are Amaru's test
-/// data, see README.md.
-priv const PREPROD: [(str, str); 4] = [
+/// Real headers and the epoch nonce of each: see README.md for where they come from. The first four
+/// are preprod blocks 2667636 to 2667639, across an epoch boundary. Then mainnet: Babbage at
+/// protocol version 8, and Conway twice.
+priv const PRAOS: [(str, str); 7] = [
     ("preprod_70070331", "a7c4477e9fcfd519bf7dcba0d4ffe35a399125534bc8c60fa89ff6b50a060a7a"),
     ("preprod_70070379", "a7c4477e9fcfd519bf7dcba0d4ffe35a399125534bc8c60fa89ff6b50a060a7a"),
     ("preprod_70070426", "b2853ec951e7ed91b674a47c8276189f414e22b19d61d9da0ac7490801e4bf0d"),
     ("preprod_70070464", "b2853ec951e7ed91b674a47c8276189f414e22b19d61d9da0ac7490801e4bf0d"),
+    ("mainnet_129124527", "95d9b8cbdcde43708d2cf6d1b82e3e7455a6c7a1cc68096905d4d06a48a99159"),
+    ("mainnet_135551406", "4ef95a10f639d0cf16bb963c3a580d4bf2a95b6ae7848702665884843e3c661d"),
+    ("mainnet_135747596", "4ef95a10f639d0cf16bb963c3a580d4bf2a95b6ae7848702665884843e3c661d"),
 ]
 
-test "preprod Praos headers verify with one seed" {
+test "preprod and mainnet Praos headers verify with one seed" {
     provide { std.sys.Host } {
-        for (name, epoch_nonce) in PREPROD {
+        for (name, epoch_nonce) in PRAOS {
             let raw = std.sys.Fs.read("pkg/vrf/vectors/headers/$name.cbor")?
             let d = pallas.codec.Decoder.new(raw)?
             let h = read_header(mut d, raw, true)?
@@ -187,7 +194,7 @@ test "Praos tags the output for each use" {
     assert pallas.crypto.Hasher256.hash(out.praos_nonce_value().bytes).to_hex() == "faeb31491786dc731f07f0b2f971287e78186ccad96234a632789b1bd07122a1"
 }
 
-/// The evolving nonce the node had after each block of `PREPROD`, from Amaru's `store.rs`.
+/// The evolving nonce the node had after the first four blocks of `PRAOS`, from Amaru's `store.rs`.
 test "preprod headers evolve the nonce as the node did" {
     let evolving = [
         "9b945f3c45b140f796f0d2ec81c48b50730044bf75eb7208c85f6195f68e9b8c",
@@ -197,7 +204,7 @@ test "preprod headers evolve the nonce as the node did" {
     ]
     provide { std.sys.Host } {
         for i in 1..4 {
-            let raw = std.sys.Fs.read("pkg/vrf/vectors/headers/${PREPROD[i].0}.cbor")?
+            let raw = std.sys.Fs.read("pkg/vrf/vectors/headers/${PRAOS[i].0}.cbor")?
             let d = pallas.codec.Decoder.new(raw)?
             let h = read_header(mut d, raw, true)?
             let out = Proof03.from_slice(h.results[0].1)?.to_output()?

@@ -27,15 +27,18 @@ Sources, cardano-ledger 03f4706: `Cardano/Protocol/Crypto.hs:48` (one `VRF Stand
 `Praos/VRF.hs:64-121`. ouroboros-consensus d4cf4c9: `Shelley/HFEras.hs:48-60` (protocol of each era);
 `Protocol/PolyPraos.hs:976` (`doValidateVRFSignature`).
 
-Two more differences header validation must know, outside this package: under TPraos the slots of the
-overlay schedule (while d > 0) skip the leader check but not the proofs; and Praos refuses a certificate
-counter more than one above the last seen, which TPraos allows (`OCert.hs`, `PolyPraos.hs:1058`).
+Outside this package but tied to it: under TPraos the slots of the overlay schedule (while d > 0) skip the leader check
+but not the proofs (`Overlay.hs`). For counters and the nonce window see H-51 and H-53 in `HISTORY.md`.
 
-Confirmed on real headers with their epoch nonce: mainnet Shelley slots 4563840 and 4691580 (epoch 208, whose
-nonce is the Shelley genesis hash), mainnet Mary slot 26681693 (epoch 259, the one with extra entropy), and four
-preprod Conway headers across an epoch boundary. For Allegra, Alonzo, Babbage and Dijkstra no nonce was at hand:
-there only the declared output was checked against its proof (all 63 blocks of `test_data`, and 1782 Babbage
-blocks of its chunks).
+Confirmed on real headers with their epoch nonce:
+
+- TPraos: mainnet Shelley slots 4563840 and 4691580 (epoch 208, whose nonce is the Shelley genesis hash) and
+  16233605 (epoch 235), and Mary slot 26681693 (epoch 259, the one with extra entropy).
+- Praos: mainnet Babbage slot 129124527, Conway slots 135551406 and 135747596, and four preprod Conway headers
+  across an epoch boundary.
+
+For Allegra, Alonzo and Dijkstra no nonce was at hand: there only the declared output was checked against its proof, as
+on all 63 blocks of `test_data` and the 1782 Babbage blocks of its chunks.
 
 ## Where the node's C code is not the draft
 
@@ -50,7 +53,7 @@ This package accepts exactly what cardano-base f871acf does. Against draft-03 th
    can make a proof with such a Gamma for a key that is not of small order.
 4. Small-order keys are always refused, a check the drafts leave to the application.
 
-### The libsodium fork before 2023
+### Historical behaviour: the libsodium fork before 2023
 
 cardano-node told builders to use libsodium fork 66f017f1 up to 1.35.7 and dbb48cc from 8.0.0 (`install.md` at each tag).
 The first is Algorand's code, and it differs on points 1 and 2: it subtracts as the draft says, and reduces s mod L instead of
@@ -70,5 +73,6 @@ made on purpose, by a pool, against its own block. `vectors/verify.txt` keeps bo
   436 proof-to-hash, 415 hashes to the curve, 42 proofs byte for byte.
 - 107 headers of the Haskell node's generator, proving the 103 sound ones again.
 
-`vectors/headers` is test data of Amaru (github.com/pragma-org/amaru 2a85eab, Apache-2.0); the preprod headers and nonces
-are chain data.
+`vectors/headers`: `haskell.json` and the preprod headers with their nonces are test data of Amaru
+(github.com/pragma-org/amaru 2a85eab), the mainnet headers and nonces of gouroboros (github.com/blinklabs-io/gouroboros
+70b3269), both Apache-2.0. The headers themselves are chain data.

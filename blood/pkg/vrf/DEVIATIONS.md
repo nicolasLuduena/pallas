@@ -9,3 +9,10 @@ Pallas has no VRF, so there is nothing to deviate from there. Against cardano-ba
 | Reason for a refusal | None | `Error` tells a bad key, a malformed proof and a failed one apart | "errors tell a bad key from a bad proof" |
 
 Where cardano-base itself departs from the IETF drafts, we follow it: see README.md.
+
+## Historical behaviour
+
+- TPraos (Shelley to Alonzo) and Praos (Babbage on) ask the VRF for different things: `praos.blood`, and the table in README.md.
+- Nodes before 8.0.0 ran another libsodium, which accepts and refuses differently for proofs made on purpose with small-order
+  components or a scalar of L or more: README.md, "Historical behaviour". We follow today's code for all of history, as today's
+  nodes sync the whole chain with it. Pinned by "draft-03 verification agrees with cardano-base on every edge case".
