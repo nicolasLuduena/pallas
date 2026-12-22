@@ -10,7 +10,7 @@ const MAX_CONSTR_FIELDS: u64 = 1024
 /// What the ledger lets a script contain. Without rules anything well formed is read.
 @derive(Copy)
 priv struct Rules {
-    language: Language
+    language: pallas.quirks.PlutusLanguage
     protocol_version: u64
 }
 
@@ -30,7 +30,7 @@ priv enum OpenFlat {
 /// oversized constant types and oversized constructors are errors. The input must end with the
 /// padding of the last term. The program's version and scoping are not checked, since those
 /// failures belong to evaluation; see `script.blood`.
-pub fn Program.from_flat(data: [u8], l: Language, pv: u64) -> Program fails { pallas.codec.flat.Error } {
+pub fn Program.from_flat(data: [u8], l: pallas.quirks.PlutusLanguage, pv: u64) -> Program fails { pallas.codec.flat.Error } {
     read_program(data, .Some(Rules { language: l, protocol_version: pv }))?
 }
 

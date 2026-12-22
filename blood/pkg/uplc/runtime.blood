@@ -213,8 +213,7 @@ priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Ma
             bytes_val(mut m, concat(m, x, y))
         }
         .ConsByteString => {
-            // Up to protocol version 10 for V1 and V2, and again from 11 on, any integer is taken
-            // modulo 256; V3 and later refuse what is not a byte.
+            // V1 and V2 take any integer modulo 256; later languages refuse what is not a byte.
             let strict = m.semantics is .C | .E | .G
             let n = if strict { Con.Small(want_byte(f, args[0])?.to_i64()) } else { want_bounded_int(m, f, args[0])? }
             let b = want_bytes(f, args[1])?
@@ -337,9 +336,9 @@ priv fn call_verify(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { M
 priv fn verify_ed25519(f: Builtin, key: [u8], msg: [u8], sig: [u8]) -> bool fails { MachineError } {
     if key.len() != 32 { return failed(f, "invalid verification key")? }
     if sig.len() != 64 { return failed(f, "invalid signature")? }
-    let k: [u8; 32] = [0; 32]
-    for i in 0..32 { k[i] = key[i] }
-    std.crypto.ed25519_verify_bytes(k, msg, sig) == std.crypto.SignatureCheck.Valid
+    let k = pallas.crypto.ed25519.PublicKey.from_slice(key) catch { pallas.crypto.ed25519.InvalidSize { .. } => return false }
+    let s = pallas.crypto.ed25519.Signature.from_slice(sig) catch { pallas.crypto.ed25519.InvalidSize { .. } => return false }
+    k.verify(msg, s)
 }
 
 /// Booleans, unit, tracing, pairs and lists.

@@ -1,5 +1,5 @@
-/// What is known about a builtin apart from what it computes, and which language and protocol
-/// versions admit it.
+/// What is known about a builtin apart from what it computes. When it may be used is in
+/// `pallas.quirks`.
 namespace pallas.uplc
 
 /// The builtin with this flat tag.
@@ -21,41 +21,13 @@ pub fn Builtin.force_count(b: Builtin) -> u64 { BUILTIN_FORCES[b.tag()].to_u64()
 /// How many arguments it takes.
 pub fn Builtin.arity(b: Builtin) -> u64 { BUILTIN_ARITY[b.tag()].to_u64() }
 
-/// A Plutus ledger language.
-@derive(Copy, Eq, Ord, Show)
-pub enum Language { V1, V2, V3, V4 }
-
-/// The major protocol version that introduced a language.
-pub fn Language.introduced_in(l: Language) -> u64 {
-    match l {
-        .V1 => 5
-        .V2 => 7
-        .V3 => 9
-        .V4 => 12
-    }
+/// Whether a script may use this builtin in language `l` at major protocol version `pv`.
+pub fn Builtin.is_available_in(b: Builtin, l: pallas.quirks.PlutusLanguage, pv: u64) -> bool {
+    pallas.quirks.builtin_is_available(l, b.tag(), pv)
 }
 
-/// Whether a script in `l` may use this builtin at major protocol version `pv`, by
-/// `builtinsIntroducedIn` of `PlutusLedgerApi.Common.Versions`.
-pub fn Builtin.is_available_in(b: Builtin, l: Language, pv: u64) -> bool {
-    let since: u64 = match (l, BUILTIN_BATCH[b.tag()]) {
-        (.V4, _) => 12
-        (_, 8) => 12
-        (.V1, 1) => 5
-        (.V2, 1 | 2) => 7
-        (.V2, 3) => 8
-        (.V2, 5) => 10
-        (.V3, 1 | 2 | 3 | 4 | 5) => 9
-        (.V3, 6) => 10
-        _ => 11
-    }
-    pv >= since
-}
-
-/// Whether a script in `l` may declare version `v` at major protocol version `pv`, by
-/// `plcVersionsIntroducedIn`.
-pub fn Version.is_available_in(v: Version, l: Language, pv: u64) -> bool {
-    if v == VERSION_100 { return pv >= l.introduced_in() }
-    if v == VERSION_110 { return pv >= std.num.max(l.introduced_in(), if l is .V3 { 9 } else { 11 }) }
-    v == VERSION_120 && pv >= 12
+/// Whether a script in `l` may declare version `v` at major protocol version `pv`.
+pub fn Version.is_available_in(v: Version, l: pallas.quirks.PlutusLanguage, pv: u64) -> bool {
+    if v.major != 1 || v.patch != 0 { return false }
+    if pallas.quirks.plutus_core_introduced_in(l, v.minor) is .Some(first) { pv >= first } else { false }
 }

@@ -4,7 +4,7 @@ namespace pallas.uplc
 /// Everything that depends on the ledger rather than on the script: the language, the major
 /// protocol version, and the cost model. There is no default: a run has to say when it takes place.
 pub struct Context {
-    pub language: Language
+    pub language: pallas.quirks.PlutusLanguage
     pub protocol_version: u64
     pub costs: CostModel
 }
@@ -12,21 +12,21 @@ pub struct Context {
 /// The language did not exist yet at this protocol version.
 @derive(Copy, Eq, Show)
 pub struct LanguageNotAvailable {
-    pub language: Language
+    pub language: pallas.quirks.PlutusLanguage
     pub protocol_version: u64
 }
 
 /// The context for scripts in `l` at major protocol version `pv`, with the cost model parameters
 /// the chain had then. See `CostModel.from_params` for lists of another length.
-pub fn Context.new(l: Language, pv: u64, params: [i64]) -> Context fails { LanguageNotAvailable } {
-    if pv < l.introduced_in() { fail LanguageNotAvailable { language: l, protocol_version: pv } }
+pub fn Context.new(l: pallas.quirks.PlutusLanguage, pv: u64, params: [i64]) -> Context fails { LanguageNotAvailable } {
+    if pv < pallas.quirks.plutus_language_introduced_in(l) { fail LanguageNotAvailable { language: l, protocol_version: pv } }
     Context { language: l, protocol_version: pv, costs: CostModel.from_params(l, pv, params) }
 }
 
 /// The context with the cost model that ships with the Plutus sources instead of the chain's.
-pub fn Context.with_shipped_costs(l: Language, pv: u64) -> Context fails { LanguageNotAvailable } {
-    if pv < l.introduced_in() { fail LanguageNotAvailable { language: l, protocol_version: pv } }
-    Context { language: l, protocol_version: pv, costs: CostModel.shipped(Semantics.at(l, pv)) }
+pub fn Context.with_shipped_costs(l: pallas.quirks.PlutusLanguage, pv: u64) -> Context fails { LanguageNotAvailable } {
+    if pv < pallas.quirks.plutus_language_introduced_in(l) { fail LanguageNotAvailable { language: l, protocol_version: pv } }
+    Context { language: l, protocol_version: pv, costs: CostModel.shipped(pallas.quirks.semantics_variant(l, pv)) }
 }
 
 /// A finished run. It keeps the machine's tables, from which `result_term` can rebuild a term.
@@ -42,11 +42,9 @@ pub struct Evaluation {
     priv result: Val
 }
 
-/// `case` on constants arrived with protocol version 11, and on data with 12 for programs that
-/// declare version 1.2.0, by `defaultCaserBuiltinFor`.
 priv fn case_mode(pv: u64, v: Version) -> CaseMode {
-    if pv < 11 { return .Unavailable }
-    if pv < 12 || v < VERSION_120 { .NoData } else { .Full }
+    if !pallas.quirks.case_on_builtin_is_available(pv) { return .Unavailable }
+    if v.major == 1 && pallas.quirks.case_on_data_is_available(pv, v.minor) { .Full } else { .NoData }
 }
 
 /// Evaluates a program, consuming it. Neither its version nor its scoping is checked here; the
@@ -59,7 +57,7 @@ pub fn Program.eval(move p: Program, ctx: Context, budget: Budget) -> Evaluation
         arena: std.mem.replace(mut p.arena, Arena.new())
         envs: [], fields: [], links: [], frames: []
         costs: ctx.costs.clone()
-        semantics: Semantics.at(ctx.language, ctx.protocol_version)
+        semantics: pallas.quirks.semantics_variant(ctx.language, ctx.protocol_version)
         cases: case_mode(ctx.protocol_version, version)
         counting: budget is .Counting
         budget: limit

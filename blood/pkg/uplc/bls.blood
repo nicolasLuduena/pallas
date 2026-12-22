@@ -1,18 +1,204 @@
-/// BLS12-381 constants and builtins. The curve comes from `pallas_bls12_381`.
+/// BLS12-381 constants and builtins, on `pallas_bls12_381`.
 namespace pallas.uplc
 
+/// Sizes of the elements in 64-bit words, as blst lays them out.
+const G1_WORDS: i64 = 18
+const G2_WORDS: i64 = 36
+const ML_RESULT_WORDS: i64 = 72
+
+priv fn g1_con(mut a: Arena, move p: pallas.bls12_381.G1) -> Con {
+    let at = index(a.g1.len())
+    a.g1.push(move p)
+    .G1(at)
+}
+
+priv fn g2_con(mut a: Arena, move p: pallas.bls12_381.G2) -> Con {
+    let at = index(a.g2.len())
+    a.g2.push(move p)
+    .G2(at)
+}
+
+priv fn ml_result_con(mut a: Arena, move r: pallas.bls12_381.MlResult) -> Con {
+    let at = index(a.ml_results.len())
+    a.ml_results.push(move r)
+    .MlResult(at)
+}
+
 priv fn parse_g1(mut p: Parser, s: [u8]) -> Con fails { ParseError } {
-    let _ = parse_hex(mut p, s, "0x")?
-    fail_at(p, "bls12_381_G1_element is not supported yet")?
+    let b = parse_hex(mut p, s, "0x")?
+    let point = pallas.bls12_381.G1.uncompress(p.arena.view(b)) catch {
+        _ => fail ParseError { at: p.at, msg: "not a compressed G1 element" }
+    }
+    g1_con(mut p.arena, move point)
 }
 
 priv fn parse_g2(mut p: Parser, s: [u8]) -> Con fails { ParseError } {
-    let _ = parse_hex(mut p, s, "0x")?
-    fail_at(p, "bls12_381_G2_element is not supported yet")?
+    let b = parse_hex(mut p, s, "0x")?
+    let point = pallas.bls12_381.G2.uncompress(p.arena.view(b)) catch {
+        _ => fail ParseError { at: p.at, msg: "not a compressed G2 element" }
+    }
+    g2_con(mut p.arena, move point)
 }
 
-priv fn print_point(_a: Arena, _c: Con, mut out: std.bytes.Bytes) { out.push_str("0x") }
+priv fn print_point(a: Arena, c: Con, mut out: std.bytes.Bytes) {
+    match c {
+        .G1(at) => print_hex(a.g1[at.to_u64()].compress(), "0x", mut out)
+        .G2(at) => print_hex(a.g2[at.to_u64()].compress(), "0x", mut out)
+        _ => {}
+    }
+}
 
-priv fn call_bls(mut _m: Machine, f: Builtin, _args: [Val; 6]) -> Val fails { MachineError } {
-    failed(f, "unsupported builtin")?
+priv fn want_g1(f: Builtin, v: Val) -> u64 fails { MachineError } {
+    if want_con(f, v)? is .G1(at) { at.to_u64() } else { unlift(f, "expected a G1 element")? }
+}
+
+priv fn want_g2(f: Builtin, v: Val) -> u64 fails { MachineError } {
+    if want_con(f, v)? is .G2(at) { at.to_u64() } else { unlift(f, "expected a G2 element")? }
+}
+
+priv fn want_ml_result(f: Builtin, v: Val) -> u64 fails { MachineError } {
+    if want_con(f, v)? is .MlResult(at) { at.to_u64() } else { unlift(f, "expected a Miller loop result")? }
+}
+
+priv fn bls_failed<T>(f: Builtin, e: pallas.bls12_381.Error) -> T fails { MachineError } {
+    failed(f, std.text.show(e))?
+}
+
+priv fn call_bls(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    match f {
+        .Bls12_381G1Add | .Bls12_381G1Equal => {
+            let x = want_g1(f, args[0])?
+            let y = want_g1(f, args[1])?
+            charge(mut m, f, G1_WORDS, G1_WORDS, 0, 0)?
+            if f is .Bls12_381G1Equal { return bool_val(m.arena.g1[x] == m.arena.g1[y]) }
+            con(g1_con(mut m.arena, m.arena.g1[x].add(m.arena.g1[y])))
+        }
+        .Bls12_381G1Neg => {
+            let x = want_g1(f, args[0])?
+            charge(mut m, f, G1_WORDS, 0, 0, 0)?
+            con(g1_con(mut m.arena, m.arena.g1[x].neg()))
+        }
+        .Bls12_381G1ScalarMul => {
+            let k = want_int(f, args[0])?
+            let x = want_g1(f, args[1])?
+            charge(mut m, f, int_words(m.arena, k), G1_WORDS, 0, 0)?
+            let p = m.arena.g1[x].scalar_mul(m.arena.big_int(k)) catch { e => return bls_failed(f, e)? }
+            con(g1_con(mut m.arena, move p))
+        }
+        .Bls12_381G1Compress => {
+            let x = want_g1(f, args[0])?
+            charge(mut m, f, G1_WORDS, 0, 0, 0)?
+            bytes_val(mut m, m.arena.g1[x].compress())
+        }
+        .Bls12_381G1Uncompress => {
+            let b = want_long_bytes(f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            let p = pallas.bls12_381.G1.uncompress(m.arena.view(b)) catch { e => return bls_failed(f, e)? }
+            con(g1_con(mut m.arena, move p))
+        }
+        .Bls12_381G1HashToGroup => {
+            let msg = want_bytes(f, args[0])?
+            let dst = want_long_bytes(f, args[1])?
+            charge(mut m, f, bytes_size(m, msg), bytes_size(m, dst), 0, 0)?
+            let p = pallas.bls12_381.G1.hash_to_group(m.arena.view(msg), m.arena.view(dst)) catch { e => return bls_failed(f, e)? }
+            con(g1_con(mut m.arena, move p))
+        }
+        .Bls12_381G2Add | .Bls12_381G2Equal => {
+            let x = want_g2(f, args[0])?
+            let y = want_g2(f, args[1])?
+            charge(mut m, f, G2_WORDS, G2_WORDS, 0, 0)?
+            if f is .Bls12_381G2Equal { return bool_val(m.arena.g2[x] == m.arena.g2[y]) }
+            con(g2_con(mut m.arena, m.arena.g2[x].add(m.arena.g2[y])))
+        }
+        .Bls12_381G2Neg => {
+            let x = want_g2(f, args[0])?
+            charge(mut m, f, G2_WORDS, 0, 0, 0)?
+            con(g2_con(mut m.arena, m.arena.g2[x].neg()))
+        }
+        .Bls12_381G2ScalarMul => {
+            let k = want_int(f, args[0])?
+            let x = want_g2(f, args[1])?
+            charge(mut m, f, int_words(m.arena, k), G2_WORDS, 0, 0)?
+            let p = m.arena.g2[x].scalar_mul(m.arena.big_int(k)) catch { e => return bls_failed(f, e)? }
+            con(g2_con(mut m.arena, move p))
+        }
+        .Bls12_381G2Compress => {
+            let x = want_g2(f, args[0])?
+            charge(mut m, f, G2_WORDS, 0, 0, 0)?
+            bytes_val(mut m, m.arena.g2[x].compress())
+        }
+        .Bls12_381G2Uncompress => {
+            let b = want_long_bytes(f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            let p = pallas.bls12_381.G2.uncompress(m.arena.view(b)) catch { e => return bls_failed(f, e)? }
+            con(g2_con(mut m.arena, move p))
+        }
+        .Bls12_381G2HashToGroup => {
+            let msg = want_bytes(f, args[0])?
+            let dst = want_long_bytes(f, args[1])?
+            charge(mut m, f, bytes_size(m, msg), bytes_size(m, dst), 0, 0)?
+            let p = pallas.bls12_381.G2.hash_to_group(m.arena.view(msg), m.arena.view(dst)) catch { e => return bls_failed(f, e)? }
+            con(g2_con(mut m.arena, move p))
+        }
+        .Bls12_381MillerLoop => {
+            let x = want_g1(f, args[0])?
+            let y = want_g2(f, args[1])?
+            charge(mut m, f, G1_WORDS, G2_WORDS, 0, 0)?
+            con(ml_result_con(mut m.arena, pallas.bls12_381.miller_loop(m.arena.g1[x], m.arena.g2[y])))
+        }
+        .Bls12_381MulMlResult | .Bls12_381FinalVerify => {
+            let x = want_ml_result(f, args[0])?
+            let y = want_ml_result(f, args[1])?
+            charge(mut m, f, ML_RESULT_WORDS, ML_RESULT_WORDS, 0, 0)?
+            if f is .Bls12_381FinalVerify {
+                return bool_val(pallas.bls12_381.final_verify(m.arena.ml_results[x], m.arena.ml_results[y]))
+            }
+            con(ml_result_con(mut m.arena, m.arena.ml_results[x].mul(m.arena.ml_results[y])))
+        }
+        .Bls12_381G1MultiScalarMul => {
+            let scalars = want_list_of(f, args[0], TY_INTEGER)?
+            let points = want_list_of(f, args[1], TY_G1)?
+            charge(mut m, f, size_of_len(m.arena.list_len(scalars)), size_of_len(m.arena.list_len(points)), 0, 0)?
+            let ks = checked_scalars(m.arena, scalars, m.arena.list_len(points)) catch { e => return bls_failed(f, e)? }
+            let ps: Vec<pallas.bls12_381.G1> = []
+            let p = points
+            while p != NIL && ps.len() < ks.len() {
+                let cell = m.arena.cell(p)
+                if cell.val is .G1(at) { ps.push(m.arena.g1[at.to_u64()].clone()) }
+                p = cell.next
+            }
+            let sum = pallas.bls12_381.G1.multi_scalar_mul(ks, ps) catch { e => return bls_failed(f, e)? }
+            con(g1_con(mut m.arena, move sum))
+        }
+        _ => {
+            let scalars = want_list_of(f, args[0], TY_INTEGER)?
+            let points = want_list_of(f, args[1], TY_G2)?
+            charge(mut m, f, size_of_len(m.arena.list_len(scalars)), size_of_len(m.arena.list_len(points)), 0, 0)?
+            let ks = checked_scalars(m.arena, scalars, m.arena.list_len(points)) catch { e => return bls_failed(f, e)? }
+            let ps: Vec<pallas.bls12_381.G2> = []
+            let p = points
+            while p != NIL && ps.len() < ks.len() {
+                let cell = m.arena.cell(p)
+                if cell.val is .G2(at) { ps.push(m.arena.g2[at.to_u64()].clone()) }
+                p = cell.next
+            }
+            let sum = pallas.bls12_381.G2.multi_scalar_mul(ks, ps) catch { e => return bls_failed(f, e)? }
+            con(g2_con(mut m.arena, move sum))
+        }
+    }
+}
+
+/// The scalars that have one of `points` points to go with. The longer list is cut, but a scalar
+/// out of bounds is an error even in the part cut off.
+priv fn checked_scalars(a: Arena, head: u32, points: u64) -> Vec<std.bigint.BigInt> fails { pallas.bls12_381.Error } {
+    let out: Vec<std.bigint.BigInt> = []
+    let p = head
+    while p != NIL {
+        let cell = a.cell(p)
+        let k = a.big_int(cell.val)
+        if !pallas.bls12_381.scalar_in_bounds(k) { fail .ScalarOutOfBounds }
+        if out.len() < points { out.push(move k) }
+        p = cell.next
+    }
+    out
 }

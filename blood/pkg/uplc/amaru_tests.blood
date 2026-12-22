@@ -23,7 +23,7 @@ priv struct Tally { same: u64, panic: u64, wide_int: u64, negative_edge: u64, di
 priv fn compare_with_amaru(line: str) -> Verdict fails { ParseError, LanguageNotAvailable, std.Malformed, std.Overflow, pallas.codec.flat.Error } {
     let f = line.split("\t")
     assert f.len() == 6
-    let language: Language = match f[0] {
+    let language: pallas.quirks.PlutusLanguage = match f[0] {
         "1" => .V1
         "2" => .V2
         _ => .V3

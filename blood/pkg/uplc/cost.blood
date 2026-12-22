@@ -8,28 +8,6 @@ pub struct ExBudget {
     pub mem: i64
 }
 
-/// The behaviour of the builtins at one stage of the ledger's history, with the letters of
-/// `BuiltinSemanticsVariant`.
-@derive(Copy, Eq, Ord, Show)
-pub enum Semantics { A, B, C, D, E, F, G }
-
-/// The variant for a language at a major protocol version, by `mkEvaluationContext` of
-/// `PlutusLedgerApi.V1`, `V2`, `V3` and `V4`.
-pub fn Semantics.at(l: Language, pv: u64) -> Semantics {
-    match l {
-        .V1 | .V2 => {
-            if pv < 9 { return .A }
-            if pv < 11 { return .B }
-            if pv < 12 { .D } else { .F }
-        }
-        .V3 => {
-            if pv < 11 { return .C }
-            if pv < 12 { .E } else { .G }
-        }
-        .V4 => .G
-    }
-}
-
 /// The shapes of `CostingFun.Core`; the order matches the generated tables.
 @derive(Copy)
 priv enum Shape {
@@ -170,7 +148,7 @@ priv fn CostModel.of_shapes(shapes: [u8]) -> CostModel {
 priv fn CostModel.set(mut m: CostModel, codes: [u16], values: [i64]) {
     for i in 0..codes.len() {
         let code = codes[i].to_u64()
-        let v = if i < values.len() { values[i] } else { std.i64.MAX }
+        let v = if i < values.len() { values[i] } else { pallas.quirks.MISSING_COST_MODEL_PARAMETER }
         if code >= STEP_CODES {
             let step = (code - STEP_CODES) / 2
             if code % 2 == 0 { m.steps[step].cpu = v } else { m.steps[step].mem = v }
@@ -182,7 +160,7 @@ priv fn CostModel.set(mut m: CostModel, codes: [u16], values: [i64]) {
 
 /// The cost model shipped with the Plutus sources for a variant. The chain may use other numbers;
 /// those are protocol parameters, see `CostModel.from_params`.
-pub fn CostModel.shipped(s: Semantics) -> CostModel {
+pub fn CostModel.shipped(s: pallas.quirks.SemanticsVariant) -> CostModel {
     match s {
         .A => shipped_model(SHAPES_A, PARAMS_V1, VALUES_A)
         .B => shipped_model(SHAPES_B, PARAMS_V1, VALUES_B)
@@ -201,8 +179,8 @@ priv fn shipped_model(shapes: [u8], codes: [u16], values: [i64]) -> CostModel {
 /// The cost model for a language at a protocol version, with the parameters the ledger holds for
 /// that language, in the order of its `ParamName`. The list grew over time: a shorter one leaves
 /// later builtins priced out, and extra values are ignored, as `tagWithParamNames` does.
-pub fn CostModel.from_params(l: Language, pv: u64, params: [i64]) -> CostModel {
-    let m = CostModel.shipped(Semantics.at(l, pv))
+pub fn CostModel.from_params(l: pallas.quirks.PlutusLanguage, pv: u64, params: [i64]) -> CostModel {
+    let m = CostModel.shipped(pallas.quirks.semantics_variant(l, pv))
     match l {
         .V1 => m.set(PARAMS_V1, params)
         .V2 => m.set(PARAMS_V2, params)
@@ -211,8 +189,8 @@ pub fn CostModel.from_params(l: Language, pv: u64, params: [i64]) -> CostModel {
     m
 }
 
-/// How many parameters this package knows for a language.
-pub fn Language.param_count(l: Language) -> u64 {
+/// How many parameters this package has names for, whatever the protocol version.
+pub fn known_param_count(l: pallas.quirks.PlutusLanguage) -> u64 {
     match l {
         .V1 => PARAMS_V1.len()
         .V2 => PARAMS_V2.len()

@@ -110,12 +110,18 @@ pub struct Arena {
     pub cells: Vec<Cell>
     pub ints: Vec<std.bigint.BigInt>
     pub bytes: std.bytes.Bytes
+    pub g1: Vec<pallas.bls12_381.G1>
+    pub g2: Vec<pallas.bls12_381.G2>
+    pub ml_results: Vec<pallas.bls12_381.MlResult>
     priv types: Vec<TyNode>
     priv maps: Vec<MapNode>
 }
 
 pub fn Arena.new() -> Arena {
-    let a = Arena { terms: [], kids: [], cons: [], cells: [], ints: [], bytes: std.bytes.Bytes.new(), types: [], maps: [] }
+    let a = Arena {
+        terms: [], kids: [], cons: [], cells: [], ints: [], bytes: std.bytes.Bytes.new()
+        g1: [], g2: [], ml_results: [], types: [], maps: []
+    }
     let base: [Ty; 10] = [
         .Integer, .ByteString, .String, .Unit, .Bool, .Data, .Value,
         .Bls12_381G1Element, .Bls12_381G2Element, .Bls12_381MlResult
@@ -342,6 +348,8 @@ priv fn con_same(a: Arena, x: Con, b: Arena, y: Con, one: bool) -> bool {
                 m == n && ty_same(a, s, b, t)
             }
             (.Value(p), .Value(q)) => value_same(a, p, b, q)
+            (.G1(p), .G1(q)) => a.g1[p.to_u64()] == b.g1[q.to_u64()]
+            (.G2(p), .G2(q)) => a.g2[p.to_u64()] == b.g2[q.to_u64()]
             _ => false
         }
         if !same { return false }
