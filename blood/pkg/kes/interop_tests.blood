@@ -1,0 +1,90 @@
+namespace pallas.kes
+
+// Port of `summed_kes_interoperability.rs`: keys and signatures written by cardano-base from the
+// seed below (the Haskell program is quoted in that file).
+
+priv const MESSAGE: [u8; 12] = b"test message"
+
+priv fn vector(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/kes/vectors/$name.bin")?
+}
+
+priv fn haskell_key(depth: u64) -> (SecretKey, PublicKey) fails { Error } {
+    let seed: [u8; 32] = b"test string of 32 byte of lenght"
+    SecretKey.keygen(depth, mut seed)?
+}
+
+/// Pallas appends the period to cardano-base's key.
+priv fn from_shelley_format(depth: u64, move key: Vec<u8>, period: u32) -> SecretKey fails { Error } {
+    key.push_u32_be(period)
+    SecretKey.from_bytes(depth, move key)?
+}
+
+priv fn check_key(depth: u64, period: u32, name: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (sk, pk) = haskell_key(depth)?
+    defer SecretKey.wipe(move sk)
+    for _ in 0..period { sk.update()? }
+    let theirs = from_shelley_format(depth, vector(name)?, period)?
+    defer SecretKey.wipe(move theirs)
+    expect(std.slice.eq(sk.as_bytes(), theirs.as_bytes()))
+    expect(theirs.to_pk() == pk)
+}
+
+test "haskell depth 1" {
+    provide { std.sys.Host } {
+        check_key(1, 0, "key1")?
+        check_key(1, 0, "compactkey1")?
+    }
+}
+
+test "haskell depth 0" {
+    provide { std.sys.Host } {
+        check_key(0, 0, "key0")?
+        check_key(0, 0, "compactkey0")?
+    }
+}
+
+test "haskell depth 6 and its updates" {
+    provide { std.sys.Host } {
+        check_key(6, 0, "key6")?
+        check_key(6, 1, "key6update1")?
+        check_key(6, 5, "key6update5")?
+        check_key(6, 0, "compactkey6")?
+        check_key(6, 1, "compactkey6update1")?
+        check_key(6, 5, "compactkey6update5")?
+    }
+}
+
+priv fn check_signature(period: u32, name: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (sk, pk) = haskell_key(6)?
+    defer SecretKey.wipe(move sk)
+    for _ in 0..period { sk.update()? }
+    let theirs = SumSig.from_bytes(6, vector(name)?)?
+    theirs.verify(period, pk, MESSAGE)?
+    expect(sk.sign(MESSAGE) == theirs)
+}
+
+test "haskell signature 6" {
+    provide { std.sys.Host } { check_signature(0, "key6Sig")? }
+}
+
+test "haskell signature 6 update 5" {
+    provide { std.sys.Host } { check_signature(5, "key6Sig5")? }
+}
+
+priv fn check_compact(period: u32, name: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (sk, pk) = haskell_key(6)?
+    defer SecretKey.wipe(move sk)
+    for _ in 0..period { sk.update()? }
+    let theirs = CompactSig.from_bytes(6, vector(name)?)?
+    theirs.verify(period, pk, MESSAGE)?
+    expect(sk.sign_compact(MESSAGE) == theirs)
+}
+
+test "haskell compact signature 6" {
+    provide { std.sys.Host } { check_compact(0, "compactkey6Sig")? }
+}
+
+test "haskell compact signature 6 update 5" {
+    provide { std.sys.Host } { check_compact(5, "compactkey6Sig5")? }
+}

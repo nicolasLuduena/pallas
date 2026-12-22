@@ -1,0 +1,12 @@
+[package]
+name = "kes-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pallas-crypto = { path = "../../../pallas-crypto", features = ["kes"] }
+hex = "0.4"
+serde_json = "1"
+
+[workspace]

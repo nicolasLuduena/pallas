@@ -1,0 +1,119 @@
+/// The JSON serde gives these types in Pallas: byte arrays as arrays of numbers, and a signature
+/// nested one object per level, `{"sigma": .., "lhs_pk": .., "rhs_pk": ..}` down to the leaf.
+namespace pallas.kes
+
+pub fn PublicKey.to_json(k: PublicKey) -> str {
+    let out: str = ""
+    push_numbers(mut out, k.bytes)
+    out
+}
+
+pub fn PublicKey.from_json(text: str) -> PublicKey fails { std.json.Bad } {
+    let raw: Vec<u8> = []
+    read_numbers(only_document(text)?, 32, mut raw)?
+    PublicKey { bytes: take32(raw, 0) }
+}
+
+pub fn SumSig.to_json(sig: SumSig) -> str {
+    let bytes = sig.bytes.view_of()
+    let out: str = ""
+    for _ in 0..sig.depth { out.push("{\"sigma\":") }
+    push_numbers(mut out, bytes[0..SIGMA_SIZE])
+    for i in 0..sig.depth {
+        let at = SIGMA_SIZE + i * 64
+        out.push(",\"lhs_pk\":")
+        push_numbers(mut out, bytes[at..at + 32])
+        out.push(",\"rhs_pk\":")
+        push_numbers(mut out, bytes[at + 32..at + 64])
+        out.push("}")
+    }
+    out
+}
+
+/// Reads `to_json` back. Fields may come in any order; unknown ones are ignored.
+pub fn SumSig.from_json(depth: u64, text: str) -> SumSig fails { std.json.Bad } {
+    let node = only_document(text)?
+    if depth > MAX_DEPTH { fail bad(node, "a depth of at most 7") }
+    let levels: Vec<std.json.Cursor> = []
+    for _ in 0..depth {
+        levels.push(node)
+        node = node.field("sigma")?
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(sum_signature_size(depth))
+    read_numbers(node, 64, mut bytes)?
+    for i in 0..depth {
+        let level = levels[depth - 1 - i]
+        read_numbers(level.field("lhs_pk")?, 32, mut bytes)?
+        read_numbers(level.field("rhs_pk")?, 32, mut bytes)?
+    }
+    SumSig { depth, bytes: move bytes }
+}
+
+/// The leaf is a pair of the Ed25519 signature and its key.
+pub fn CompactSig.to_json(sig: CompactSig) -> str {
+    let bytes = sig.bytes.view_of()
+    let out: str = ""
+    for _ in 0..sig.depth { out.push("{\"sigma\":") }
+    out.push("[")
+    push_numbers(mut out, bytes[0..SIGMA_SIZE])
+    out.push(",")
+    push_numbers(mut out, bytes[SIGMA_SIZE..SIGMA_SIZE + 32])
+    out.push("]")
+    for i in 1..=sig.depth {
+        let at = SIGMA_SIZE + i * 32
+        out.push(",\"pk\":")
+        push_numbers(mut out, bytes[at..at + 32])
+        out.push("}")
+    }
+    out
+}
+
+/// Reads `to_json` back. Fields may come in any order; unknown ones are ignored.
+pub fn CompactSig.from_json(depth: u64, text: str) -> CompactSig fails { std.json.Bad } {
+    let node = only_document(text)?
+    if depth > MAX_DEPTH { fail bad(node, "a depth of at most 7") }
+    let levels: Vec<std.json.Cursor> = []
+    for _ in 0..depth {
+        levels.push(node)
+        node = node.field("sigma")?
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(compact_signature_size(depth))
+    read_numbers(node.index(0)?, 64, mut bytes)?
+    read_numbers(node.index(1)?, 32, mut bytes)?
+    for i in 0..depth {
+        read_numbers(levels[depth - 1 - i].field("pk")?, 32, mut bytes)?
+    }
+    CompactSig { depth, bytes: move bytes }
+}
+
+priv fn push_numbers(mut out: str, bytes: [u8]) {
+    out.push("[")
+    for i in 0..bytes.len() {
+        if i > 0 { out.push(",") }
+        out.push_u64(bytes[i].to_u64())
+    }
+    out.push("]")
+}
+
+/// Appends an array of exactly `count` numbers below 256.
+priv fn read_numbers(c: std.json.Cursor, count: u64, mut out: Vec<u8>) fails { std.json.Bad } {
+    let rest = c
+    for _ in 0..count {
+        let .Some(item) = rest.next_elem()? else { fail bad(c, "a longer array") }
+        let n = item.as_u64()?
+        if n > 255 { fail bad(item, "a byte") }
+        out.push(n.to_u8())
+    }
+    if rest.next_elem()? is .Some(extra) { fail bad(extra, "the end of the array") }
+}
+
+priv fn only_document(text: str) -> std.json.Cursor from { text } fails { std.json.Bad } {
+    let all = std.json.Cursor.new(text)
+    let _ = all.next_doc()?
+    if all.next_doc()? is .Some(extra) { fail bad(extra, "the end of the text") }
+    std.json.Cursor.new(text)
+}
+
+priv fn bad(c: std.json.Cursor, expected: str) -> std.json.Bad {
+    std.json.Bad { at: c.offset(), expected: expected.clone(), found: .Missing }
+}

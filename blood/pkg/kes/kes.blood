@@ -1,0 +1,336 @@
+/// Key evolving signatures: the sum composition of Malkin, Micciancio and Miner
+/// (https://eprint.iacr.org/2001/034, section 3.1) over Ed25519 and Blake2b-256.
+///
+/// Rust Pallas has one type per depth (`Sum0Kes` to `Sum7Kes`, and the `Compact` ones). Here
+/// the depth is a value fixed when a key or signature is built. Cardano uses depth 6.
+///
+/// A key of depth `d` signs in `2^d` periods. Its bytes, in the order of cardano-base's
+/// `rawSerialiseSignKeyKES` (Sum.hs, CompactSum.hs), are
+///
+///     leaf seed (32) || level 1 || .. || level d || period (4, big endian; Pallas only)
+///
+/// and level `i`, the node with `2^i` leaves on the path to the current leaf, holds
+///
+///     seed of its right child (32) || left public key (32) || right public key (32)
+///
+/// where the seed is zeroed once it has been used.
+namespace pallas.kes
+
+pub const MAX_DEPTH: u64 = 7
+/// The depth of the KES keys in Cardano block headers and operational certificates.
+pub const CARDANO_DEPTH: u64 = 6
+pub const SEED_SIZE: u64 = 32
+pub const PUBLIC_KEY_SIZE: u64 = 32
+/// Size of an Ed25519 signature.
+pub const SIGMA_SIZE: u64 = 64
+
+priv const PERIOD_SIZE: u64 = 4
+/// Bytes a secret key holds per level.
+priv const LEVEL_SIZE: u64 = 96
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The leaf signature does not verify.
+    Ed25519Signature
+    InvalidDepth { depth: u64 }
+    InvalidSecretKeySize { size: u64 }
+    InvalidPublicKeySize { size: u64 }
+    InvalidSignatureSize { size: u64 }
+    /// The period is past the last one of a key of this depth.
+    InvalidPeriod { period: u32, depth: u64 }
+    /// The key is in its last period.
+    KeyCannotBeUpdatedMore
+    /// A public key does not match the hashes in the signature.
+    InvalidHashComparison
+}
+
+/// Number of periods of a key of `depth`.
+pub fn total_periods(depth: u64) -> u32 requires depth <= MAX_DEPTH { 1u32 << depth.to_u32() }
+
+/// Size of a secret key as cardano-base writes it. Pallas appends four bytes of period.
+pub fn secret_key_size(depth: u64) -> u64 requires depth <= MAX_DEPTH { SEED_SIZE + depth * LEVEL_SIZE }
+
+pub fn sum_signature_size(depth: u64) -> u64 requires depth <= MAX_DEPTH {
+    SIGMA_SIZE + depth * 2 * PUBLIC_KEY_SIZE
+}
+
+pub fn compact_signature_size(depth: u64) -> u64 requires depth <= MAX_DEPTH {
+    SIGMA_SIZE + (depth + 1) * PUBLIC_KEY_SIZE
+}
+
+priv fn check_depth(depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .InvalidDepth(depth) }
+}
+
+priv fn check_period(period: u32, depth: u64) fails { Error } {
+    if period >= total_periods(depth) { fail .InvalidPeriod { period, depth } }
+}
+
+/// The root of the key tree: a Blake2b-256 hash of two public keys, or an Ed25519 key at depth 0.
+@derive(Copy, Eq, Hash)
+pub struct PublicKey {
+    pub bytes: [u8; 32]
+}
+
+pub fn PublicKey.from_bytes(bytes: [u8]) -> PublicKey fails { Error } {
+    if bytes.len() != PUBLIC_KEY_SIZE { fail .InvalidPublicKeySize(bytes.len()) }
+    PublicKey { bytes: take32(bytes, 0) }
+}
+
+/// Blake2b-256 of the two keys, the public key of their parent.
+pub fn PublicKey.hash_pair(left: PublicKey, right: PublicKey) -> PublicKey {
+    let both: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        both[i] = left.bytes[i]
+        both[32 + i] = right.bytes[i]
+    }
+    let out: [u8; 32] = [0; 32]
+    blake2b_256(both, mut out)
+    PublicKey { bytes: out }
+}
+
+priv fn take32(from: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = from[at + i] }
+    out
+}
+
+priv fn put(mut to: [u8], at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { to[at + i] = bytes[i] }
+}
+
+priv fn push_all(mut to: Vec<u8>, bytes: [u8]) {
+    for b in bytes { to.push(b) }
+}
+
+priv fn blake2b_256(data: [u8], mut out: [u8]) {
+    std.crypto.blake2b_into(data, mut out) catch { _ => assert false }
+}
+
+/// Splits a seed into the seeds of the left (`tag` 1) and right (`tag` 2) children:
+/// Blake2b-256 of the tag byte and the seed.
+priv fn child_seed(seed: [u8], tag: u8, mut out: [u8]) {
+    let input: [u8; 33] = [0; 33]
+    input[0] = tag
+    put(mut input, 1, seed)
+    blake2b_256(input, mut out)
+    std.mem.volatile_zero(mut input)
+}
+
+/// Public key of the tree of `depth` grown from `seed`. Recursion is at most `MAX_DEPTH` deep.
+priv fn derive_public(seed: [u8], depth: u64) -> PublicKey {
+    if depth == 0 { return PublicKey { bytes: std.crypto.ed25519_public_slice(seed) } }
+    let child: [u8; 32] = [0; 32]
+    child_seed(seed, 1, mut child)
+    let left = derive_public(child, depth - 1)
+    child_seed(seed, 2, mut child)
+    let right = derive_public(child, depth - 1)
+    std.mem.volatile_zero(mut child)
+    left.hash_pair(right)
+}
+
+/// Offset of level `i`, from 1.
+priv fn level_at(i: u64) -> u64 { SEED_SIZE + (i - 1) * LEVEL_SIZE }
+
+/// Writes the key of `depth` for its first period over the front of `key`, and zeroes `seed`.
+priv fn grow(mut key: [u8], mut seed: [u8; 32], depth: u64) -> PublicKey {
+    let right: [u8; 32] = [0; 32]
+    let left: [u8; 32] = [0; 32]
+    for down in 0..depth {
+        let i = depth - down
+        child_seed(seed, 1, mut left)
+        child_seed(seed, 2, mut right)
+        put(mut key, level_at(i), right)
+        put(mut key, level_at(i) + 64, derive_public(right, i - 1).bytes)
+        put(mut seed, 0, left)
+    }
+    std.mem.volatile_zero(mut right)
+    std.mem.volatile_zero(mut left)
+    put(mut key, 0, seed)
+    let pk = PublicKey { bytes: std.crypto.ed25519_public_slice(seed) }
+    std.mem.volatile_zero(mut seed)
+    for i in 1..=depth {
+        put(mut key, level_at(i) + 32, pk.bytes)
+        pk = pk.hash_pair(PublicKey { bytes: take32(key, level_at(i) + 64) })
+    }
+    pk
+}
+
+/// A KES secret key with its period. `linear`: the compiler makes every owner end in `wipe`.
+///
+/// Rust's `SumNKes` and `SumNCompactKes` have the same key, so one type serves both: `sign`
+/// gives a `SumSig`, `sign_compact` a `CompactSig`, under the same public key.
+pub linear struct SecretKey {
+    priv depth: u64
+    priv bytes: Vec<u8>
+}
+
+/// Grows a key from a 32-byte seed, which is zeroed.
+pub fn SecretKey.keygen(depth: u64, mut seed: [u8; 32]) -> (SecretKey, PublicKey) fails { Error } {
+    check_depth(depth)?
+    let bytes: Vec<u8> = Vec.zeroed_u8(secret_key_size(depth) + PERIOD_SIZE)
+    let pk = grow(mut bytes, mut seed, depth)
+    (SecretKey { depth, bytes: move bytes }, pk)
+}
+
+/// Reads `as_bytes` back. Bytes from cardano-base lack the final four bytes of period: append
+/// it. Unlike Pallas, refuses a period the key does not have. Wipes `bytes` when it fails.
+pub fn SecretKey.from_bytes(depth: u64, move bytes: Vec<u8>) -> SecretKey fails { Error } {
+    try {
+        check_depth(depth)?
+        if bytes.len() != secret_key_size(depth) + PERIOD_SIZE { fail Error.InvalidSecretKeySize(bytes.len()) }
+        check_period(std.bytes.load_u32_be(bytes, bytes.len() - PERIOD_SIZE), depth)?
+    } catch {
+        e => {
+            std.crypto.Wipe.wipe_in_place(mut bytes)
+            fail e
+        }
+    }
+    SecretKey { depth, bytes: move bytes }
+}
+
+/// The secret bytes, ending in the period.
+pub fn SecretKey.as_bytes(sk: SecretKey) -> [u8] from { sk } { sk.bytes.view_of() }
+
+pub fn SecretKey.depth(sk: SecretKey) -> u64 { sk.depth }
+
+/// The current period, from 0.
+pub fn SecretKey.period(sk: SecretKey) -> u32 {
+    std.bytes.load_u32_be(sk.bytes, secret_key_size(sk.depth))
+}
+
+pub fn SecretKey.to_pk(sk: SecretKey) -> PublicKey {
+    if sk.depth == 0 {
+        return PublicKey { bytes: std.crypto.ed25519_public_slice(sk.bytes.view_of()[0..32]) }
+    }
+    let at = level_at(sk.depth)
+    PublicKey { bytes: take32(sk.bytes, at + 32) }.hash_pair(PublicKey { bytes: take32(sk.bytes, at + 64) })
+}
+
+/// Moves to the next period and overwrites the secrets of the one before.
+pub fn SecretKey.update(mut sk: SecretKey) fails { Error } {
+    let next = sk.period() + 1
+    if next >= total_periods(sk.depth) { fail .KeyCannotBeUpdatedMore }
+    // The lowest set bit of the new period names the node whose right half starts now: every
+    // level under it is regrown from the seed kept there, and that seed is then dropped.
+    let i: u64 = 1
+    while next & (1u32 << (i - 1).to_u32()) == 0 { i += 1 }
+    let at = level_at(i)
+    let seed: [u8; 32] = [0; 32]
+    put(mut seed, 0, sk.bytes.view_of()[at..at + SEED_SIZE])
+    let _ = grow(mut sk.bytes, mut seed, i - 1)
+    let used: [u8] = sk.bytes.items.slice_mut(at, at + SEED_SIZE)
+    std.mem.volatile_zero(mut used)
+    std.bytes.store_u32_be_slice(mut sk.bytes, secret_key_size(sk.depth), next)
+}
+
+priv fn SecretKey.sign_leaf(sk: SecretKey, message: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_slice(sk.bytes.view_of()[0..32], message)
+}
+
+/// Signs `message` for the current period.
+pub fn SecretKey.sign(sk: SecretKey, message: [u8]) -> SumSig {
+    let bytes: Vec<u8> = Vec.with_capacity(sum_signature_size(sk.depth))
+    push_all(mut bytes, sk.sign_leaf(message))
+    for i in 1..=sk.depth {
+        let at = level_at(i)
+        push_all(mut bytes, sk.bytes.view_of()[at + 32..at + 96])
+    }
+    SumSig { depth: sk.depth, bytes: move bytes }
+}
+
+/// Signs `message` for the current period, in the compact form.
+pub fn SecretKey.sign_compact(sk: SecretKey, message: [u8]) -> CompactSig {
+    let bytes: Vec<u8> = Vec.with_capacity(compact_signature_size(sk.depth))
+    push_all(mut bytes, sk.sign_leaf(message))
+    push_all(mut bytes, std.crypto.ed25519_public_slice(sk.bytes.view_of()[0..32]))
+    for i in 1..=sk.depth {
+        // The sibling of the node on our path.
+        let at = level_at(i) + if in_right(sk.period(), i) { 32 } else { 64 }
+        push_all(mut bytes, sk.bytes.view_of()[at..at + 32])
+    }
+    CompactSig { depth: sk.depth, bytes: move bytes }
+}
+
+/// Zeroes the key and consumes it.
+pub fn SecretKey.wipe(move sk: SecretKey) {
+    let SecretKey { depth: _, bytes } = sk
+    std.crypto.Wipe.wipe_in_place(mut bytes)
+}
+
+/// Whether `period` falls in the right half of the node at level `i` on its path.
+priv fn in_right(period: u32, i: u64) -> bool { period & (1u32 << (i - 1).to_u32()) != 0 }
+
+/// A sum KES signature, the kind in Cardano block headers:
+/// `sigma || left_1 || right_1 || .. || left_d || right_d`.
+@derive(Eq)
+pub struct SumSig {
+    priv depth: u64
+    priv bytes: Vec<u8>
+}
+
+pub fn SumSig.from_bytes(depth: u64, bytes: [u8]) -> SumSig fails { Error } {
+    check_depth(depth)?
+    if bytes.len() != sum_signature_size(depth) { fail .InvalidSignatureSize(bytes.len()) }
+    SumSig { depth, bytes: std.slice.to_vec(bytes) }
+}
+
+pub fn SumSig.as_bytes(sig: SumSig) -> [u8] from { sig } { sig.bytes.view_of() }
+
+pub fn SumSig.depth(sig: SumSig) -> u64 { sig.depth }
+
+/// Checks the signature of `message` in `period` under the root key `pk`.
+pub fn SumSig.verify(sig: SumSig, period: u32, pk: PublicKey, message: [u8]) fails { Error } {
+    check_period(period, sig.depth)?
+    let node = pk
+    for down in 0..sig.depth {
+        let i = sig.depth - down
+        let at = SIGMA_SIZE + (i - 1) * 64
+        let left = PublicKey { bytes: take32(sig.bytes, at) }
+        let right = PublicKey { bytes: take32(sig.bytes, at + 32) }
+        if left.hash_pair(right) != node { fail .InvalidHashComparison }
+        node = if in_right(period, i) { right } else { left }
+    }
+    verify_leaf(node, message, sig.bytes.view_of()[0..SIGMA_SIZE])?
+}
+
+/// A compact sum KES signature: `sigma || leaf key || sibling_1 || .. || sibling_d`.
+@derive(Eq)
+pub struct CompactSig {
+    priv depth: u64
+    priv bytes: Vec<u8>
+}
+
+pub fn CompactSig.from_bytes(depth: u64, bytes: [u8]) -> CompactSig fails { Error } {
+    check_depth(depth)?
+    if bytes.len() != compact_signature_size(depth) { fail .InvalidSignatureSize(bytes.len()) }
+    CompactSig { depth, bytes: std.slice.to_vec(bytes) }
+}
+
+pub fn CompactSig.as_bytes(sig: CompactSig) -> [u8] from { sig } { sig.bytes.view_of() }
+
+pub fn CompactSig.depth(sig: CompactSig) -> u64 { sig.depth }
+
+/// Checks the leaf signature and returns the root key it leads to, for the caller to compare.
+pub fn CompactSig.recompute(sig: CompactSig, period: u32, message: [u8]) -> PublicKey fails { Error } {
+    check_period(period, sig.depth)?
+    let node = PublicKey { bytes: take32(sig.bytes, SIGMA_SIZE) }
+    verify_leaf(node, message, sig.bytes.view_of()[0..SIGMA_SIZE])?
+    for i in 1..=sig.depth {
+        let sibling = PublicKey { bytes: take32(sig.bytes, SIGMA_SIZE + i * 32) }
+        node = if in_right(period, i) { sibling.hash_pair(node) } else { node.hash_pair(sibling) }
+    }
+    node
+}
+
+/// Checks the signature of `message` in `period` under the root key `pk`.
+pub fn CompactSig.verify(sig: CompactSig, period: u32, pk: PublicKey, message: [u8]) fails { Error } {
+    if sig.recompute(period, message)? != pk { fail .InvalidHashComparison }
+}
+
+/// Ed25519 under the rules of the ledger's libsodium, which are not those of `std.crypto`: that
+/// one also turns down keys with a small-order component.
+priv fn verify_leaf(pk: PublicKey, message: [u8], sigma: [u8]) fails { Error } {
+    let sig = pallas.crypto.ed25519.Signature.from_slice(sigma) catch { _ => fail .Ed25519Signature }
+    if !pallas.crypto.ed25519.PublicKey.new(pk.bytes).verify(message, sig) { fail .Ed25519Signature }
+}

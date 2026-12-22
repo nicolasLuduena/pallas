@@ -1,0 +1,140 @@
+namespace pallas.kes
+
+// Real blocks: every Shelley-based block under test_data, with the hot key and period its own
+// operational certificate gives.
+
+/// What KES validation needs of a header, in any era since Shelley.
+priv struct Header {
+    slot: u64
+    hot_key: Vec<u8>
+    kes_start: u64
+    /// The signed bytes, as they are on the wire.
+    body: Vec<u8>
+    signature: Vec<u8>
+}
+
+/// Reads the header of a block in its era wrapper, `[era, [header, ..]]`. `.None` for Byron.
+priv fn read_block(mut d: pallas.codec.Decoder, block: [u8]) -> Option<Header> fails { pallas.codec.Error } {
+    let _ = d.array(block)?
+    let era = d.u64(block)?
+    if era < 2 { return .None }
+    let _ = d.array(block)?
+    // 2 to 5 are Shelley to Alonzo, under TPraos; Babbage and later are under Praos.
+    .Some(read_header(mut d, block, era >= 6)?)
+}
+
+/// Reads `[body, signature]`.
+priv fn read_header(mut d: pallas.codec.Decoder, block: [u8], praos: bool) -> Header fails { pallas.codec.Error } {
+    let _ = d.array(block)?
+    let start = d
+    let _ = d.array(block)?
+    let _ = d.u64(block)?
+    let slot = d.u64(block)?
+    // previous hash, issuer key, VRF key, one VRF result (Praos) or two (TPraos)
+    let skipped: u64 = if praos { 4 } else { 5 }
+    for _ in 0..skipped { d.skip(block)? }
+    // body size and hash
+    d.skip(block)?
+    d.skip(block)?
+    if praos { let _ = d.array(block)? }
+    let hot_key = d.bytes(block)?
+    let _ = d.u64(block)?
+    let kes_start = d.u64(block)?
+    let end = start
+    end.skip(block)?
+    let body = std.slice.to_vec(end.since(start, block))
+    d = end
+    let signature = d.bytes(block)?
+    Header { slot, hot_key: move hot_key, kes_start, body: move body, signature: move signature }
+}
+
+/// `slotsPerKESPeriod` of mainnet, preprod, preview, the old testnet and Musashi.
+priv const SLOTS_PER_KES_PERIOD: u64 = 129_600
+
+/// These four come from some test network with shorter periods. It is not recorded which, and
+/// 86400 is inferred: the only period each signature verifies at gives, for all four slots
+/// together, a length between 85829 and 86547.
+priv const SHORT_PERIOD_BLOCKS: [str; 4] = ["babbage1.block", "babbage2.block", "babbage3.block", "babbage6.block"]
+
+priv fn verify_header(h: Header, period: u32) fails { Error } {
+    let sig = SumSig.from_bytes(CARDANO_DEPTH, h.signature)?
+    sig.verify(period, PublicKey.from_bytes(h.hot_key)?, h.body)?
+}
+
+test "every Shelley-based block in test_data verifies at its own KES period only" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for entry in std.sys.Fs.list("../test_data")? {
+            if !entry.name.ends_with(".block") { continue }
+            let block = std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/${entry.name}")?.trim())?
+            let d = pallas.codec.Decoder.new(block)?
+            if read_block(mut d, block)? is .Some(h) {
+                let slots = SLOTS_PER_KES_PERIOD
+                for name in SHORT_PERIOD_BLOCKS { if entry.name == name { slots = 86_400 } }
+                let right = (h.slot / slots - h.kes_start).to_u32()
+                for period in 0..total_periods(CARDANO_DEPTH) {
+                    assert (try verify_header(h, period)).is_ok() == (period == right)
+                }
+                h.body[h.body.len() - 1] ^= 1
+                assert (try verify_header(h, right)).err() == .Some(Error.Ed25519Signature)
+                checked += 1
+            }
+        }
+        assert checked == 63
+    }
+}
+
+/// Verifies every block of an immutable chunk file and returns how many there were.
+priv fn check_chunk(name: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, pallas.codec.Error, Error } {
+    let chunk = std.sys.Fs.read("../test_data/$name.chunk")?
+    let checked: u64 = 0
+    let at = pallas.codec.Decoder.new(chunk)?
+    while at.at() < chunk.len() {
+        let d = at
+        if read_block(mut d, chunk)? is .Some(h) {
+            verify_header(h, (h.slot / SLOTS_PER_KES_PERIOD - h.kes_start).to_u32())?
+            checked += 1
+        }
+        at.skip(chunk)?
+    }
+    checked
+}
+
+test "every block of chunk 01285 carries a valid KES signature" {
+    provide { std.sys.Host } { assert check_chunk("01285")? == 864 }
+}
+
+test "every block of chunks 01836 and 02019 carries a valid KES signature" {
+    provide { std.sys.Host } {
+        assert check_chunk("01836")? == 913
+        assert check_chunk("02019")? == 5
+    }
+}
+
+/// Headers forged by the Haskell node's test generator, some then spoiled on purpose; the file is
+/// Amaru's (see README.md of the VRF package).
+test "KES verdicts on the headers of the Haskell generator" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("pkg/vrf/vectors/headers/haskell.json")?
+        let cases = std.json.Cursor.new(text)
+        let good: u64 = 0
+        let bad: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let title = c.field("title")?.as_str()?
+            let raw = std.enc.hex_decode_vec(c.field("header")?.as_str()?)?
+            let d = pallas.codec.Decoder.new(raw)?
+            let h = read_header(mut d, raw, true)?
+            let now = h.slot / c.field("context")?.field("praosSlotsPerKESPeriod")?.as_u64()?
+            // The last four of the file change the body after signing it, and only say so for the VRF
+            // or the certificate.
+            let spoiled = title.contains("KES") || title.starts_with("VRF proof") || title.starts_with("operational certificate")
+            let ok = if now < h.kes_start { false } else {
+                (try verify_header(h, std.num.min(now - h.kes_start, 0xffff_ffff).to_u32())).is_ok()
+            }
+            assert ok == !spoiled
+            if ok { good += 1 } else { bad += 1 }
+        }
+        assert good == 76
+        assert bad == 31
+    }
+}

@@ -1,0 +1,73 @@
+namespace pallas.kes
+
+// The proptest suite of `summed_kes_tests.rs`, with inputs drawn from a fixed counter.
+
+priv const CASES: u64 = 8
+
+/// The key grown from a seed that is unique to `n`, and its public key.
+priv fn case_key(n: u64) -> (SecretKey, PublicKey) fails { Error } {
+    let seed: [u8; 32] = [0; 32]
+    child_seed("case ${n}", 0, mut seed)
+    SecretKey.keygen(6, mut seed)?
+}
+
+test "public key derivation is correct and starts at period 0" {
+    for n in 0..CASES {
+        let (sk, pk) = case_key(n)?
+        defer SecretKey.wipe(move sk)
+        assert sk.to_pk() == pk
+        assert sk.period() == 0
+    }
+}
+
+test "different seeds give different keys and signatures" {
+    let (a, pk_a) = case_key(0)?
+    defer SecretKey.wipe(move a)
+    let (b, pk_b) = case_key(1)?
+    defer SecretKey.wipe(move b)
+    assert !std.slice.eq(a.as_bytes(), b.as_bytes())
+    assert pk_a != pk_b
+    assert a.sign("m") != b.sign("m")
+    assert a.sign("m") != a.sign("n")
+}
+
+test "verification accepts its own message and key only" {
+    for n in 0..CASES {
+        let (sk, pk) = case_key(n)?
+        defer SecretKey.wipe(move sk)
+        let (other, other_pk) = case_key(n + CASES)?
+        other.wipe()
+        let msg = "message ${n}"
+        let sig = sk.sign(msg)
+        sig.verify(0, pk, msg)?
+        assert (try sig.verify(0, pk, "other")).err() == .Some(Error.Ed25519Signature)
+        assert (try sig.verify(0, other_pk, msg)).err() == .Some(Error.InvalidHashComparison)
+        let compact = sk.sign_compact(msg)
+        compact.verify(0, pk, msg)?
+        assert (try compact.verify(0, pk, "other")).err() == .Some(Error.Ed25519Signature)
+        assert (try compact.verify(0, other_pk, msg)).err() == .Some(Error.InvalidHashComparison)
+    }
+}
+
+test "n updates behave correctly" {
+    let msg = "tolon"
+    for n in 1u32..10 {
+        let (sk, pk) = case_key(n.to_u64())?
+        defer SecretKey.wipe(move sk)
+        let first = sk.sign(msg)
+        for _ in 0..n { sk.update()? }
+        let sig = sk.sign(msg)
+        let compact = sk.sign_compact(msg)
+        sig.verify(n, pk, msg)?
+        compact.verify(n, pk, msg)?
+        assert sk.period() == n
+        assert first != sig
+        for i in 0..n {
+            // A sibling leaf shares every hash, so only the leaf signature gives it away.
+            let sibling = n - i == 1 && n % 2 == 1
+            let want = if sibling { Error.Ed25519Signature } else { Error.InvalidHashComparison }
+            assert (try sig.verify(i, pk, msg)).err() == .Some(want)
+            assert (try compact.verify(i, pk, msg)).err() == .Some(Error.InvalidHashComparison)
+        }
+    }
+}

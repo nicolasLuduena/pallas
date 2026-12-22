@@ -1,0 +1,170 @@
+namespace pallas.kes
+
+// The Rust unit tests of `summed_kes.rs`, run over every depth, and the depth 0 ones it lacks.
+
+priv const TILIN: [u8; 5] = b"tilin"
+
+priv fn zero_key(depth: u64) -> (SecretKey, PublicKey) fails { Error } {
+    let seed: [u8; 32] = [0; 32]
+    SecretKey.keygen(depth, mut seed)?
+}
+
+/// An `assert` in a function that is not a test and owns a linear value is refused by the
+/// compiler (`linear_not_consumed`, whatever `defer` does), so helpers assert through this.
+priv fn expect(ok: bool) { assert ok }
+
+priv fn check_all_periods(depth: u64) fails { Error } {
+    let (sk, pk) = zero_key(depth)?
+    defer SecretKey.wipe(move sk)
+    let last = total_periods(depth) - 1
+    for period in 0..=last {
+        expect(sk.period() == period)
+        expect(sk.to_pk() == pk)
+        sk.sign(TILIN).verify(period, pk, TILIN)?
+        sk.sign_compact(TILIN).verify(period, pk, TILIN)?
+        if period < last { sk.update()? }
+    }
+    expect((try sk.update()).err() == .Some(Error.KeyCannotBeUpdatedMore))
+    expect(sk.period() == last)
+}
+
+test "depth 0 signs in one period" { check_all_periods(0)? }
+test "depth 1 signs in every period" { check_all_periods(1)? }
+test "depth 2 signs in every period" { check_all_periods(2)? }
+test "depth 3 signs in every period" { check_all_periods(3)? }
+test "depth 4 signs in every period" { check_all_periods(4)? }
+
+test "depth 7 signs in its first and second period" {
+    let (sk, pk) = zero_key(7)?
+    defer SecretKey.wipe(move sk)
+    sk.sign(TILIN).verify(0, pk, TILIN)?
+    sk.update()?
+    sk.sign_compact(TILIN).verify(1, pk, TILIN)?
+}
+
+test "sizes are those of cardano-base" {
+    assert secret_key_size(0) == 32
+    assert secret_key_size(6) == 608
+    assert sum_signature_size(6) == 448
+    assert compact_signature_size(0) == 96
+    assert compact_signature_size(6) == 288
+}
+
+test "keygen zeroes the seed" {
+    let seed: [u8; 32] = [7; 32]
+    let (sk, _) = SecretKey.keygen(3, mut seed)?
+    sk.wipe()
+    let zero: [u8; 32] = [0; 32]
+    assert seed == zero
+}
+
+priv fn holds(bytes: [u8], needle: [u8]) -> bool {
+    for at in 0..=bytes.len() - needle.len() {
+        if std.slice.eq(bytes[at..at + needle.len()], needle) { return true }
+    }
+    false
+}
+
+test "update leaves no secret of an earlier period in the key" {
+    let (sk, _) = zero_key(4)?
+    defer SecretKey.wipe(move sk)
+    let spent: Vec<[u8; 32]> = []
+    let last = total_periods(4) - 1
+    for period in 0..last {
+        // The leaf seed dies now; so does the seed the next update grows from.
+        spent.push(take32(sk.as_bytes(), 0))
+        let next = period + 1
+        let i: u64 = 1
+        while !in_right(next, i) { i += 1 }
+        let grown_from = take32(sk.as_bytes(), level_at(i))
+        // Consumed, unless it is itself the new leaf seed, which a level 1 node makes it.
+        if i > 1 { spent.push(grown_from) }
+        sk.update()?
+        for old in spent { assert !holds(sk.as_bytes()[0..secret_key_size(4)], old) }
+    }
+}
+
+test "a spent right seed is zero in the key" {
+    let (sk, _) = zero_key(2)?
+    defer SecretKey.wipe(move sk)
+    let zero: [u8; 32] = [0; 32]
+    sk.update()?
+    assert take32(sk.as_bytes(), level_at(1)) == zero
+    assert take32(sk.as_bytes(), level_at(2)) != zero
+    sk.update()?
+    assert take32(sk.as_bytes(), level_at(1)) != zero
+    assert take32(sk.as_bytes(), level_at(2)) == zero
+}
+
+test "keys, signatures and public keys survive a round trip through bytes" {
+    for depth in 0..=MAX_DEPTH {
+        let (sk, pk) = zero_key(depth)?
+        defer SecretKey.wipe(move sk)
+        assert PublicKey.from_bytes(pk.bytes)? == pk
+        let copy = SecretKey.from_bytes(depth, std.slice.to_vec(sk.as_bytes()))?
+        let sum = copy.sign(TILIN)
+        let compact = copy.sign_compact(TILIN)
+        copy.wipe()
+        assert sum.as_bytes().len() == sum_signature_size(depth)
+        assert compact.as_bytes().len() == compact_signature_size(depth)
+        let sum_back = SumSig.from_bytes(depth, sum.as_bytes())?
+        assert sum_back == sum
+        sum_back.verify(0, pk, TILIN)?
+        let compact_back = CompactSig.from_bytes(depth, compact.as_bytes())?
+        assert compact_back == compact
+        compact_back.verify(0, pk, TILIN)?
+    }
+}
+
+test "wrong sizes and depths fail" {
+    assert (try PublicKey.from_bytes(b"abc")) == .Err(Error.InvalidPublicKeySize(3))
+    assert (try SumSig.from_bytes(6, b"abc")).err() == .Some(Error.InvalidSignatureSize(3))
+    assert (try CompactSig.from_bytes(6, b"abc")).err() == .Some(Error.InvalidSignatureSize(3))
+    assert (try SumSig.from_bytes(8, b"abc")).err() == .Some(Error.InvalidDepth(8))
+    let bad_key = try { SecretKey.from_bytes(6, [1, 2, 3])?.wipe() }
+    assert bad_key.err() == .Some(Error.InvalidSecretKeySize(3))
+    let seed: [u8; 32] = [0; 32]
+    let too_deep = try {
+        let (sk, _) = SecretKey.keygen(std.u64.MAX, mut seed)?
+        sk.wipe()
+    }
+    assert too_deep.err() == .Some(Error.InvalidDepth(std.u64.MAX))
+}
+
+test "a period past the end fails to sign, load and verify" {
+    let (sk, pk) = zero_key(2)?
+    defer SecretKey.wipe(move sk)
+    let raw = std.slice.to_vec(sk.as_bytes())
+    raw[raw.len() - 1] = 4
+    let loaded = try { SecretKey.from_bytes(2, move raw)?.wipe() }
+    assert loaded.err() == .Some(Error.InvalidPeriod { period: 4, depth: 2 })
+    for _ in 0..3 { sk.update()? }
+    let sum = sk.sign(TILIN)
+    let compact = sk.sign_compact(TILIN)
+    sum.verify(3, pk, TILIN)?
+    // Rust accepts the last period's signature for these: see DEVIATIONS.md.
+    for period in [4u32, 5, 7, 4_294_967_295] {
+        assert (try sum.verify(period, pk, TILIN)).err() == .Some(Error.InvalidPeriod { period, depth: 2 })
+        assert (try compact.verify(period, pk, TILIN)).err() == .Some(Error.InvalidPeriod { period, depth: 2 })
+    }
+}
+
+test "changing any byte of a signature breaks it" {
+    let (sk, pk) = zero_key(2)?
+    defer SecretKey.wipe(move sk)
+    sk.update()?
+    let sum = std.slice.to_vec(sk.sign(TILIN).as_bytes())
+    for i in 0..sum.len() {
+        sum[i] = sum[i] ^ 1
+        assert (try SumSig.from_bytes(2, sum)?.verify(1, pk, TILIN)).is_err()
+        sum[i] = sum[i] ^ 1
+    }
+    SumSig.from_bytes(2, sum)?.verify(1, pk, TILIN)?
+    let compact = std.slice.to_vec(sk.sign_compact(TILIN).as_bytes())
+    for i in 0..compact.len() {
+        compact[i] = compact[i] ^ 1
+        assert (try CompactSig.from_bytes(2, compact)?.verify(1, pk, TILIN)).is_err()
+        compact[i] = compact[i] ^ 1
+    }
+    CompactSig.from_bytes(2, compact)?.verify(1, pk, TILIN)?
+}
