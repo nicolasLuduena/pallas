@@ -86,26 +86,3 @@ impl pallas.codec.Cbor for Point {
         }
     }
 }
-
-/// One CBOR item kept as it came, so an envelope can carry a payload it does not interpret.
-@derive(Eq)
-pub struct AnyCbor {
-    pub bytes: Vec<u8>
-}
-
-pub fn AnyCbor.from_encode<T: pallas.codec.Cbor>(x: T) -> AnyCbor {
-    AnyCbor { bytes: pallas.codec.to_vec(x) }
-}
-
-pub fn AnyCbor.decode_as<T: pallas.codec.Cbor>(a: AnyCbor) -> T fails { pallas.codec.Error } {
-    pallas.codec.decode<T>(a.bytes)?
-}
-
-impl pallas.codec.Cbor for AnyCbor {
-    fn encode(x: Self, mut e: cbor.Encoder) { e.raw(x.bytes) }
-    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
-        let from = d.at()
-        d.skip(data)?
-        AnyCbor { bytes: std.slice.to_vec(data[from..d.at()]) }
-    }
-}

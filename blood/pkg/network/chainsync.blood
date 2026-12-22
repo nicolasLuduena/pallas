@@ -1,12 +1,43 @@
-/// Chain-sync: follow the chain of a peer (n2n protocol 2, headers) or a local node (n2c protocol 5,
-/// whole blocks).
+/// Chain-sync: follow the chain of a peer (n2n protocol 2, headers) or of a local node (n2c
+/// protocol 5, whole blocks).
 namespace pallas.network.chainsync
+
+/// Largest node-to-node message, in every state (`byteLimitsChainSync`).
+pub const MESSAGE_SIZE_LIMIT: u64 = 65_535
+
+/// Ingress limits (`chainSyncProtocolLimits`): 300 pipelined headers of 1,400 bytes for the client,
+/// one full `FindIntersect` for the server.
+pub const CLIENT_INGRESS_LIMIT: u64 = 464_640
+pub const SERVER_INGRESS_LIMIT: u64 = 72_141
+
+/// The reference bounds node-to-client traffic only by this (`maximumMiniProtocolLimits`).
+pub const LOCAL_INGRESS_LIMIT: u64 = 0xffff_ffff
+
+/// Time limits (`timeLimitsChainSync`). The server has a random time between the two `MUST_REPLY`
+/// limits to come up with a block, so that nodes don't all drop their peers at once.
+pub const IDLE_TIME_LIMIT: u64 = 3_373 * pallas.network.SECOND
+pub const REPLY_TIME_LIMIT: u64 = 10 * pallas.network.SECOND
+pub const MIN_MUST_REPLY_TIME_LIMIT: u64 = 601 * pallas.network.SECOND
+pub const MAX_MUST_REPLY_TIME_LIMIT: u64 = 911 * pallas.network.SECOND
 
 /// The point a peer considers its tip, and its block number.
 @derive(Eq, Show)
 pub struct Tip {
     pub point: pallas.network.Point
     pub block_number: u64
+}
+
+impl pallas.codec.Cbor for Tip {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        pallas.codec.Cbor.encode(x.point, mut e)
+        e.u64(x.block_number)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let point: pallas.network.Point = pallas.codec.Cbor.decode(mut d, data)?
+        Tip { point, block_number: d.u64(data)? }
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -18,7 +49,7 @@ pub enum State {
     Done
 }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub enum Message<C> {
     RequestNext
     AwaitReply
@@ -38,8 +69,15 @@ impl pallas.network.Phase for State {
             .Done => .Nobody
         }
     }
-    fn size_limit(_s: Self) -> u64 { 65_535 }
-    fn time_limit(_s: Self) -> Option<u64> { .None }
+    fn size_limit(_s: Self) -> u64 { MESSAGE_SIZE_LIMIT }
+    fn time_limit(s: Self) -> Option<u64> {
+        match s {
+            .Idle => .Some(IDLE_TIME_LIMIT)
+            .CanAwait | .Intersect => .Some(REPLY_TIME_LIMIT)
+            .MustReply => .Some(MAX_MUST_REPLY_TIME_LIMIT)
+            .Done => .None
+        }
+    }
 }
 
 impl<C> pallas.network.Step<State> for Message<C> {
@@ -56,8 +94,347 @@ impl<C> pallas.network.Step<State> for Message<C> {
     }
 }
 
-test "x" {
-    let m: Message<u64> = .RequestNext
-    let s: State = pallas.network.check_outbound(State.Idle, .Client, m)?
-    assert s == .CanAwait
+impl<C: pallas.codec.Cbor> pallas.codec.Cbor for Message<C> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .RequestNext => pallas.network.wire.open_label(mut e, 1, 0)
+            .AwaitReply => pallas.network.wire.open_label(mut e, 1, 1)
+            .RollForward { content, tip } => {
+                pallas.network.wire.open_label(mut e, 3, 2)
+                C.encode(content, mut e)
+                pallas.codec.Cbor.encode(tip, mut e)
+            }
+            .RollBackward { point, tip } => {
+                pallas.network.wire.open_label(mut e, 3, 3)
+                pallas.codec.Cbor.encode(point, mut e)
+                pallas.codec.Cbor.encode(tip, mut e)
+            }
+            .FindIntersect(points) => {
+                pallas.network.wire.open_label(mut e, 2, 4)
+                pallas.codec.Cbor.encode(points, mut e)
+            }
+            .IntersectFound { point, tip } => {
+                pallas.network.wire.open_label(mut e, 3, 5)
+                pallas.codec.Cbor.encode(point, mut e)
+                pallas.codec.Cbor.encode(tip, mut e)
+            }
+            .IntersectNotFound(tip) => {
+                pallas.network.wire.open_label(mut e, 2, 6)
+                pallas.codec.Cbor.encode(tip, mut e)
+            }
+            .Done => pallas.network.wire.open_label(mut e, 1, 7)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (1, 0) => .RequestNext
+            (1, 1) => .AwaitReply
+            (3, 2) => {
+                let content = C.decode(mut d, data)?
+                .RollForward { content: move content, tip: pallas.codec.Cbor.decode(mut d, data)? }
+            }
+            (3, 3) => {
+                let point: pallas.network.Point = pallas.codec.Cbor.decode(mut d, data)?
+                .RollBackward { point, tip: pallas.codec.Cbor.decode(mut d, data)? }
+            }
+            (2, 4) => .FindIntersect(pallas.codec.Cbor.decode(mut d, data)?)
+            (3, 5) => {
+                let point: pallas.network.Point = pallas.codec.Cbor.decode(mut d, data)?
+                .IntersectFound { point, tip: pallas.codec.Cbor.decode(mut d, data)? }
+            }
+            (2, 6) => .IntersectNotFound(pallas.codec.Cbor.decode(mut d, data)?)
+            (1, 7) => .Done
+            _ => fail at.error("unknown variant for chainsync message")
+        }
+    }
+}
+
+/// A block header as node-to-node chain-sync carries it: the index of its era, and its CBOR.
+@derive(Eq, Show)
+pub enum HeaderContent {
+    /// Era 0. The prefix is the kind of block, epoch boundary (0) or main (1), and its size.
+    Byron { prefix: (u8, u64), cbor: Vec<u8> }
+    /// Era 1, Shelley, and up.
+    Later { variant: u8, cbor: Vec<u8> }
+}
+
+/// The index of the header's era; 0 is Byron.
+pub fn HeaderContent.variant(h: HeaderContent) -> u8 {
+    match h {
+        .Byron { .. } => 0
+        .Later { variant, .. } => variant
+    }
+}
+
+pub fn HeaderContent.byron_prefix(h: HeaderContent) -> Option<(u8, u64)> {
+    match h {
+        .Byron { prefix, .. } => .Some(prefix)
+        .Later { .. } => .None
+    }
+}
+
+pub fn HeaderContent.cbor(h: HeaderContent) -> [u8] {
+    match h {
+        .Byron { cbor, .. } => cbor.view_of()
+        .Later { cbor, .. } => cbor.view_of()
+    }
+}
+
+impl pallas.codec.Cbor for HeaderContent {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.variant().to_u64())
+        if x is .Byron { prefix, .. } {
+            e.array(2)
+            e.array(2)
+            e.u64(prefix.0.to_u64())
+            e.u64(prefix.1)
+        }
+        pallas.network.wire.encode_wrapped(mut e, x.cbor())
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let variant = d.u8(data)?
+        if variant > 0 {
+            return .Later { variant, cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
+        }
+        pallas.network.wire.array_of(mut d, data, 2)?
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let kind = d.u8(data)?
+        let size = d.u64(data)?
+        .Byron { prefix: (kind, size), cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
+    }
+}
+
+/// A whole block, era wrapper included, as node-to-client chain-sync carries it.
+@derive(Eq, Show)
+pub struct BlockContent {
+    pub cbor: Vec<u8>
+}
+
+impl pallas.codec.Cbor for BlockContent {
+    fn encode(x: Self, mut e: cbor.Encoder) { pallas.network.wire.encode_wrapped(mut e, x.cbor) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        BlockContent { cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
+    }
+}
+
+/// Stands for content the caller has no use for. Written as `null`.
+@derive(Copy, Eq, Show)
+pub struct SkippedContent {}
+
+impl pallas.codec.Cbor for SkippedContent {
+    fn encode(_x: Self, mut e: cbor.Encoder) { e.null() }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        d.skip(data)?
+        SkippedContent {}
+    }
+}
+
+/// What the server had for us.
+@derive(Eq, Show)
+pub enum NextResponse<C> {
+    RollForward { content: C, tip: Tip }
+    RollBackward { point: pallas.network.Point, tip: Tip }
+    /// We are at the tip. The next block follows on its own.
+    Await
+}
+
+/// Follows a chain with contents `C`: [[HeaderContent]] from a peer, [[BlockContent]] from a node.
+pub struct Client<C> {
+    pub session: pallas.network.Session<State>
+    /// How long to wait for a block once at the tip; `.None` is for ever, for peers we trust.
+    priv must_reply_ns: Option<u64>
+    priv phantom: Option<C> = .None
+}
+
+/// A client of a peer. `must_reply_ns` bounds the wait for a block once at the tip: take it from
+/// [[must_reply_time_limit]], or `.None` for a peer that is trusted.
+pub fn Client.n2n(mut p: pallas.network.multiplexer.Plexer, must_reply_ns: Option<u64>) -> Client<HeaderContent> {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_CHAIN_SYNC, CLIENT_INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel), must_reply_ns }
+}
+
+/// A client of a local node, which is trusted: no size or time limits apply.
+pub fn Client.n2c(mut p: pallas.network.multiplexer.Plexer) -> Client<BlockContent> {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2C_CHAIN_SYNC, LOCAL_INGRESS_LIMIT)
+    let session: pallas.network.Session<State> = pallas.network.Session.new(State.Idle, .Client, channel)
+    session.set_size_limit(LOCAL_INGRESS_LIMIT)
+    session.disable_time_limits()
+    Client { session: move session, must_reply_ns: .None }
+}
+
+/// Maps a random number to a time limit for the wait at the tip, evenly over the range the
+/// reference node draws from.
+pub fn must_reply_time_limit(random: u64) -> u64 {
+    MIN_MUST_REPLY_TIME_LIMIT + random % (MAX_MUST_REPLY_TIME_LIMIT - MIN_MUST_REPLY_TIME_LIMIT + 1)
+}
+
+pub fn Client.state<C>(c: Client<C>) -> State { c.session.state }
+
+pub fn Client.is_done<C>(c: Client<C>) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency<C>(c: Client<C>) -> bool { c.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Client.disable_size_limits<C>(mut c: Client<C>) { c.session.set_size_limit(std.u64.MAX) }
+
+pub fn Client.send_find_intersect<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer, points: Vec<pallas.network.Point>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .FindIntersect(points.clone())
+    c.session.send(mut p, m)?
+}
+
+/// The first of our points the server's chain holds, if any, and the server's tip.
+pub fn Client.recv_intersect_response<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> (Option<pallas.network.Point>, Tip)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = c.session.recv(mut p)?
+    match m {
+        .IntersectFound { point, tip } => (.Some(point.clone()), tip.clone())
+        .IntersectNotFound(tip) => (.None, tip.clone())
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Client.find_intersect<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer, points: Vec<pallas.network.Point>) -> (Option<pallas.network.Point>, Tip)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_find_intersect(mut p, points)?
+    c.recv_intersect_response(mut p)?
+}
+
+pub fn Client.send_request_next<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .RequestNext
+    c.session.send(mut p, m)?
+}
+
+priv fn next_response<C: std.Clone>(m: Message<C>) -> NextResponse<C> fails { pallas.network.Error } {
+    match m {
+        .RollForward { content, tip } => .RollForward { content: content.clone(), tip: tip.clone() }
+        .RollBackward { point, tip } => .RollBackward { point: point.clone(), tip: tip.clone() }
+        .AwaitReply => .Await
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Client.recv_while_can_await<C: pallas.codec.Cbor + std.Clone>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> NextResponse<C>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    if c.session.state == .CanAwait { c.session.set_next_time_limit(c.must_reply_ns) }
+    let m: Message<C> = c.session.recv(mut p)?
+    next_response(m)?
+}
+
+pub fn Client.recv_while_must_reply<C: pallas.codec.Cbor + std.Clone>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> NextResponse<C>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = c.session.recv(mut p)?
+    next_response(m)?
+}
+
+pub fn Client.request_next<C: pallas.codec.Cbor + std.Clone>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> NextResponse<C>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_request_next(mut p)?
+    c.recv_while_can_await(mut p)?
+}
+
+/// Asks for the next block, or waits for the one already asked for.
+pub fn Client.request_or_await_next<C: pallas.codec.Cbor + std.Clone>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> NextResponse<C>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    if c.has_agency() { c.request_next(mut p)? } else { c.recv_while_must_reply(mut p)? }
+}
+
+pub fn Client.intersect_origin<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> pallas.network.Point
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let r = c.find_intersect(mut p, [.Origin])?
+    r.0.clone() ?? fail .IntersectionNotFound
+}
+
+/// Moves to the server's current tip.
+pub fn Client.intersect_tip<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer) -> pallas.network.Point
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let at = c.find_intersect(mut p, [.Origin])?
+    let r = c.find_intersect(mut p, [at.1.point.clone()])?
+    r.0.clone() ?? fail .IntersectionNotFound
+}
+
+pub fn Client.send_done<C: pallas.codec.Cbor>(mut c: Client<C>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .Done
+    c.session.send(mut p, m)?
+}
+
+/// What a client asks of us.
+@derive(Eq, Show)
+pub enum ClientRequest {
+    Intersect(Vec<pallas.network.Point>)
+    RequestNext
+}
+
+pub struct Server<C> {
+    pub session: pallas.network.Session<State>
+    priv phantom: Option<C> = .None
+}
+
+pub fn Server.n2n(mut p: pallas.network.multiplexer.Plexer) -> Server<HeaderContent> {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_CHAIN_SYNC, SERVER_INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+/// A server for local clients, which are trusted: no size or time limits apply.
+pub fn Server.n2c(mut p: pallas.network.multiplexer.Plexer) -> Server<BlockContent> {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2C_CHAIN_SYNC, LOCAL_INGRESS_LIMIT)
+    let session: pallas.network.Session<State> = pallas.network.Session.new(State.Idle, .Server, channel)
+    session.set_size_limit(LOCAL_INGRESS_LIMIT)
+    session.disable_time_limits()
+    Server { session: move session }
+}
+
+pub fn Server.state<C>(s: Server<C>) -> State { s.session.state }
+
+pub fn Server.is_done<C>(s: Server<C>) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency<C>(s: Server<C>) -> bool { s.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Server.disable_size_limits<C>(mut s: Server<C>) { s.session.set_size_limit(std.u64.MAX) }
+
+/// Receives the client's next request, or `.None` once it is done.
+pub fn Server.recv_while_idle<C: pallas.codec.Cbor>(mut s: Server<C>, mut p: pallas.network.multiplexer.Plexer) -> Option<ClientRequest>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = s.session.recv(mut p)?
+    match m {
+        .FindIntersect(points) => .Some(.Intersect(points.clone()))
+        .RequestNext => .Some(.RequestNext)
+        .Done => .None
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Server.send_intersect_not_found<C: pallas.codec.Cbor>(mut s: Server<C>, mut p: pallas.network.multiplexer.Plexer, tip: Tip)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .IntersectNotFound(tip.clone())
+    s.session.send(mut p, m)?
+}
+
+pub fn Server.send_intersect_found<C: pallas.codec.Cbor>(mut s: Server<C>, mut p: pallas.network.multiplexer.Plexer, point: pallas.network.Point, tip: Tip)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .IntersectFound { point: point.clone(), tip: tip.clone() }
+    s.session.send(mut p, m)?
+}
+
+pub fn Server.send_roll_forward<C: pallas.codec.Cbor>(mut s: Server<C>, mut p: pallas.network.multiplexer.Plexer, move content: C, tip: Tip)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.RollForward { content: move content, tip: tip.clone() })?
+}
+
+pub fn Server.send_roll_backward<C: pallas.codec.Cbor>(mut s: Server<C>, mut p: pallas.network.multiplexer.Plexer, point: pallas.network.Point, tip: Tip)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .RollBackward { point: point.clone(), tip: tip.clone() }
+    s.session.send(mut p, m)?
+}
+
+pub fn Server.send_await_reply<C: pallas.codec.Cbor>(mut s: Server<C>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<C> = .AwaitReply
+    s.session.send(mut p, m)?
 }

@@ -1,0 +1,195 @@
+/// Local transaction submission (n2c protocol 6), generic over the transaction and over the reason
+/// for a rejection. The local message submission of DMQ nodes (protocol 14) is the same protocol
+/// with other contents.
+///
+/// For Cardano, use `Client<EraTx, AnyCbor>` until the ledger's rejection types are ported.
+namespace pallas.network.localtxsubmission
+
+/// The reference bounds node-to-client traffic only by this (`maximumMiniProtocolLimits`).
+pub const INGRESS_LIMIT: u64 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    Busy
+    Done
+}
+
+/// A transaction's CBOR and the index of its era.
+@derive(Eq, Show)
+pub struct EraTx {
+    pub era: u16
+    pub cbor: Vec<u8>
+}
+
+impl pallas.codec.Cbor for EraTx {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.era.to_u64())
+        pallas.network.wire.encode_wrapped(mut e, x.cbor)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let era = d.u16(data)?
+        EraTx { era, cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Message<Tx, Reject> {
+    SubmitTx(Tx)
+    AcceptTx
+    RejectTx(Reject)
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle => .Client
+            .Busy => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { INGRESS_LIMIT }
+    fn time_limit(_s: Self) -> Option<u64> { .None }
+}
+
+impl<Tx, Reject> pallas.network.Step<State> for Message<Tx, Reject> {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle, .SubmitTx(_)) => .Some(.Busy)
+            (.Idle, .Done) => .Some(.Done)
+            (.Busy, .AcceptTx | .RejectTx(_)) => .Some(.Idle)
+            _ => .None
+        }
+    }
+}
+
+impl<Tx: pallas.codec.Cbor, Reject: pallas.codec.Cbor> pallas.codec.Cbor for Message<Tx, Reject> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .SubmitTx(tx) => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                Tx.encode(tx, mut e)
+            }
+            .AcceptTx => pallas.network.wire.open_label(mut e, 1, 1)
+            .RejectTx(reason) => {
+                pallas.network.wire.open_label(mut e, 2, 2)
+                Reject.encode(reason, mut e)
+            }
+            .Done => pallas.network.wire.open_label(mut e, 1, 3)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => .SubmitTx(Tx.decode(mut d, data)?)
+            (1, 1) => .AcceptTx
+            (2, 2) => .RejectTx(Reject.decode(mut d, data)?)
+            (1, 3) => .Done
+            _ => fail at.error("unknown variant for localtxsubmission message")
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Response<Reject> {
+    Accepted
+    Rejected(Reject)
+}
+
+pub struct Client<Tx, Reject> {
+    pub session: pallas.network.Session<State>
+    priv phantom: Option<(Tx, Reject)> = .None
+}
+
+pub fn Client.new<Tx, Reject>(mut p: pallas.network.multiplexer.Plexer) -> Client<Tx, Reject> {
+    client_on(p.subscribe_client(pallas.network.PROTOCOL_N2C_TX_SUBMISSION, INGRESS_LIMIT))
+}
+
+/// A client on a channel of its own, for the protocols that share these messages.
+pub fn client_on<Tx, Reject>(channel: pallas.network.multiplexer.AgentChannel) -> Client<Tx, Reject> {
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel) }
+}
+
+pub fn Client.state<Tx, Reject>(c: Client<Tx, Reject>) -> State { c.session.state }
+
+pub fn Client.is_done<Tx, Reject>(c: Client<Tx, Reject>) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency<Tx, Reject>(c: Client<Tx, Reject>) -> bool { c.session.has_agency() }
+
+pub fn Client.send_submit_tx<Tx: pallas.codec.Cbor, Reject: pallas.codec.Cbor>(mut c: Client<Tx, Reject>, mut p: pallas.network.multiplexer.Plexer, move tx: Tx)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<Tx, Reject> = .SubmitTx(move tx)
+    c.session.send(mut p, m)?
+}
+
+pub fn Client.recv_submit_tx_response<Tx: pallas.codec.Cbor, Reject: pallas.codec.Cbor + std.Clone>(mut c: Client<Tx, Reject>, mut p: pallas.network.multiplexer.Plexer) -> Response<Reject>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<Tx, Reject> = c.session.recv(mut p)?
+    match m {
+        .AcceptTx => .Accepted
+        .RejectTx(reason) => .Rejected(reason.clone())
+        _ => fail .InvalidInbound
+    }
+}
+
+/// Submits a transaction and waits for the verdict.
+pub fn Client.submit_tx<Tx: pallas.codec.Cbor, Reject: pallas.codec.Cbor + std.Clone>(mut c: Client<Tx, Reject>, mut p: pallas.network.multiplexer.Plexer, move tx: Tx) -> Response<Reject>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_submit_tx(mut p, move tx)?
+    c.recv_submit_tx_response(mut p)?
+}
+
+pub fn Client.terminate_gracefully<Tx: pallas.codec.Cbor, Reject: pallas.codec.Cbor>(mut c: Client<Tx, Reject>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<Tx, Reject> = .Done
+    c.session.send(mut p, m)?
+}
+
+/// What a client asks of us.
+@derive(Eq, Show)
+pub enum Request<Tx> {
+    Submit(Tx)
+    Done
+}
+
+pub struct Server<Tx, Reject> {
+    pub session: pallas.network.Session<State>
+    priv phantom: Option<(Tx, Reject)> = .None
+}
+
+pub fn Server.new<Tx, Reject>(mut p: pallas.network.multiplexer.Plexer) -> Server<Tx, Reject> {
+    server_on(p.subscribe_server(pallas.network.PROTOCOL_N2C_TX_SUBMISSION, INGRESS_LIMIT))
+}
+
+/// A server on a channel of its own, for the protocols that share these messages.
+pub fn server_on<Tx, Reject>(channel: pallas.network.multiplexer.AgentChannel) -> Server<Tx, Reject> {
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+pub fn Server.state<Tx, Reject>(s: Server<Tx, Reject>) -> State { s.session.state }
+
+pub fn Server.is_done<Tx, Reject>(s: Server<Tx, Reject>) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency<Tx, Reject>(s: Server<Tx, Reject>) -> bool { s.session.has_agency() }
+
+pub fn Server.recv_next_request<Tx: pallas.codec.Cbor + std.Clone, Reject: pallas.codec.Cbor>(mut s: Server<Tx, Reject>, mut p: pallas.network.multiplexer.Plexer) -> Request<Tx>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<Tx, Reject> = s.session.recv(mut p)?
+    match m {
+        .SubmitTx(tx) => .Submit(tx.clone())
+        .Done => .Done
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Server.send_submit_tx_response<Tx: pallas.codec.Cbor, Reject: pallas.codec.Cbor>(mut s: Server<Tx, Reject>, mut p: pallas.network.multiplexer.Plexer, move response: Response<Reject>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<Tx, Reject> = match move response {
+        .Accepted => .AcceptTx
+        .Rejected(reason) => .RejectTx(move reason)
+    }
+    s.session.send(mut p, m)?
+}

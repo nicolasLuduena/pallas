@@ -77,8 +77,8 @@ impl pallas.codec.Cbor for Message {
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let at = d
         match pallas.network.wire.open_message(mut d, data)? {
-            (2, 0) => .KeepAlive(pallas.network.wire.word16(mut d, data)?)
-            (2, 1) => .ResponseKeepAlive(pallas.network.wire.word16(mut d, data)?)
+            (2, 0) => .KeepAlive(d.u16(data)?)
+            (2, 1) => .ResponseKeepAlive(d.u16(data)?)
             (1, 2) => .Done
             _ => fail at.error("unknown variant for keepalive message")
         }
