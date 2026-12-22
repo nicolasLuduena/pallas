@@ -1,0 +1,120 @@
+namespace pallas.secp256k1
+
+priv fn hex_field(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s == "-" { [] } else { std.enc.hex_decode_vec(s)? }
+}
+
+priv fn verdict(alg: str, key: [u8], msg: [u8], sig: [u8]) -> str {
+    let r = if alg == "ecdsa" {
+        try verify_ecdsa(key, msg, sig)
+    } else {
+        try verify_schnorr(key, msg, sig)
+    }
+    match r {
+        .Ok(ok) => std.text.show(ok)
+        .Err(.PublicKey) => "PublicKey"
+        .Err(.Signature) => "Signature"
+        .Err(.MessageHash) => "MessageHash"
+    }
+}
+
+/// Every line of a vector file: algorithm, key, message, signature, outcome.
+priv fn check_file(name: str, count: u64) needs { std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError, std.Malformed,
+} {
+    let lines = std.sys.Fs.read_text("pkg/secp256k1/vectors/$name")?.lines()
+    let n: u64 = 0
+    for line in lines {
+        if line.is_empty() { continue }
+        let f = line.split(" ")
+        let got = verdict(f[0], hex_field(f[1])?, hex_field(f[2])?, hex_field(f[3])?)
+        std.test.assert_eq(line, got, f[4])
+        n += 1
+    }
+    assert n == count
+}
+
+test "plutus conformance cases" {
+    provide { std.sys.Host } { check_file("conformance.txt", 48)? }
+}
+
+test "BIP-340 vectors" {
+    provide { std.sys.Host } { check_file("bip340.txt", 19)? }
+}
+
+test "wycheproof ecdsa vectors" {
+    provide { std.sys.Host } { check_file("wycheproof.txt", 526)? }
+}
+
+test "random and mutated signatures agree with libsecp256k1" {
+    provide { std.sys.Host } { check_file("random.txt", 600)? }
+}
+
+test "malformed arguments are reported key first, then signature, then hash" {
+    let key: [u8; 33] = [0; 33]
+    key[0] = 2
+    key[32] = 1
+    assert (try verify_ecdsa([], [], [])) is .Err(.PublicKey)
+    assert (try verify_ecdsa(key, [], [])) is .Err(.Signature)
+    let sig: [u8; 64] = [0; 64]
+    assert (try verify_ecdsa(key, [], sig)) is .Err(.MessageHash)
+    let hash: [u8; 32] = [0; 32]
+    assert (try verify_ecdsa(key, hash, sig)) is .Ok(false)
+    assert (try verify_schnorr([], [], [])) is .Err(.PublicKey)
+    assert (try verify_schnorr(key[1..], [], [])) is .Err(.Signature)
+}
+
+priv fn check_modulus(f: Modulus) needs { std.test.Asserts } {
+    assert f.m[0].wrapping_mul(f.inv) == std.u64.MAX
+    // one = 2^256 mod m = -m mod 2^256, since m is above 2^255
+    assert raw_sub([0, 0, 0, 0], f.m).0 == f.one
+    let two = add_mod(f.one, f.one, f)
+    let pow = f.one
+    for _ in 0..256 { pow = add_mod(pow, pow, f) }
+    assert pow == f.r2
+    assert raw_add(f.m2, [2, 0, 0, 0]).0 == f.m
+    assert mul_mod(two, inv_mod(two, f), f) == f.one
+    let top = raw_sub(f.m, [1, 0, 0, 0]).0
+    assert from_mont(to_mont(top, f), f) == top
+    assert mul_mod(to_mont(top, f), to_mont(top, f), f) == f.one
+    assert add_mod(top, [1, 0, 0, 0], f) == [0, 0, 0, 0]
+    assert sub_mod([0, 0, 0, 0], [1, 0, 0, 0], f) == top
+}
+
+test "moduli carry consistent constants" {
+    check_modulus(P)
+    check_modulus(N)
+    assert raw_sub(P.m, N.m).0 == P_MINUS_N
+    assert raw_add(raw_add(HALF_N, HALF_N).0, [1, 0, 0, 0]).0 == N.m
+    let s4 = raw_add(raw_add(SQRT, SQRT).0, raw_add(SQRT, SQRT).0).0
+    assert raw_sub(s4, [1, 0, 0, 0]).0 == P.m
+}
+
+priv fn same(p: Point, q: Point) -> bool {
+    let pzz = fmul(p.z, p.z)
+    let qzz = fmul(q.z, q.z)
+    fmul(p.x, qzz) == fmul(q.x, pzz)
+        && fmul(p.y, fmul(q.z, qzz)) == fmul(q.y, fmul(p.z, pzz))
+}
+
+test "addition covers infinity, doubling and opposite points" {
+    let zero: [u64; 4] = [0, 0, 0, 0]
+    let one: [u64; 4] = [1, 0, 0, 0]
+    let g = lift_x(GX, false).unwrap_or(INFINITY)
+    assert from_mont(g.y, P) == GY
+    let neg = Point { y: fsub(zero, g.y), ..g }
+    assert is_zero(add(g, neg).z)
+    assert same(add(g, INFINITY), g) && same(add(INFINITY, g), g)
+    assert is_zero(double(INFINITY).z) && is_zero(add(INFINITY, INFINITY).z)
+    // The same point under two z coordinates still doubles.
+    let g3 = add(double(g), g)
+    let g2 = add(g3, neg)
+    assert same(g2, double(g)) && g2.z != double(g).z
+    assert same(add(g2, double(g)), add(g3, g))
+    assert is_zero(add(g3, Point { y: fsub(zero, g3.y), ..g3 }).z)
+    let last = raw_sub(N.m, one).0
+    assert same(mul_add(last, zero, g), neg)
+    assert is_zero(mul_add(last, one, g).z)
+    assert is_zero(mul_add(zero, zero, g).z)
+    assert same(mul_add(one, one, g), double(g))
+}

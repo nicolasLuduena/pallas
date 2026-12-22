@@ -1,0 +1,104 @@
+/// The group of y^2 = x^3 + 7, in Jacobian coordinates (x/z^2, y/z^3) over Montgomery-form
+/// field elements. Variable time.
+namespace pallas.secp256k1
+
+/// z = 0 is the point at infinity.
+@derive(Copy)
+priv struct Point {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+}
+
+priv const INFINITY: Point = Point { x: [1, 0, 0, 0], y: [1, 0, 0, 0], z: [0, 0, 0, 0] }
+
+/// The generator, not in Montgomery form.
+priv const GX: [u64; 4] = [
+    0x59f2815b16f81798, 0x029bfcdb2dce28d9, 0x55a06295ce870b07, 0x79be667ef9dcbbac,
+]
+priv const GY: [u64; 4] = [
+    0x9c47d08ffb10d4b8, 0xfd17b448a6855419, 0x5da4fbfc0e1108a8, 0x483ada7726a3c465,
+]
+
+/// (p + 1) / 4: raising a square to it gives a square root, as p = 3 mod 4.
+priv const SQRT: [u64; 4] = [
+    0xffffffffbfffff0c, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff,
+]
+
+priv fn fmul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mul_mod(a, b, P) }
+
+priv fn fadd(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { add_mod(a, b, P) }
+
+priv fn fsub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { sub_mod(a, b, P) }
+
+/// The point with this plain x and the asked parity of y, or `.None` if x is not below p or
+/// not on the curve.
+priv fn lift_x(x: [u64; 4], odd: bool) -> Option<Point> {
+    if !less(x, P.m) { return .None }
+    let xm = to_mont(x, P)
+    let rhs = fadd(fmul(fmul(xm, xm), xm), to_mont([7, 0, 0, 0], P))
+    let y = pow_mod(rhs, SQRT, P)
+    if fmul(y, y) != rhs { return .None }
+    if is_odd(y) != odd { y = fsub([0, 0, 0, 0], y) }
+    .Some(Point { x: xm, y, z: P.one })
+}
+
+priv fn is_odd(a: [u64; 4]) -> bool { from_mont(a, P)[0] & 1 == 1 }
+
+/// dbl-2009-l. Infinity stays infinity, and the group has no point with y = 0.
+priv fn double(p: Point) -> Point {
+    let a = fmul(p.x, p.x)
+    let b = fmul(p.y, p.y)
+    let c = fmul(b, b)
+    let xb = fadd(p.x, b)
+    let half = fsub(fsub(fmul(xb, xb), a), c)
+    let d = fadd(half, half)
+    let e = fadd(fadd(a, a), a)
+    let x = fsub(fmul(e, e), fadd(d, d))
+    let c2 = fadd(c, c)
+    let c4 = fadd(c2, c2)
+    let yz = fmul(p.y, p.z)
+    Point { x, y: fsub(fmul(e, fsub(d, x)), fadd(c4, c4)), z: fadd(yz, yz) }
+}
+
+/// p + q for any two points, equal, opposite or infinite included.
+priv fn add(p: Point, q: Point) -> Point {
+    if is_zero(p.z) { return q }
+    if is_zero(q.z) { return p }
+    let pzz = fmul(p.z, p.z)
+    let qzz = fmul(q.z, q.z)
+    let u1 = fmul(p.x, qzz)
+    let s1 = fmul(p.y, fmul(q.z, qzz))
+    let h = fsub(fmul(q.x, pzz), u1)
+    let r = fsub(fmul(q.y, fmul(p.z, pzz)), s1)
+    if is_zero(h) {
+        return if is_zero(r) { double(p) } else { INFINITY }
+    }
+    let hh = fmul(h, h)
+    let hhh = fmul(h, hh)
+    let v = fmul(u1, hh)
+    let x = fsub(fsub(fmul(r, r), hhh), fadd(v, v))
+    let y = fsub(fmul(r, fsub(v, x)), fmul(s1, hhh))
+    Point { x, y, z: fmul(h, fmul(p.z, q.z)) }
+}
+
+/// 0p, 1p, .. 15p
+priv fn multiples(p: Point) -> [Point; 16] {
+    let t: [Point; 16] = [INFINITY; 16]
+    for i in 1..16 { t[i] = add(t[i - 1], p) }
+    t
+}
+
+/// a G + b q for plain scalars, four bits at a time.
+priv fn mul_add(a: [u64; 4], b: [u64; 4], q: Point) -> Point {
+    let tg = multiples(Point { x: to_mont(GX, P), y: to_mont(GY, P), z: P.one })
+    let tq = multiples(q)
+    let acc = INFINITY
+    for i in 0..64 {
+        for _ in 0..4 { acc = double(acc) }
+        let bit: u64 = 252 - 4 * i
+        acc = add(acc, tg[(a[bit / 64] >> (bit % 64)) & 15])
+        acc = add(acc, tq[(b[bit / 64] >> (bit % 64)) & 15])
+    }
+    acc
+}

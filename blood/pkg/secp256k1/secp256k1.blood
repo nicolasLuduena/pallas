@@ -1,0 +1,74 @@
+/// ECDSA and BIP-340 Schnorr verification over secp256k1, with the outcomes of the Plutus
+/// builtins `verifyEcdsaSecp256k1Signature` and `verifySchnorrSecp256k1Signature` (CIP-49).
+///
+/// UNAUDITED. Verification only and variable time: never feed it a secret.
+namespace pallas.secp256k1
+
+/// A malformed argument. The Plutus builtin stops the script here, where a well-formed
+/// signature that does not verify gives `false`. Checked in this order.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    PublicKey
+    Signature
+    MessageHash
+}
+
+/// n / 2: libsecp256k1 rejects an ECDSA `s` above it.
+priv const HALF_N: [u64; 4] = [
+    0xdfe92f46681b20a0, 0x5d576e7357a4501d, 0xffffffffffffffff, 0x7fffffffffffffff,
+]
+
+/// p - n
+priv const P_MINUS_N: [u64; 4] = [0x402da1722fc9baee, 0x4551231950b75fc4, 1, 0]
+
+/// `key` is a 33-byte compressed point, `hash` 32 bytes, `sig` r and s, 32 big-endian bytes each.
+///
+/// Fails when a length is wrong, the key is not on the curve, or r or s is not below n.
+/// A zero r or s, or s above n / 2, is `false`.
+pub fn verify_ecdsa(key: [u8], hash: [u8], sig: [u8]) -> bool fails { Error } {
+    if key.len() != 33 || (key[0] != 2 && key[0] != 3) { fail .PublicKey }
+    let .Some(q) = lift_x(load(key, 1), key[0] == 3) else { fail .PublicKey }
+    if sig.len() != 64 { fail .Signature }
+    let r = load(sig, 0)
+    let s = load(sig, 32)
+    if !less(r, N.m) || !less(s, N.m) { fail .Signature }
+    if hash.len() != 32 { fail .MessageHash }
+    if is_zero(r) || is_zero(s) || less(HALF_N, s) { return false }
+
+    let w = inv_mod(to_mont(s, N), N)
+    let e = reduce_once(load(hash, 0), false, N)
+    let sum = mul_add(mul_mod(e, w, N), mul_mod(r, w, N), q)
+    if is_zero(sum.z) { return false }
+    // x mod n = r means x is r or r + n; compare against x = X / Z^2 without dividing.
+    let zz = fmul(sum.z, sum.z)
+    if fmul(to_mont(r, P), zz) == sum.x { return true }
+    less(r, P_MINUS_N) && fmul(to_mont(raw_add(r, N.m).0, P), zz) == sum.x
+}
+
+/// `key` is a 32-byte x-only point, `sig` the 64 bytes of BIP-340, `msg` any length.
+///
+/// Fails when a length is wrong or the key is not on the curve. An out-of-range half of the
+/// signature is `false`, unlike in ECDSA.
+pub fn verify_schnorr(key: [u8], msg: [u8], sig: [u8]) -> bool fails { Error } {
+    if key.len() != 32 { fail .PublicKey }
+    let .Some(q) = lift_x(load(key, 0), false) else { fail .PublicKey }
+    if sig.len() != 64 { fail .Signature }
+    let r = load(sig, 0)
+    let s = load(sig, 32)
+    if !less(r, P.m) || !less(s, N.m) { return false }
+
+    let tag = std.crypto.sha256(b"BIP0340/challenge")
+    let h = std.crypto.Sha256.new()
+    h.update(tag)
+    h.update(tag)
+    h.update(sig[0..32])
+    h.update(key)
+    h.update(msg)
+    let e = reduce_once(load(h.finish(), 0), false, N)
+    // R = s G - e P
+    let sum = mul_add(s, sub_mod([0, 0, 0, 0], e, N), q)
+    if is_zero(sum.z) { return false }
+    let zi = inv_mod(sum.z, P)
+    let zi2 = fmul(zi, zi)
+    fmul(sum.x, zi2) == to_mont(r, P) && !is_odd(fmul(sum.y, fmul(zi, zi2)))
+}

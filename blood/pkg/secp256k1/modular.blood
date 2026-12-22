@@ -1,0 +1,139 @@
+/// 256-bit Montgomery arithmetic, shared by the field (mod p) and the scalars (mod n).
+///
+/// Numbers are four 64-bit limbs, least significant first.
+/// Variable time: verification handles only public data.
+namespace pallas.secp256k1
+
+/// An odd prime above 2^255, with its Montgomery constants for R = 2^256.
+priv struct Modulus {
+    m: [u64; 4]
+    /// -m^-1 mod 2^64
+    inv: u64
+    /// R mod m, the Montgomery form of 1
+    one: [u64; 4]
+    /// R^2 mod m
+    r2: [u64; 4]
+    /// m - 2, the exponent that inverts
+    m2: [u64; 4]
+}
+
+priv const P: Modulus = Modulus {
+    m: [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+    inv: 0xd838091dd2253531
+    one: [0x00000001000003d1, 0, 0, 0]
+    r2: [0x000007a2000e90a1, 1, 0, 0]
+    m2: [0xfffffffefffffc2d, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+}
+
+priv const N: Modulus = Modulus {
+    m: [0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff]
+    inv: 0x4b0dff665588b13f
+    one: [0x402da1732fc9bebf, 0x4551231950b75fc4, 1, 0]
+    r2: [0x896cf21467d7d140, 0x741496c20e7cf878, 0xe697f5e45bcd07c6, 0x9d671cd581c69bc5]
+    m2: [0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff]
+}
+
+/// Reads 32 big-endian bytes at `at`.
+priv fn load(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_be(b, at + 24), std.bytes.load_u64_be(b, at + 16),
+        std.bytes.load_u64_be(b, at + 8), std.bytes.load_u64_be(b, at),
+    ]
+}
+
+priv fn is_zero(a: [u64; 4]) -> bool { a[0] | a[1] | a[2] | a[3] == 0 }
+
+priv fn less(a: [u64; 4], b: [u64; 4]) -> bool { raw_sub(a, b).1 }
+
+/// a + b and the carry out.
+priv fn raw_add(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (r0, c0) = a[0].carrying_add(b[0], false)
+    let (r1, c1) = a[1].carrying_add(b[1], c0)
+    let (r2, c2) = a[2].carrying_add(b[2], c1)
+    let (r3, c3) = a[3].carrying_add(b[3], c2)
+    ([r0, r1, r2, r3], c3)
+}
+
+/// a - b and the borrow out.
+priv fn raw_sub(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (r0, c0) = a[0].borrowing_sub(b[0], false)
+    let (r1, c1) = a[1].borrowing_sub(b[1], c0)
+    let (r2, c2) = a[2].borrowing_sub(b[2], c1)
+    let (r3, c3) = a[3].borrowing_sub(b[3], c2)
+    ([r0, r1, r2, r3], c3)
+}
+
+/// `carry * 2^256 + a`, less than 2m, brought below m.
+priv fn reduce_once(a: [u64; 4], carry: bool, f: Modulus) -> [u64; 4] {
+    let (d, borrow) = raw_sub(a, f.m)
+    if carry || !borrow { d } else { a }
+}
+
+priv fn add_mod(a: [u64; 4], b: [u64; 4], f: Modulus) -> [u64; 4] {
+    let (s, carry) = raw_add(a, b)
+    reduce_once(s, carry, f)
+}
+
+priv fn sub_mod(a: [u64; 4], b: [u64; 4], f: Modulus) -> [u64; 4] {
+    let (d, borrow) = raw_sub(a, b)
+    if borrow { raw_add(d, f.m).0 } else { d }
+}
+
+/// t + a * b + carry as (low, high). It always fits: (2^64 - 1)^2 + 2 (2^64 - 1) = 2^128 - 1.
+@inline(always)
+priv fn mac(t: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let w = std.u64.mul_wide(a, b)
+    let (l1, c1) = w.lo.carrying_add(t, false)
+    let (l2, c2) = l1.carrying_add(carry, false)
+    let (h1, _) = w.hi.carrying_add(0, c1)
+    let (h2, _) = h1.carrying_add(0, c2)
+    (l2, h2)
+}
+
+/// Montgomery product a b / R mod m, for a and b below m. With one side in Montgomery form
+/// and the other plain, the result is the plain product.
+priv fn mul_mod(a: [u64; 4], b: [u64; 4], f: Modulus) -> [u64; 4] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    for i in 0..4 {
+        let (r0, k0) = mac(t0, a[0], b[i], 0)
+        let (r1, k1) = mac(t1, a[1], b[i], k0)
+        let (r2, k2) = mac(t2, a[2], b[i], k1)
+        let (r3, k3) = mac(t3, a[3], b[i], k2)
+        let (r4, over) = t4.carrying_add(k3, false)
+        let q = r0.wrapping_mul(f.inv)
+        let (_, j0) = mac(r0, q, f.m[0], 0)
+        let (s0, j1) = mac(r1, q, f.m[1], j0)
+        let (s1, j2) = mac(r2, q, f.m[2], j1)
+        let (s2, j3) = mac(r3, q, f.m[3], j2)
+        let (s3, c) = r4.carrying_add(j3, false)
+        t0 = s0
+        t1 = s1
+        t2 = s2
+        t3 = s3
+        let hi: u64 = if over { 1 } else { 0 }
+        t4 = if c { hi + 1 } else { hi }
+    }
+    reduce_once([t0, t1, t2, t3], t4 != 0, f)
+}
+
+priv fn to_mont(a: [u64; 4], f: Modulus) -> [u64; 4] { mul_mod(a, f.r2, f) }
+
+priv fn from_mont(a: [u64; 4], f: Modulus) -> [u64; 4] { mul_mod(a, [1, 0, 0, 0], f) }
+
+/// a^e, with a and the result in Montgomery form.
+priv fn pow_mod(a: [u64; 4], e: [u64; 4], f: Modulus) -> [u64; 4] {
+    let acc = f.one
+    for i in 0..256 {
+        acc = mul_mod(acc, acc, f)
+        let bit: u64 = 255 - i
+        if (e[bit / 64] >> (bit % 64)) & 1 == 1 { acc = mul_mod(acc, a, f) }
+    }
+    acc
+}
+
+/// 1 / a in Montgomery form, by Fermat; zero for zero.
+priv fn inv_mod(a: [u64; 4], f: Modulus) -> [u64; 4] { pow_mod(a, f.m2, f) }
