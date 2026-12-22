@@ -15,3 +15,10 @@
 - `sign` and `sign_compact` are two methods of one key, as both schemes grow the same key from a seed.
 - `Error` has no texts from dalek, no `DataInZeroArea` and no `Ed25519InvalidCompressedFormat`: nothing raises the first in
   Pallas, and the second is a leaf that does not verify. `InvalidSignatureCount`, never raised in Pallas, is `InvalidPeriod`.
+
+## Historical behaviour
+
+- The scheme, depth and signed bytes have not changed since Shelley. Ed25519 in the libsodium of nodes before 8.0.0 (66f017f1)
+  has the same checks as in the one since (dbb48cc): the two `crypto_sign/ed25519/ref10/open.c` differ only in how they write the
+  test for S < L.
+- The certificate counter rule did change, at Babbage: H-53 in `HISTORY.md`. That is header validation, not this package.

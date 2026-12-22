@@ -153,7 +153,7 @@ test "json of another shape fails" {
     let key = pk.to_json()
     for cut in 0..key.len() {
         let part: str = key[..cut]
-        assert (try PublicKey.from_json(part)).is_err()
+        assert (try PublicKey.from_json(part.clone())).is_err()
     }
     assert (try PublicKey.from_json("$key 1")).is_err()
     assert (try PublicKey.from_json(key.replace("[115,", "["))).is_err()
@@ -163,7 +163,7 @@ test "json of another shape fails" {
     let sum = sk.sign("m").to_json()
     for cut in 0..sum.len() {
         let part: str = sum[..cut]
-        assert (try SumSig.from_json(1, part)).is_err()
+        assert (try SumSig.from_json(1, part.clone())).is_err()
     }
     assert (try SumSig.from_json(0, sum)).is_err()
     assert (try SumSig.from_json(2, sum)).is_err()
@@ -171,7 +171,7 @@ test "json of another shape fails" {
     let compact = sk.sign_compact("m").to_json()
     for cut in 0..compact.len() {
         let part: str = compact[..cut]
-        assert (try CompactSig.from_json(1, part)).is_err()
+        assert (try CompactSig.from_json(1, part.clone())).is_err()
     }
     assert (try CompactSig.from_json(1, sum)).is_err()
     assert (try CompactSig.from_json(2, compact)).is_err()
