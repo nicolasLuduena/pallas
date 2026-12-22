@@ -33,9 +33,9 @@ pub fn Decoder.new(data: [u8]) -> Decoder fails { Error } {
     Decoder { inner }
 }
 
-/// This decoder, reading an oversized hash as its leading bytes, as nodes 10.3 to 10.5.1 did. Only
-/// for blocks of the forks they made in November 2025 on Preview and mainnet: every other version
-/// refuses such a hash, and both forks were abandoned. It is the `relaxed` feature of Pallas.
+/// This decoder, reading an oversized hash as its leading bytes, as nodes 10.3.1 to 10.5.1 did. Only
+/// for blocks of the forks they made in November 2025 (`HISTORY.md`, H-90): every other version
+/// refuses such a hash. It replaces the `relaxed` feature of Pallas.
 pub fn Decoder.with_long_hashes(d: Decoder) -> Decoder { Decoder { long_hashes: true, ..d } }
 
 /// Whether hash decoders should take more bytes than they need.

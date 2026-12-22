@@ -263,8 +263,9 @@ priv const L: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x100000000
 /// floor(2^512 / L)
 priv const MU: [u64; 5] = [0xed9ce5a30a2c131b, 0x2106215d086329a7, 0xffffffffffffffeb, 0xffffffffffffffff, 0xf]
 
-/// Barrett reduction (Handbook of Applied Cryptography 14.42 with b = 2^64, k = 4), whose
-/// remainder needs at most two final subtractions.
+/// Barrett reduction (Handbook of Applied Cryptography 14.42 with b = 2^64, k = 4). In general it
+/// ends with up to two subtractions of L. Here the estimated quotient falls short of x / L by less
+/// than 1 + frac(2^512 / L) + 2^-60 < 1.23, so the remainder is below 1.23 L and one is enough.
 @overflow(wrap)
 priv fn scalar_reduce(x: [u64; 8]) -> Scalar {
     let q2: [u64; 10] = [0; 10]
@@ -295,8 +296,8 @@ priv fn scalar_reduce(x: [u64; 8]) -> Scalar {
         r[i] = d
         w = b
     }
-    // r < 3L < 2^254, so the fifth limb is zero.
-    let out = Scalar { l: sub_if_ge(sub_if_ge([r[0], r[1], r[2], r[3]], L), L) }
+    // Below 1.23 L < 2^256, so the fifth limb is zero.
+    let out = Scalar { l: sub_if_ge([r[0], r[1], r[2], r[3]], L) }
     std.mem.volatile_zero_slice(mut q2)
     std.mem.volatile_zero_slice(mut r2)
     std.mem.volatile_zero_slice(mut r)

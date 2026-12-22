@@ -59,8 +59,7 @@ impl std.Show for PublicKey {
 pub fn PublicKey.verify(k: PublicKey, message: [u8], sig: Signature) -> bool {
     let (r, s) = sig.halves()
     if pallas.crypto.curve25519.Scalar.from_canonical(s) is .None { return false }
-    if is_small_order_encoding(r) || is_small_order_encoding(k.bytes) { return false }
-    if !pallas.crypto.curve25519.is_canonical_y(k.bytes) { return false }
+    if is_small_order_encoding(r) || !is_strict_key(k.bytes) { return false }
     equation_holds(k, message, r, s)
 }
 
@@ -83,6 +82,11 @@ priv fn equation_holds(k: PublicKey, message: [u8], r: [u8; 32], s: [u8; 32]) ->
     // B has order L, so reducing s changes nothing.
     let reduced = pallas.crypto.curve25519.Scalar.reduce(s)
     pallas.crypto.curve25519.double_base_mul_vartime(h, a.neg(), reduced).compress() == r
+}
+
+/// What libsodium asks of a key before decoding it.
+priv fn is_strict_key(key: [u8; 32]) -> bool {
+    pallas.crypto.curve25519.is_canonical_y(key) && !is_small_order_encoding(key)
 }
 
 /// Whether the y coordinate, taken mod p and whatever the sign, belongs to one of the eight points

@@ -30,9 +30,10 @@ There is no permissive default as in Pallas: its `verify_strict` is our `verify`
 ## Secrets
 
 `SecretKey`, `SecretKeyExtended` and `XPrv` are linear: every path must end in `wipe`, or the compiler
-refuses the program. Code paths that touch secrets have no secret-dependent branch or index, see
+refuses the program. In the source, code that touches secrets has no secret-dependent branch or index, see
 `curve25519.blood` for how. What remains:
 
+- Nobody has inspected the machine code or measured its timing.
 - Copies of field elements and points that the compiler spills to the stack are not all wiped.
 - `memcmp` branches on its result.
 - `mul_base` is a plain windowed multiplication, slower than the table-based one in `std`.

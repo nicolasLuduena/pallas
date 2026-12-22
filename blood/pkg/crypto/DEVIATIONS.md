@@ -24,7 +24,8 @@ one is not Pallas' `verify`.
 
 "Accepts" means: when the verification equation holds. For a key with y of p or more that is only known to
 happen with p and p + 1, which are of small order too: a signature for another would need its discrete logarithm.
-So no vector can show the canonical-key check of `verify` on its own. The table is what 3362 cases show, run through
+So no vector can show the canonical-key check of `verify` on its own; "the strict key check refuses ..." tests it
+directly. The table is what 3362 cases show, run through
 the C code of libsodium and donna, through Pallas, and through this package: `vectors/ed25519_verdicts.txt`,
 with one column per verifier. They contain all of C2SP CCTV (914), ed25519-speccheck (12) and Wycheproof (210).
 
@@ -69,12 +70,12 @@ Sources:
 too short, and kept its first bytes: `hashFromBytesShort` used `packBytesMaybe`, which only checks a minimum, once
 cardano-base `1588e3a` (2024-11-01) routed `FromCBOR (Hash h a)` through it. A delegation to a 56-byte pool ID
 split Preview on 20 November and mainnet on 21 November 2025. cardano-crypto-class 2.2.3.2 (`7803478`), in nodes 10.5.2
-and 10.5.3, checks the exact length again, and the chains without the transaction won
-([Intersect's report](https://intersectmbo.org/news/incident-report-network-partition-analysis-and-resolution-strategy)).
+and 10.5.3, checks the exact length again. On mainnet the chain without the transaction won; for Preview we found no
+source that says which did. `HISTORY.md` H-90 has the details and sources.
 
 That is what the `relaxed` feature of pallas-crypto is for. Its only test block, `test_data/conway8.block`, is
-Preview block 3788477, slot 96972032, with that delegation. A node of today refuses the block, so hashes are exact here
-by default. To read data of the forks, decode with `Decoder.with_long_hashes`, a mode instead of a build feature. It
+Preview block 3788477, slot 96972032, with that delegation. A node of today refuses it when it decodes the block, so
+hashes are exact here by default. To read data of the forks, decode with `Decoder.with_long_hashes`, a mode instead of a build feature. It
 refuses strings that are too short, as those nodes did; Pallas panics on them. Tests: "an oversized hash is refused, except as
 the forked nodes read it" and "the oversized hash rule reaches into nested CBOR".
 

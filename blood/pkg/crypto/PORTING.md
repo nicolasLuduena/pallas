@@ -65,7 +65,7 @@ All in `pallas.crypto.ed25519`, `ed25519.blood`.
 | `verify_random_signature_does_not_work` | the 60 `random-` cases of `vectors/ed25519_verdicts.txt` |
 | `public_key_try_from_correct_size`, `public_key_try_from_incorrect_size`, `signature_try_from_correct_size`, `signature_try_from_incorrect_size` | "keys and signatures convert from slices of the exact size only" |
 | `public_key_from_str`, `signature_from_str` | "keys and signatures round-trip through hex of the exact length only" |
-| `verify_strict_agrees_with_libsodium` | "verification agrees with the libsodium verdicts Pallas records", same file, same counts |
+| `verify_strict_agrees_with_libsodium` | "verification agrees with the libsodium verdicts Pallas records", even and odd lines: same file, same counts |
 
 ## `src/nonce/mod.rs`
 

@@ -93,24 +93,32 @@ test "the verdict file is whole, and libsodium agrees with Wycheproof and strict
     }
 }
 
-test "verification agrees with the libsodium verdicts Pallas records" {
-    provide { std.sys.Host } {
-        let checked: u64 = 0
-        let accepted: u64 = 0
-        let disagreements: Vec<str> = []
-        for line in std.sys.Fs.read_text("../pallas-crypto/tests/data/ed25519_libsodium_verdicts.txt")?.lines() {
-            if line.is_empty() || line.starts_with("#") { continue }
-            let f = line.split(" ")
-            assert f.len() == 5 && (f[4] == "accept" || f[4] == "reject")
-            let (got, _) = verdicts(f[1], f[2], f[3])?
-            if got != (f[4] == "accept") { disagreements.push(f[0].clone()) }
-            checked += 1
-            if f[4] == "accept" { accepted += 1 }
-        }
-        // 914 C2SP CCTV vectors and 12 speccheck cases, of which libsodium accepts 44.
-        assert disagreements == []
-        assert checked == 926 && accepted == 44
+/// The port of `verify_strict_agrees_with_libsodium`, in two halves that both check the totals.
+priv fn check_recorded_verdicts(half: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let checked: u64 = 0
+    let accepted: u64 = 0
+    let disagreements: Vec<str> = []
+    for line in std.sys.Fs.read_text("../pallas-crypto/tests/data/ed25519_libsodium_verdicts.txt")?.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let f = line.split(" ")
+        assert f.len() == 5 && (f[4] == "accept" || f[4] == "reject")
+        checked += 1
+        if f[4] == "accept" { accepted += 1 }
+        if checked % 2 != half { continue }
+        let (got, _) = verdicts(f[1], f[2], f[3])?
+        if got != (f[4] == "accept") { disagreements.push(f[0].clone()) }
     }
+    // 914 C2SP CCTV vectors and 12 speccheck cases, of which libsodium accepts 44.
+    assert disagreements == []
+    assert checked == 926 && accepted == 44
+}
+
+test "verification agrees with the libsodium verdicts Pallas records, even lines" {
+    provide { std.sys.Host } { check_recorded_verdicts(0)? }
+}
+
+test "verification agrees with the libsodium verdicts Pallas records, odd lines" {
+    provide { std.sys.Host } { check_recorded_verdicts(1)? }
 }
 
 test "rfc8032 signature passes both checks and an altered S fails both" {
@@ -142,6 +150,31 @@ test "a key off the curve fails both checks" {
     let key = "0200000000000000000000000000000000000000000000000000000000000000"
     assert pallas.crypto.curve25519.Point.decompress(PublicKey.from_hex(key)?.bytes) is .None
     assert verdicts("-", key, RFC8032_SIG)? == (false, false)
+}
+
+// No signature can show this check alone: one for a non-canonical key that is not of small order
+// would need the key's discrete logarithm.
+test "the strict key check refuses every y of p or more and every small-order point" {
+    for low in 0xed..0x100 {
+        for top in [0x7fu8, 0xffu8] {
+            let key: [u8; 32] = [0xff; 32]
+            key[0] = low.to_u8()
+            key[31] = top
+            assert !is_strict_key(key)
+            // p - 3 and neighbours are canonical and of large order.
+            key[0] = low.to_u8() - 20
+            assert is_strict_key(key)
+        }
+    }
+    for y in SMALL_ORDER_Y {
+        let key = y
+        assert !is_strict_key(key)
+        key[31] |= 0x80
+        assert !is_strict_key(key)
+        key[1] ^= 1
+        assert is_strict_key(key)
+    }
+    assert is_strict_key(PublicKey.from_hex(RFC8032_KEY)?.bytes)
 }
 
 test "public keys and signatures equal Pallas' for both kinds of secret key" {
