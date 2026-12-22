@@ -17,11 +17,14 @@ Two of the differences from Rust Pallas change results: see `DEVIATIONS.md`.
 
 ## Tests
 
-`blood test pkg/math` compares against the node's results from `../pallas-math/tests/data`, with
-279 of the 100,000 arithmetic rows. All of them take about 25 seconds:
+`vectors/` holds the whole data set of `pallas-math/tests/data`, made by the Haskell node. The
+default run takes every 50th of its 100,000 arithmetic rows and all the rows whose comparison went
+deep. For all of them, about 20 seconds of CPU:
 
 ```sh
-PALLAS_FULL=1 blood test pkg/math -k "all 100,000" --release --show-output
+PALLAS_FULL=1 blood test pkg/math -k "full node arithmetic" --release --show-output
 ```
 
-`oracle/math` rebuilds the two files in `vectors/`.
+`oracle/math` makes the two other files. `rust-ops.tsv` is Rust Pallas. `ledger-model.tsv` comes from
+a Python transcription of `NonIntegral.hs`, not from GHC; `nonintegral.py check` compares that model
+with the node's own rows. `PORTING.md` maps every Rust item and test.

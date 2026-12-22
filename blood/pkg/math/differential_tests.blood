@@ -1,0 +1,157 @@
+/// Signed operands and rounding edges, against Rust Pallas and against a model of the Haskell.
+/// `oracle/math` makes both files.
+namespace pallas.math
+
+priv fn at(s: str, precision: str) -> FixedDecimal fails { Error, std.Malformed, std.Overflow } {
+    FixedDecimal.from_str(s, std.num.parse_u64(precision)?)?
+}
+
+priv fn unary(op: str, x: FixedDecimal) -> Option<FixedDecimal> {
+    match op {
+        "show" => .Some(x.clone()),
+        "neg" => .Some(x.neg()),
+        "round" => .Some(x.round()),
+        "floor" => .Some(x.floor()),
+        "ceil" => .Some(x.ceil()),
+        "trunc" => .Some(x.trunc()),
+        _ => .None
+    }
+}
+
+/// `.None` for an operation this does not know.
+priv fn apply(op: str, a: FixedDecimal, b: FixedDecimal) -> Option<FixedDecimal> fails { Error } {
+    if unary(op, a) is .Some(x) { return .Some(x.clone()) }
+    match op {
+        "add" => .Some(a.add(b)),
+        "sub" => .Some(a.sub(b)),
+        "mul" => .Some(a.mul(b)),
+        "div" => .Some(a.div(b)?),
+        "exp" => .Some(a.exp()?),
+        "ln" => .Some(a.ln()?),
+        "pow" => .Some(a.pow(b)?),
+        _ => .None
+    }
+}
+
+test "Rust Pallas: every operation on signed operands and rounding edges" {
+    provide { std.sys.Host } {
+        let table = rows("$DATA/rust-ops.tsv")?
+        assert table.len() == 32_136
+        let panics: u64 = 0
+        let deviations: u64 = 0
+        for f in table {
+            if f[0] == "from_str" {
+                // The text is a Rust literal: quoted, and only `\n` is escaped.
+                let text = f[2].replace("\"", "").replace("\\n", "\n")
+                let got = (try FixedDecimal.from_str(text, 34)).ok()
+                assert (if got is .Some(x) { x.to_str() } else { "ERROR" }) == f[4]
+                continue
+            }
+            let a = at(f[2], f[1])?
+            let b = at(f[3], f[1])?
+            if f[0].starts_with("cmp ") {
+                let how = f[0].split(" ")
+                let r = a.exp_cmp(std.num.parse_u64(how[1])?, std.num.parse_i64(how[2])?, b)
+                let name = match r.estimation { .GT => "GT", .LT => "LT", .Unknown => "Unknown" }
+                assert "$name ${r.iterations} ${r.approx}" == f[4]
+                continue
+            }
+            let got = (try apply(f[0], a, b)).ok()
+            // The two powers of DEVIATIONS.md, where the ledger's answer differs.
+            if f[0] == "pow" && a.raw().is_zero() && b.raw().is_neg() {
+                assert f[4] == "PANIC"
+                assert got is .Some(.Some(x)) && x == zero()
+                deviations += 1
+            } else if f[0] == "pow" && b == one() && a.raw().is_pos() && a != one() {
+                assert f[4] == a.to_str()
+                assert got is .Some(.Some(x)) && x == a.ln()?.exp()?
+                deviations += 1
+            } else if f[4] == "PANIC" {
+                assert got is .None
+                panics += 1
+            } else {
+                assert got is .Some(.Some(x)) && x.to_str() == f[4]
+            }
+        }
+        // Every division by zero and every logarithm of zero or less.
+        assert panics == 285
+        assert deviations == 29
+    }
+}
+
+test "the ledger's algorithm: signed operands, rounding edges and other precisions" {
+    provide { std.sys.Host } {
+        let table = rows("$DATA/ledger-model.tsv")?
+        assert table.len() == 17_875
+        let undefined: u64 = 0
+        for f in table {
+            let a = at(f[2], f[1])?
+            let b = at(f[3], f[1])?
+            if f[0].starts_with("cmp") {
+                let r = a.exp_cmp(1000, std.num.parse_i64(f[0][3..f[0].len()])?, b)
+                let want = f[4].split(" ")
+                assert agrees(r, want[0], want[1])
+            } else {
+                let got = try apply(f[0], a, b)
+                if f[4] == "DIV0" {
+                    assert got is .Err(Error.DivisionByZero)
+                    undefined += 1
+                } else {
+                    assert got is .Ok(.Some(x)) && x.raw().to_str() == f[4]
+                }
+            }
+        }
+        assert undefined == 9
+    }
+}
+
+/// One row: two operands and the raw result.
+priv struct Signed { a: str, b: str, want: str }
+
+test "signed tables of node_parity.rs" {
+    let three = "30000000000000000000000000000000000"
+    let scale = "10000000000000000000000000000000000"
+    let third = "3333333333333333333333333333333333"
+    let third_up = "3333333333333333333333333333333334"
+    let raw_division: Vec<Signed> = [
+        Signed { a: "7", b: "$three", want: "2" },
+        Signed { a: "-7", b: "$three", want: "-3" },
+        Signed { a: "7", b: "-$three", want: "-3" },
+        Signed { a: "-7", b: "-$three", want: "2" },
+        Signed { a: "6", b: "$three", want: "2" },
+        Signed { a: "-6", b: "$three", want: "-2" },
+        Signed { a: "6", b: "-$three", want: "-2" },
+        Signed { a: "-6", b: "-$three", want: "2" },
+        Signed { a: "0", b: "$three", want: "0" },
+        Signed { a: "0", b: "-$three", want: "0" }
+    ]
+    for r in raw_division { assert raw(r.a).div(raw(r.b))? == raw(r.want) }
+    let ratios: Vec<Signed> = [
+        Signed { a: "1", b: "3", want: "$third" },
+        Signed { a: "-1", b: "3", want: "-$third_up" },
+        Signed { a: "1", b: "-3", want: "-$third_up" },
+        Signed { a: "-1", b: "-3", want: "$third" },
+        Signed { a: "6", b: "3", want: "20000000000000000000000000000000000" },
+        Signed { a: "-6", b: "3", want: "-20000000000000000000000000000000000" },
+        Signed { a: "6", b: "-3", want: "-20000000000000000000000000000000000" },
+        Signed { a: "-6", b: "-3", want: "20000000000000000000000000000000000" },
+        Signed { a: "0", b: "3", want: "0" },
+        Signed { a: "0", b: "-3", want: "0" }
+    ]
+    for r in ratios {
+        let a = FixedDecimal.from_i64(std.num.parse_i64(r.a)?)
+        assert a.div(FixedDecimal.from_i64(std.num.parse_i64(r.b)?))? == raw(r.want)
+    }
+    let products: Vec<Signed> = [
+        Signed { a: "1", b: "1", want: "0" },
+        Signed { a: "-1", b: "1", want: "-1" },
+        Signed { a: "1", b: "-1", want: "-1" },
+        Signed { a: "-1", b: "-1", want: "0" },
+        Signed { a: "7", b: "$scale", want: "7" },
+        Signed { a: "-7", b: "$scale", want: "-7" },
+        Signed { a: "7", b: "-$scale", want: "-7" },
+        Signed { a: "-7", b: "-$scale", want: "7" },
+        Signed { a: "0", b: "-1", want: "0" }
+    ]
+    for r in products { assert raw(r.a).mul(raw(r.b)) == raw(r.want) }
+}

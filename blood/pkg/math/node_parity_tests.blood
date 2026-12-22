@@ -1,7 +1,8 @@
 /// The node's own results, from the corpus of pallas-math (`tests/node_parity.rs`, `golden_tests`).
 namespace pallas.math
 
-priv const DATA: str = "../pallas-math/tests/data"
+/// `pallas-math/tests/data`, byte for byte.
+priv const DATA: str = "pkg/math/vectors"
 
 priv fn rows(path: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
@@ -129,62 +130,61 @@ priv fn ratio(n: std.bigint.BigInt, d: std.bigint.BigInt) -> FixedDecimal fails 
     FixedDecimal.from_big_int(n).div(FixedDecimal.from_big_int(d))?
 }
 
-test "node arithmetic: a sample of the 100,000 rows" {
+/// The golden test of `math.rs`: the node's results for `x`, `a`, `b`, beside those of the ledger's
+/// C reference, whose first three fields must agree with the node (`oracle-divergences.json` is
+/// empty). Checks every `step`th row and every row that took three iterations or more.
+priv fn check_corpus(step: u64) -> u64
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, std.compress.gzip.Error, Error }
+{
+    let inputs = std.sys.Fs.read_text("$DATA/golden_tests.txt")?.lines()
+    let reference = std.sys.Fs.read_text("$DATA/golden_tests_result.txt")?.lines()
+    let packed = std.sys.Fs.read("$DATA/node-arithmetic.tsv.gz")?
+    let node = std.text.from_utf8(std.compress.gzip.decompress(packed, 64_000_000)?)?.lines()
+    assert std.sys.Fs.read_text("$DATA/oracle-divergences.json")?.trim() == "[]"
+    // `lines` counts the empty text after the last line feed or not, so drop it here.
+    let total: u64 = 0
+    for line in inputs { if !line.is_empty() { total += 1 } }
+    assert total == 100_000
+    assert reference.len() == inputs.len() && node.len() == inputs.len()
+    let s = tenth_slots()?
+    let done: u64 = 0
+    for i in 0..total {
+        let want = node[i].split(" ")
+        assert want.len() == 5
+        if i % step != 0 && std.num.parse_u64(want[4])? < 3 { continue }
+        let f = inputs[i].split(" ")
+        let c = reference[i].split(" ")
+        assert f.len() == 3 && c.len() == 6
+        assert arithmetic(raw(f[0]), raw(f[1]), raw(f[2]), s)? == std.text.join(want, "\t")
+        assert c[0] == want[0] && c[1] == want[1] && c[2] == want[2]
+        done += 1
+    }
+    done
+}
+
+test "node arithmetic: every 50th of the 100,000 rows, and every deep comparison" {
+    provide { std.sys.Host } { assert check_corpus(50)? == 2028 }
+}
+
+test "the C corpus is the pinned one" {
     provide { std.sys.Host } {
-        let table = rows("pkg/math/vectors/node-arithmetic-sample.tsv")?
-        assert table.len() == 279
-        let s = tenth_slots()?
-        for f in table {
-            assert arithmetic(raw(f[0]), raw(f[1]), raw(f[2]), s)? == std.text.join(f.slice(3, 8), "\t")
-        }
+        let input = std.sys.Fs.read("$DATA/golden_tests.txt")?
+        let result = std.sys.Fs.read("$DATA/golden_tests_result.txt")?
+        assert std.enc.hex_str(std.crypto.sha256(input))
+            == "54da107c827bf9d21484f88bbbe8dc140071d44aa2a6d665113a1dfd26dcad9a"
+        assert std.enc.hex_str(std.crypto.sha256(result))
+            == "1918c67d0043dc4b03a430eac7c989c5e753c405b7d7e2d4d7cac177da7b1a69"
+        assert input[input.len() - 1] == '\n' && result[result.len() - 1] == '\n'
     }
 }
 
-/// Minutes of work, so only with `PALLAS_FULL=1`; add `--release`.
-test "node arithmetic: all 100,000 rows" {
+/// Too slow for every run: without `PALLAS_FULL=1` it takes 39 rows, and says so.
+test "full node arithmetic: all 100,000 rows" {
     provide { std.sys.Host } {
-        if (std.sys.Env.var("PALLAS_FULL") ?? "") != "1" { return }
-        let inputs = std.sys.Fs.read_text("$DATA/golden_tests.txt")?.lines()
-        let packed = std.sys.Fs.read("$DATA/node-arithmetic.tsv.gz")?
-        let wanted = std.text.from_utf8(std.compress.gzip.decompress(packed, 64_000_000)?)?.lines()
-        let s = tenth_slots()?
-        let done: u64 = 0
-        for i in 0..inputs.len() {
-            if inputs[i].is_empty() { continue }
-            let f = inputs[i].split(" ")
-            assert f.len() == 3
-            assert arithmetic(raw(f[0]), raw(f[1]), raw(f[2]), s)? == wanted[i].replace(" ", "\t")
-            done += 1
-        }
-        assert done == 100_000
-        std.sys.Stdio.eprintln("node arithmetic: $done rows equal")
-    }
-}
-
-/// Made by `oracle/math`. Rust Pallas is the only source for negative bases, which the ledger
-/// leaves undefined.
-test "Rust Pallas: every operation on every pair of signs" {
-    provide { std.sys.Host } {
-        let table = rows("pkg/math/vectors/rust-ops.tsv")?
-        assert table.len() > 900
-        for f in table {
-            let a = raw(f[1])
-            let b = raw(f[2])
-            let got = match f[0] {
-                "exp" => a.exp()?,
-                "ln" => a.ln()?,
-                "round" => a.round(),
-                "floor" => a.floor(),
-                "ceil" => a.ceil(),
-                "trunc" => a.trunc(),
-                "add" => a.add(b),
-                "sub" => a.sub(b),
-                "mul" => a.mul(b),
-                "div" => a.div(b)?,
-                "pow" => a.pow(b)?,
-                _ => fail Error.NotDigits
-            }
-            assert got.raw().to_str() == f[3]
-        }
+        let full = (std.sys.Env.var("PALLAS_FULL") ?? "") == "1"
+        let done = check_corpus(if full { 1 } else { 10_000 })?
+        assert done == (if full { 100_000 } else { 39 })
+        std.sys.Stdio.eprintln("full node arithmetic: $done of 100000 rows, PALLAS_FULL=1 takes all")
     }
 }

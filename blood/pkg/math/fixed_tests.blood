@@ -134,9 +134,10 @@ test "power one goes through ln and exp, as in the ledger" {
 
 test "a power times its reciprocal is near one" {
     let epsilon = raw("1000000000000000000")
-    for n in [-5i64, -3, -2, -1, 1, 2, 4, 5] {
+    for n in -5i64..=5 {
+        if n == 0 { continue }
         let x = FixedDecimal.from_i64(n)
-        for m in [1i64, 2, 7, 24, 25] {
+        for m in 1i64..=25 {
             let y = FixedDecimal.from_i64(m)
             let up = x.pow(y)?
             assert up.raw().is_neg() == (n < 0 && m % 2 == 1)

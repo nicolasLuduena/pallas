@@ -26,3 +26,9 @@ negate it when the whole part of the exponent is odd.
 - `add`, `sub`, `mul`, `div`, `pow` and `exp_cmp` trap on operands of different precisions, and
   constructors trap above 10,000 digits. Rust mixes them silently.
 - `ZERO`, `ONE` and `MINUS_ONE` are functions, and `from_str` accepts only ASCII digits.
+
+## Historical behaviour
+
+None found. The leader check has one formula since Shelley, and only its inputs changed: TPraos
+passes the 64-byte VRF output and Praos (Babbage on) a 32-byte hash of it. `node-vectors.tsv` covers
+both sizes. The caller picks the size.
