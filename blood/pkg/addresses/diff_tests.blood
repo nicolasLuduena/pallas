@@ -96,7 +96,7 @@ test "bytes decode as the ledger decodes them, and as Pallas where no reason is 
         assert_covered(reasons, [
             "-", "header-bits", "trailing", "pointer-range", "pointer-overflow", "byron-crc", "byron-tag",
             "byron-root-length", "byron-trailing", "byron-indefinite", "byron-non-canonical", "byron-key-order",
-            "byron-type", "byron-cbor", "byron-unknown-attribute",
+            "byron-array-length", "byron-type", "byron-cbor", "byron-unknown-attribute",
         ])
     }
 }

@@ -303,6 +303,18 @@ fn main() {
         inputs.push(a);
     }
 
+    // Arrays of the wrong length, at both layers.
+    for (first, extra) in [(0x82, vec![]), (0x84, vec![0]), (0x9f, vec![0xff])] {
+        let mut p = payload(&mut rng, false);
+        p[0] = first;
+        p.extend(&extra);
+        inputs.push(wrap(&p));
+        let mut a = wrap(&payload(&mut rng, false));
+        a[0] = first;
+        a.extend(&extra);
+        inputs.push(a);
+    }
+
     let mut tally = BTreeMap::<String, usize>::new();
     let mut count = |key: &str| *tally.entry(key.to_string()).or_default() += 1;
     let mut out = String::new();
@@ -393,6 +405,8 @@ fn main() {
         let pallas = show(Address::from_str(&s));
         if pallas == rule {
             why = "-";
+        } else if why == "short" && pallas.contains(&u64::MAX.to_string()) {
+            why = "pointer-overflow";
         }
         assert!(pallas == rule || KNOWN.contains(&why), "{why}: {s} {pallas} {rule}");
         *tally.entry(why.to_string()).or_default() += 1;
