@@ -1,0 +1,228 @@
+/// Keep-alive (n2n protocol 8): the client sends a cookie, the server echoes it.
+///
+/// [[Heartbeat]] is the agent without its I/O. A [[pallas.network.multiplexer.Plexer]] runs one
+/// beside the other protocols, which is what Pallas's keep-alive background task does.
+namespace pallas.network.keepalive
+
+/// Largest message, in either state (`byteLimitsKeepAlive`).
+pub const MESSAGE_SIZE_LIMIT: u64 = 65_535
+
+/// Ingress limit of both sides (`keepAliveProtocolLimits`).
+pub const INGRESS_LIMIT: u64 = 1_416
+
+/// How long the server waits for the next request (`timeLimitsKeepAlive`).
+pub const CLIENT_TIME_LIMIT: u64 = 97 * pallas.network.SECOND
+
+/// How long the client waits for the response.
+pub const SERVER_TIME_LIMIT: u64 = 60 * pallas.network.SECOND
+
+/// The state, named after the side that has agency.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Client
+    Server(u16)
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub enum Message {
+    KeepAlive(u16)
+    ResponseKeepAlive(u16)
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Client => .Client
+            .Server(_) => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { MESSAGE_SIZE_LIMIT }
+    fn time_limit(s: Self) -> Option<u64> {
+        match s {
+            .Client => .Some(CLIENT_TIME_LIMIT)
+            .Server(_) => .Some(SERVER_TIME_LIMIT)
+            .Done => .None
+        }
+    }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Client, .KeepAlive(cookie)) => .Some(.Server(cookie))
+            (.Client, .Done) => .Some(.Done)
+            (.Server(_), .ResponseKeepAlive(_)) => .Some(.Client)
+            _ => .None
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .KeepAlive(cookie) => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                e.u64(cookie.to_u64())
+            }
+            .ResponseKeepAlive(cookie) => {
+                pallas.network.wire.open_label(mut e, 2, 1)
+                e.u64(cookie.to_u64())
+            }
+            .Done => pallas.network.wire.open_label(mut e, 1, 2)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => .KeepAlive(pallas.network.wire.word16(mut d, data)?)
+            (2, 1) => .ResponseKeepAlive(pallas.network.wire.word16(mut d, data)?)
+            (1, 2) => .Done
+            _ => fail at.error("unknown variant for keepalive message")
+        }
+    }
+}
+
+/// One side of keep-alive, driven by the clock and by inbound messages.
+pub struct Heartbeat {
+    priv role: pallas.network.Agency
+    priv state: State = .Client
+    priv interval_ns: u64 = 0
+    priv cookie: u16 = 0
+    /// When the client sends next.
+    priv next_at: u64 = 0
+    /// When the peer's next message is due.
+    priv by: Option<u64> = .None
+}
+
+/// A client that sends at once and then every `interval_ns`, counting cookies up from `cookie`.
+pub fn Heartbeat.client(interval_ns: u64, cookie: u16, now: u64) -> Heartbeat {
+    Heartbeat { role: .Client, interval_ns, cookie, next_at: now }
+}
+
+/// A server. Its deadline runs from its first response, as the responder starts on demand.
+pub fn Heartbeat.server() -> Heartbeat { Heartbeat { role: .Server } }
+
+pub fn Heartbeat.state(h: Heartbeat) -> State { h.state }
+
+/// Whether the next message is the peer's to send.
+pub fn Heartbeat.is_waiting(h: Heartbeat) -> bool { h.state.agency() != h.role }
+
+/// When [[Heartbeat.tick]] next has something to do.
+pub fn Heartbeat.due(h: Heartbeat) -> Option<u64> {
+    if h.is_waiting() { h.by } else { .Some(h.next_at) }
+}
+
+/// The message to send at `now`, if one is due. Fails when the peer's is overdue.
+pub fn Heartbeat.tick(mut h: Heartbeat, now: u64) -> Option<Message> fails { pallas.network.Error } {
+    if h.is_waiting() {
+        if h.by is .Some(by) && now >= by { fail .Plexer(.Timeout) }
+        return .None
+    }
+    if h.role != .Client || now < h.next_at { return .None }
+    let cookie = h.cookie
+    h.cookie = std.u16.wrapping_add(cookie, 1)
+    h.state = .Server(cookie)
+    h.by = .Some(std.u64.saturating_add(now, SERVER_TIME_LIMIT))
+    h.next_at = std.u64.saturating_add(now, h.interval_ns)
+    .Some(.KeepAlive(cookie))
+}
+
+/// Takes in the peer's message, and returns the reply it calls for.
+pub fn Heartbeat.receive(mut h: Heartbeat, m: Message, now: u64) -> Option<Message> fails { pallas.network.Error } {
+    let next: State = pallas.network.check_inbound(h.state, h.role, m)?
+    match m {
+        .KeepAlive(cookie) => {
+            // The reply goes out with this call, so agency is back with the client.
+            h.by = .Some(std.u64.saturating_add(now, CLIENT_TIME_LIMIT))
+            .Some(.ResponseKeepAlive(cookie))
+        }
+        .ResponseKeepAlive(cookie) => {
+            if h.state != .Server(cookie) { fail .KeepAliveCookieMismatch }
+            h.state = next
+            h.by = .None
+            .None
+        }
+        .Done => {
+            h.state = next
+            h.by = .None
+            .None
+        }
+    }
+}
+
+/// A keep-alive client driven by hand.
+pub struct Client {
+    pub session: pallas.network.Session<State>
+    priv cookie: u16
+}
+
+/// Starts the client side. `cookie` is the first cookie to send; pick it at random.
+pub fn Client.new(mut p: pallas.network.multiplexer.Plexer, cookie: u16) -> Client {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_KEEP_ALIVE, INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Client, .Client, channel), cookie }
+}
+
+pub fn Client.state(c: Client) -> State { c.session.state }
+
+pub fn Client.is_done(c: Client) -> bool { c.session.state == .Done }
+
+pub fn Client.send_keepalive_request(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.KeepAlive(c.cookie))?
+    c.cookie = std.u16.wrapping_add(c.cookie, 1)
+}
+
+pub fn Client.recv_keepalive_response(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let sent = c.session.state
+    let m: Message = c.session.recv(mut p)?
+    let .ResponseKeepAlive(cookie) = m else { fail .InvalidInbound }
+    if sent != .Server(cookie) { fail .KeepAliveCookieMismatch }
+}
+
+pub fn Client.keepalive_roundtrip(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_keepalive_request(mut p)?
+    c.recv_keepalive_response(mut p)?
+}
+
+pub fn Client.send_done(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Done)?
+}
+
+/// A keep-alive server driven by hand.
+pub struct Server {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Server.new(mut p: pallas.network.multiplexer.Plexer) -> Server {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_KEEP_ALIVE, INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Client, .Server, channel) }
+}
+
+pub fn Server.state(s: Server) -> State { s.session.state }
+
+pub fn Server.is_done(s: Server) -> bool { s.session.state == .Done }
+
+/// Receives a request, or the client's goodbye, after which [[Server.is_done]].
+pub fn Server.recv_keepalive_request(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let _: Message = s.session.recv(mut p)?
+}
+
+/// Echoes the cookie of the last request. Does nothing when none is pending.
+pub fn Server.send_keepalive_response(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let .Server(cookie) = s.session.state else { return }
+    s.session.send(mut p, Message.ResponseKeepAlive(cookie))?
+}
+
+pub fn Server.keepalive_roundtrip(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.recv_keepalive_request(mut p)?
+    s.send_keepalive_response(mut p)?
+}

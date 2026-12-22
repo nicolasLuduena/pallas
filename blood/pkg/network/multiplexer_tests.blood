@@ -1,0 +1,41 @@
+namespace pallas.network.multiplexer
+
+priv fn open(move fd: std.os.Fd) -> Plexer needs { pallas.network.Io } fails { Error } {
+    Plexer.new(Bearer.from_fd(move fd)?)?
+}
+
+/// A client plexer and a server plexer joined by an in-memory socket.
+pub fn sim_pair() -> (Plexer, Plexer) needs { pallas.network.Io } fails { Error } {
+    let (a, b) = std.sim.SimNet.pair() catch { e => fail .BearerIo(e) }
+    let left = try open(move a)
+    match move left {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move b)
+            fail e
+        }
+        .Ok(l) => {
+            let right = try open(move b)
+            match move right {
+                .Ok(r) => (move l, move r)
+                .Err(e) => {
+                    l.close()
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+test "sim pair moves a message" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let cc = c.subscribe_client(3, 1000)
+        let sc = s.subscribe_server(3, 1000)
+        s.expect(sc, .Some(100), .None)?
+        c.send(cc, b"\x83\x01\x02\x03")?
+        let v: Vec<u64> = s.recv(sc)?
+        assert v == [1, 2, 3]
+    }
+}

@@ -1,0 +1,75 @@
+/// Decoding helpers for mini-protocol messages.
+///
+/// Every message is one definite-length array whose first item is its label. The reference codecs
+/// match the length too, so a message with items missing or to spare is refused.
+namespace pallas.network.wire
+
+/// Opens a message: its array length and its label.
+pub fn open_message(mut d: pallas.codec.Decoder, data: [u8]) -> (u64, u64) fails { pallas.codec.Error } {
+    let len = definite_array(mut d, data)?
+    (len, d.u64(data)?)
+}
+
+/// Opens a definite-length array and returns its length.
+pub fn definite_array(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { pallas.codec.Error } {
+    let .Some(len) = d.array(data)? else { fail d.error("expected a definite-length array") }
+    len
+}
+
+/// Opens an array of exactly `want` items.
+pub fn array_of(mut d: pallas.codec.Decoder, data: [u8], want: u64) fails { pallas.codec.Error } {
+    let at = d
+    if definite_array(mut d, data)? != want { fail at.error("unexpected array length") }
+}
+
+/// Opens a list the reference codec only reads with indefinite length.
+pub fn indefinite_array(mut d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    let at = d
+    if d.array(data)?.is_some() { fail at.error("expected an indefinite-length array") }
+}
+
+/// True at the break that ends an indefinite array, which it steps over.
+pub fn at_break(mut d: pallas.codec.Decoder, data: [u8]) -> bool fails { pallas.codec.Error } {
+    if !(d.peek(data)? is cbor.Kind.Break) { return false }
+    d.skip(data)?
+    true
+}
+
+/// An unsigned integer of at most `max`.
+pub fn bounded(mut d: pallas.codec.Decoder, data: [u8], max: u64) -> u64 fails { pallas.codec.Error } {
+    let at = d
+    let n = d.u64(data)?
+    if n > max { fail at.error("integer out of range") }
+    n
+}
+
+pub fn word8(mut d: pallas.codec.Decoder, data: [u8]) -> u8 fails { pallas.codec.Error } {
+    bounded(mut d, data, 0xff)?.to_u8()
+}
+
+pub fn word16(mut d: pallas.codec.Decoder, data: [u8]) -> u16 fails { pallas.codec.Error } {
+    bounded(mut d, data, 0xffff)?.to_u16()
+}
+
+pub fn word32(mut d: pallas.codec.Decoder, data: [u8]) -> u32 fails { pallas.codec.Error } {
+    bounded(mut d, data, 0xffff_ffff)?.to_u32()
+}
+
+/// Bytes wrapped as `#6.24(bytes .cbor any)`.
+pub fn wrapped_cbor(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let at = d
+    if d.tag(data)? != cbor.TAG_ENCODED_CBOR { fail at.error("expected encoded CBOR data item") }
+    d.bytes(data)?
+}
+
+/// Writes `bytes` as `#6.24(bytes)`.
+pub fn encode_wrapped(mut e: cbor.Encoder, bytes: [u8]) {
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(bytes)
+}
+
+/// Starts a message of `len` items, label included.
+pub fn open_label(mut e: cbor.Encoder, len: u64, label: u64) {
+    e.array(len)
+    e.u64(label)
+}

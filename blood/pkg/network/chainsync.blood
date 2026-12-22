@@ -1,0 +1,63 @@
+/// Chain-sync: follow the chain of a peer (n2n protocol 2, headers) or a local node (n2c protocol 5,
+/// whole blocks).
+namespace pallas.network.chainsync
+
+/// The point a peer considers its tip, and its block number.
+@derive(Eq, Show)
+pub struct Tip {
+    pub point: pallas.network.Point
+    pub block_number: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    CanAwait
+    MustReply
+    Intersect
+    Done
+}
+
+@derive(Eq)
+pub enum Message<C> {
+    RequestNext
+    AwaitReply
+    RollForward { content: C, tip: Tip }
+    RollBackward { point: pallas.network.Point, tip: Tip }
+    FindIntersect(Vec<pallas.network.Point>)
+    IntersectFound { point: pallas.network.Point, tip: Tip }
+    IntersectNotFound(Tip)
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle => .Client
+            .CanAwait | .MustReply | .Intersect => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { 65_535 }
+    fn time_limit(_s: Self) -> Option<u64> { .None }
+}
+
+impl<C> pallas.network.Step<State> for Message<C> {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle, .RequestNext) => .Some(.CanAwait)
+            (.Idle, .FindIntersect(_)) => .Some(.Intersect)
+            (.Idle, .Done) => .Some(.Done)
+            (.CanAwait, .AwaitReply) => .Some(.MustReply)
+            (.CanAwait | .MustReply, .RollForward { .. } | .RollBackward { .. }) => .Some(.Idle)
+            (.Intersect, .IntersectFound { .. } | .IntersectNotFound(_)) => .Some(.Idle)
+            _ => .None
+        }
+    }
+}
+
+test "x" {
+    let m: Message<u64> = .RequestNext
+    let s: State = pallas.network.check_outbound(State.Idle, .Client, m)?
+    assert s == .CanAwait
+}
