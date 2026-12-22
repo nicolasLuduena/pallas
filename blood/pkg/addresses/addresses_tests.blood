@@ -1,0 +1,409 @@
+namespace pallas.addresses
+
+// Ported from pallas-addresses/src/lib.rs, with CIP-19 vectors and the ledger's own golden tests
+// and properties.
+
+/// The addresses of `MAINNET_TEST_VECTORS`, whose types run in this order.
+priv fn mainnet() -> Vec<str> {
+    [
+        "addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x",
+        "addr1z8phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gten0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgs9yc0hh",
+        "addr1yx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzerkr0vd4msrxnuwnccdxlhdjar77j6lg0wypcc9uar5d2shs2z78ve",
+        "addr1x8phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gt7r0vd4msrxnuwnccdxlhdjar77j6lg0wypcc9uar5d2shskhj42g",
+        "addr1gx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer5pnz75xxcrzqf96k",
+        "addr128phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtupnz75xxcrtw79hu",
+        "addr1vx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzers66hrl8",
+        "addr1w8phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtcyjy7wx",
+        "stake1uyehkck0lajq8gr28t9uxnuvgcqrc6070x3k9r8048z8y5gh6ffgw",
+        "stake178phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtcccycj5",
+        "37btjrVyb4KDXBNC4haBVPCrro8AQPHwvCMp3RFhhSVWwfFmZ6wwzSK6JK1hY6wHNmtrpTf1kdbva8TCneM2YsiXT7mrzT21EacHnPpz5YyUdj64na",
+    ]
+}
+
+priv fn testnet() -> Vec<str> {
+    [
+        "addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgs68faae",
+        "addr_test1zrphkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gten0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgsxj90mg",
+        "addr_test1yz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzerkr0vd4msrxnuwnccdxlhdjar77j6lg0wypcc9uar5d2shsf5r8qx",
+        "addr_test1xrphkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gt7r0vd4msrxnuwnccdxlhdjar77j6lg0wypcc9uar5d2shs4p04xh",
+        "addr_test1gz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer5pnz75xxcrdw5vky",
+        "addr_test12rphkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtupnz75xxcryqrvmw",
+        "addr_test1vz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzerspjrlsz",
+        "addr_test1wrphkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtcl6szpr",
+        "stake_test1uqehkck0lajq8gr28t9uxnuvgcqrc6070x3k9r8048z8y5gssrtvn",
+        "stake_test17rphkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtcljw6kf",
+    ]
+}
+
+const PAYMENT_PUBLIC_KEY: str = "addr_vk1w0l2sr2zgfm26ztc6nl9xy8ghsk5sh6ldwemlpmp9xylzy4dtf7st80zhd"
+const STAKE_PUBLIC_KEY: str = "stake_vk1px4j0r2fk7ux5p23shz8f3y5y2qam7s954rgf3lg5merqcj6aetsft99wu"
+const SCRIPT_HASH: str = "script1cda3khwqv60360rp5m7akt50m6ttapacs8rqhn5w342z7r35m37"
+
+priv fn hash_vector_key(key: str) -> pallas.crypto.Hash28 fails { pallas.bech32.Error } {
+    pallas.crypto.Hasher224.hash(pallas.bech32.decode(key)?.data)
+}
+
+priv fn script_vector() -> pallas.crypto.Hash28 fails { pallas.bech32.Error, pallas.codec.Error } {
+    pallas.crypto.Hash28.from_slice(pallas.bech32.decode(SCRIPT_HASH)?.data)?
+}
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+/// The address of every line of goldens.txt.
+priv fn goldens() -> Vec<Address> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    let out: Vec<Address> = []
+    for line in std.sys.Fs.read_text("pkg/addresses/vectors/goldens.txt")?.lines() { out.push(Address.from_str(line)?) }
+    out
+}
+
+test "roundtrip_bech32" {
+    for text in mainnet() {
+        let addr = Address.from_str(text)?
+        if addr is .Byron(_) {
+            assert (try addr.to_bech32()).err() == .Some(.InvalidForByron)
+        } else {
+            assert addr.to_bech32()? == text
+            assert Address.from_bech32(text)? == addr
+        }
+    }
+}
+
+test "roundtrip_string" {
+    for text in mainnet() { assert std.text.show(Address.from_str(text)?) == text }
+    for text in testnet() { assert std.text.show(Address.from_str(text)?) == text }
+}
+
+test "typeid_matches" {
+    let types: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 8]
+    let vectors = mainnet()
+    assert vectors.len() == types.len()
+    for i in 0..types.len() { assert Address.from_str(vectors[i])?.typeid() == types[i] }
+    for text in testnet() { assert Address.from_str(text)?.network() == .Some(.Testnet) }
+    for i in 0..10 { assert Address.from_str(testnet()[i])?.typeid() == types[i] }
+}
+
+test "network_matches" {
+    for text in mainnet() {
+        let addr = Address.from_str(text)?
+        if addr is .Byron(_) {
+            assert addr.network().is_none()
+        } else {
+            assert addr.network() == .Some(.Mainnet)
+        }
+    }
+}
+
+test "payload_matches" {
+    let script = script_vector()?
+    let payment = hash_vector_key(PAYMENT_PUBLIC_KEY)?
+    let stake = hash_vector_key(STAKE_PUBLIC_KEY)?
+    for text in mainnet() {
+        match Address.from_str(text)? {
+            .Shelley(x) => {
+                match x.payment {
+                    .Key(h) => { assert h == payment }
+                    .Script(h) => { assert h == script }
+                }
+                match x.delegation {
+                    .Key(h) => { assert h == stake }
+                    .Script(h) => { assert h == script }
+                    .Pointer(p) => { assert p == Pointer.new(2498243, 27, 3) }
+                    .Null => { assert x.typeid() >= 6 }
+                }
+            }
+            .Stake(x) => {
+                match x.payload {
+                    .Stake(h) => { assert h == stake }
+                    .Script(h) => { assert h == script }
+                }
+            }
+            .Byron(x) => { assert x.typeid() == 8 }
+        }
+    }
+}
+
+test "construct_from_parts" {
+    let addr: Address = .Shelley(ShelleyAddress.new(
+        .Mainnet,
+        .Key(hash_vector_key(PAYMENT_PUBLIC_KEY)?),
+        .Key(hash_vector_key(STAKE_PUBLIC_KEY)?),
+    ))
+    assert addr.to_bech32()? == mainnet()[0]
+}
+
+const MINTED_POINTER: str = "40C19D7D05E90EEB6394B53313FE79D47077DE33068C6B813BBE5C9D5681FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7F81FFFFFFFFFFFFFFFF7F81FFFFFFFFFFFFFFFF7F"
+
+test "test_minted_invalid_pointed_address" {
+    let .Shelley(a) = Address.from_hex(MINTED_POINTER)? else { assert false; return }
+    // The ledger keeps such a pointer as 0, 0, 0 (`mkPtrNormalized`).
+    assert a.delegation == .Pointer(Pointer.new(0, 0, 0))
+    let bytes = unhex(MINTED_POINTER)?
+    for version in [2u64, 6, 7, 8] {
+        let out = Address.from_output(bytes, version)?
+        assert out.address == .Shelley(a)
+        assert out.raw == bytes
+    }
+    assert (try Address.from_output(bytes, 9)).err() == .Some(.VarUint(.Overflow))
+}
+
+test "test_shelley_into_stake" {
+    let .Shelley(shelley) = Address.from_bech32(mainnet()[0])? else { assert false; return }
+    let stake = StakeAddress.from_shelley(shelley)?
+    assert stake.network == shelley.network
+    assert shelley.delegation.as_hash() == .Some(stake.payload.as_hash())
+    let .Shelley(enterprise) = Address.from_bech32(mainnet()[6])? else { assert false; return }
+    assert (try StakeAddress.from_shelley(enterprise)).err() == .Some(.InvalidForContent)
+}
+
+test "test_minted_extra_bytes_base_address" {
+    let bytes = unhex("015bad085057ac10ecc7060f7ac41edd6f63068d8963ef7d86ca58669e5ecf2d283418a60be5a848a2380eb721000da1e0bbf39733134beca4cb57afb0b35fc89c63061c9914e055001a518c7516")?
+    let addr = Address.from_bytes(bytes)?
+    assert addr is .Shelley(_)
+    assert addr.to_vec() == std.slice.to_vec(bytes.view_of()[0..57])
+    assert Address.from_output(bytes, 6)?.raw == bytes
+    assert (try Address.from_output(bytes, 7)).err() == .Some(.TrailingBytes(bytes.len() - 57))
+}
+
+test "pointer_parse_accepts_noncanonical_varuint_encoding" {
+    let noncanonical: Vec<u8> = b"\x80\x00\x80\x00\x80\x00"
+    let parsed = Pointer.parse(noncanonical)?
+    assert parsed == Pointer.new(0, 0, 0)
+    assert parsed.to_vec() == b"\x00\x00\x00"
+    assert parsed.to_vec() != noncanonical
+}
+
+test "pointer_parse_strict_rejects_noncanonical_varuint_encoding" {
+    assert (try Pointer.parse_strict(b"\x80\x00\x80\x00\x80\x00")).err() == .Some(.VarUint(.NonCanonical))
+}
+
+test "pointer_parse_strict_accepts_canonical_encoding" {
+    assert Pointer.parse_strict(b"\x00\x00\x00")? == Pointer.new(0, 0, 0)
+}
+
+test "pointer_parse_strict_rejects_trailing_bytes" {
+    assert (try Pointer.parse_strict(b"\x00\x00\x00\x00")).err() == .Some(.TrailingBytes(1))
+}
+
+test "CIP-19 examples whose prefix and network differ still decode" {
+    let addr = Address.from_bech32("addr1vpu5vlrf4xkxv2qpwngf6cjhtw542ayty80v8dyr49rf5eg0yu80w")?
+    assert addr.typeid() == 6 && addr.network() == .Some(.Testnet)
+    let stake = Address.from_bech32("stake1vpu5vlrf4xkxv2qpwngf6cjhtw542ayty80v8dyr49rf5egfu2p0u")?
+    assert stake == addr
+}
+
+test "addresses encoded against CIP-19 are refused" {
+    let .Byron(byron) = Address.from_str(mainnet()[10])? else { assert false; return }
+    let text = pallas.bech32.encode("addr", byron.to_vec(), .Bech32)?
+    assert (try Address.from_bech32(text)).err() == .Some(.InvalidForByron)
+    let .Shelley(shelley) = Address.from_str(mainnet()[0])? else { assert false; return }
+    let m = pallas.bech32.encode("addr", shelley.to_vec(), .Bech32m)?
+    assert (try Address.from_bech32(m)).err() == .Some(.BadBech32(.InvalidChecksum))
+    let b58 = pallas.addresses.base58.encode(shelley.to_vec())
+    assert (try Address.from_str(b58)).err() == .Some(.UnknownStringFormat(b58.clone()))
+}
+
+// eras/shelley/test-suite/test/Test/Cardano/Ledger/Shelley/Serialisation/Golden/Address.hs
+
+test "ledger golden addresses" {
+    let key_hex = "01020304a1a2a3a4a5a6a7a8a9b0b1b2b3b4b5b6b7b8b9c0c1c2c3c4"
+    let script_hex = "05060708b5b6b7b8d5d6d7d8d9e0e1e2e3e4e5e6e7e8e9f0f1f2f3f4"
+    let key = pallas.crypto.Hash28.from_hex(key_hex)?
+    let script = pallas.crypto.Hash28.from_hex(script_hex)?
+    let ptr = Pointer.new(128, 2, 3)
+    assert std.enc.hex_str(ptr.to_vec()) == "81000203"
+    let cases: Vec<(ShelleyPaymentPart, ShelleyDelegationPart, str)> = [
+        (.Key(key), .Key(key), "00$key_hex$key_hex"),
+        (.Script(script), .Key(key), "10$script_hex$key_hex"),
+        (.Key(key), .Script(script), "20$key_hex$script_hex"),
+        (.Script(script), .Script(script), "30$script_hex$script_hex"),
+        (.Key(key), .Pointer(ptr), "40${key_hex}81000203"),
+        (.Script(script), .Pointer(ptr), "50${script_hex}81000203"),
+        (.Key(key), .Null, "60$key_hex"),
+        (.Script(script), .Null, "70$script_hex"),
+    ]
+    for c in cases {
+        let a = ShelleyAddress.new(.Testnet, c.0, c.1)
+        assert a.to_hex() == c.2
+        assert Address.from_output(unhex(c.2)?, 9)?.address == .Shelley(a)
+    }
+    assert StakeAddress.new(.Testnet, .Stake(key)).to_hex() == "e0$key_hex"
+    assert StakeAddress.new(.Testnet, .Script(script)).to_hex() == "f0$script_hex"
+    assert StakeAddress.from_bytes(unhex("e0$key_hex")?)? == StakeAddress.new(.Testnet, .Stake(key))
+    assert StakeAddress.from_bytes(unhex("f0$script_hex")?)? == StakeAddress.new(.Testnet, .Script(script))
+}
+
+test "ledger golden addresses, Shelley crypto" {
+    let pay = pallas.crypto.Hash28.from_hex("8a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4")?
+    let stake = pallas.crypto.Hash28.from_hex("08b2d658668c2e341ee5bda4477b63c5aca7ec7ae4e3d196163556a4")?
+    let ptr = Pointer.new(128, 2, 3)
+    let base = "8a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d408b2d658668c2e341ee5bda4477b63c5aca7ec7ae4e3d196163556a4"
+    let pointer = "8a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d481000203"
+    assert ShelleyAddress.new(.Testnet, .Key(pay), .Null).to_hex() == "608a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4"
+    assert ShelleyAddress.new(.Testnet, .Key(pay), .Key(stake)).to_hex() == "00$base"
+    assert ShelleyAddress.new(.Testnet, .Key(pay), .Pointer(ptr)).to_hex() == "40$pointer"
+    assert ShelleyAddress.new(.Mainnet, .Key(pay), .Null).to_hex() == "618a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4"
+    assert ShelleyAddress.new(.Mainnet, .Key(pay), .Key(stake)).to_hex() == "01$base"
+    assert ShelleyAddress.new(.Mainnet, .Key(pay), .Pointer(ptr)).to_hex() == "41$pointer"
+    assert StakeAddress.new(.Testnet, .Stake(stake)).to_hex() == "e008b2d658668c2e341ee5bda4477b63c5aca7ec7ae4e3d196163556a4"
+}
+
+// libs/cardano-ledger-core/test/Test/Cardano/Ledger/AddressSpec.hs
+
+test "ledger: fail on extraneous bytes" {
+    let bytes = unhex("01AA5C8B35A934ED83436ABB56CDB44878DAC627529D2DA0B59CDA794405931B935946E9391CABDFFDED07EB727F94E9E0F23739FF85978905BD460158907C589B9F1A62")?
+    assert (try Address.from_output(bytes, 9)).err() == .Some(.TrailingBytes(bytes.len() - 57))
+    assert Address.from_output(bytes, 6)?.address.to_vec() == std.slice.to_vec(bytes.view_of()[0..57])
+}
+
+test "ledger: bytes after an address are dropped until version 7" {
+    provide { std.sys.Host } {
+        for a in goldens()? {
+            if !(a is .Shelley(_)) { continue }
+            let bytes = a.to_vec()
+            bytes.push(0)
+            bytes.push(0xff)
+            for version in 1u64..7 { assert Address.from_output(bytes, version)?.address == a }
+            for version in 7u64..14 { assert (try Address.from_output(bytes, version)).err() == .Some(.TrailingBytes(2)) }
+        }
+    }
+}
+
+/// `bytes` with one header bit flipped.
+priv fn flip(bytes: [u8], bit: u8) -> Vec<u8> {
+    let out = std.slice.to_vec(bytes)
+    out[0] = out[0] ^ (1u8 << bit)
+    out
+}
+
+test "ledger: mangled addresses are refused at version 9" {
+    provide { std.sys.Host } {
+        for a in goldens()? {
+            let bytes = a.to_vec()
+            match a {
+                .Stake(_) => {
+                    for bit in [1u8, 2, 3, 5, 6, 7] { assert (try StakeAddress.from_bytes(flip(bytes, bit))).is_err() }
+                    assert (try Address.from_output(bytes, 9)).err() == .Some(.InvalidHeader(bytes[0]))
+                }
+                .Shelley(_) => {
+                    for bit in [1u8, 2, 3, 7] { assert (try Address.from_output(flip(bytes, bit), 9)).is_err() }
+                }
+                .Byron(_) => {
+                    for bit in 0u8..8 { assert (try Address.from_output(flip(bytes, bit), 9)).is_err() }
+                }
+            }
+        }
+    }
+}
+
+test "ledger: added and dropped bytes are refused at version 9" {
+    provide { std.sys.Host } {
+        for a in goldens()? {
+            let bytes = a.to_vec()
+            let longer = bytes.clone()
+            longer.push(7)
+            if a is .Stake(_) {
+                assert (try StakeAddress.from_bytes(longer)).err() == .Some(.TrailingBytes(1))
+                assert (try Address.from_bytes(longer)).err() == .Some(.TrailingBytes(1))
+            } else {
+                assert Address.from_output(bytes, 9)?.address == a
+                assert (try Address.from_output(longer, 9)).is_err()
+            }
+            // Truncation at every byte, whatever the version.
+            for n in 0..bytes.len() {
+                let cut = bytes.view_of()[0..n]
+                assert (try Address.from_bytes(cut)).is_err()
+                assert (try StakeAddress.from_bytes(cut)).is_err()
+                for version in [2u64, 7, 9] { assert (try Address.from_output(cut, version)).is_err() }
+            }
+        }
+    }
+}
+
+test "ledger: mingled pointers" {
+    let prefix = std.enc.hex_decode_vec("408a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4")?
+    let good: Vec<u64> = [0, 1, 128, 40000, 65535]
+    let bad32: Vec<u64> = [4_294_967_296, 9_999_999_999, std.u64.MAX]
+    let bad16: Vec<u64> = [65536, 70000, 4_294_967_295, std.u64.MAX]
+    for g in good {
+        assert pointer_at(prefix, g, g, g, 9)? == .Some(Pointer.new(g.to_u32(), g.to_u16(), g.to_u16()))
+        for b in bad32 { assert_out_of_range(prefix, b, g, g)? }
+        for b in bad16 {
+            assert_out_of_range(prefix, g, b, g)?
+            assert_out_of_range(prefix, g, g, b)?
+        }
+    }
+    assert pointer_at(prefix, std.u32.MAX.to_u64(), 65535, 65535, 9)? == .Some(Pointer.new(std.u32.MAX, std.u16.MAX, std.u16.MAX))
+}
+
+/// The pointer an address reads as; `.None` when refused.
+priv fn pointer_at(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64, protocol_major: u64) -> Option<Pointer> fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(prefix)
+    pallas.addresses.varuint.write(mut bytes, slot)
+    pallas.addresses.varuint.write(mut bytes, tx_idx)
+    pallas.addresses.varuint.write(mut bytes, cert_idx)
+    let out = Address.from_output(bytes, protocol_major) catch {
+        e => {
+            assert e == .VarUint(.Overflow)
+            return .None
+        }
+    }
+    let .Shelley(a) = out.address else { return .None }
+    if a.delegation is .Pointer(p) { .Some(p) } else { .None }
+}
+
+priv fn assert_out_of_range(prefix: [u8], slot: u64, tx_idx: u64, cert_idx: u64) fails { std.Malformed } {
+    assert pointer_at(prefix, slot, tx_idx, cert_idx, 9)?.is_none()
+    for version in [6u64, 8] { assert pointer_at(prefix, slot, tx_idx, cert_idx, version)? == .Some(Pointer.new(0, 0, 0)) }
+}
+
+test "version 9 accepts zero padding inside its byte limits" {
+    let prefix = std.enc.hex_decode_vec("408a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4")?
+    let padded = std.bytes.Bytes.new()
+    padded.push_bytes(prefix)
+    padded.push_bytes(b"\x80\x80\x80\x80\x05\x80\x80\x06\x80\x07")
+    let .Shelley(a) = Address.from_output(padded, 9)?.address else { assert false; return }
+    assert a.delegation == .Pointer(Pointer.new(5, 6, 7))
+    let over = std.bytes.Bytes.new()
+    over.push_bytes(prefix)
+    over.push_bytes(b"\x05\x80\x80\x80\x06\x07")
+    assert (try Address.from_output(over, 9)).err() == .Some(.VarUint(.Overflow))
+    let .Shelley(b) = Address.from_output(over, 8)?.address else { assert false; return }
+    assert b.delegation == .Pointer(Pointer.new(5, 6, 7))
+}
+
+test "error kinds" {
+    assert (try Address.from_bytes(b"")).err() == .Some(.MissingHeader)
+    assert (try StakeAddress.from_bytes(b"")).err() == .Some(.MissingHeader)
+    assert (try Address.from_bytes(b"\x90")).err() == .Some(.InvalidHeader(0x90))
+    assert (try Address.from_bytes(b"\x01\x02")).err() == .Some(.InvalidAddressLength(1))
+    assert (try Address.from_hex("0g")).err() == .Some(.BadHex)
+    assert (try Address.from_hex("012")).err() == .Some(.BadHex)
+    assert (try Address.from_bech32("addr1")).err() == .Some(.BadBech32(.ChecksumTooShort))
+    assert (try Address.from_str("")).err() == .Some(.UnknownStringFormat(""))
+    let truncated = std.enc.hex_decode_vec("408a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d48100")?
+    assert (try Address.from_bytes(truncated)).err() == .Some(.VarUint(.UnexpectedEof))
+}
+
+test "parts" {
+    let h = pallas.crypto.Hash28.from_hex("8a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4")?
+    let key: ShelleyPaymentPart = .Key(h)
+    let script: ShelleyPaymentPart = .Script(h)
+    assert !key.is_script() && script.is_script()
+    assert key.to_hex() == h.to_hex() && key.to_vec() == std.slice.to_vec(h.bytes)
+    assert Network.from_id(0) == .Some(.Testnet) && Network.from_id(1) == .Some(.Mainnet)
+    for id in 2u8..=255 { assert Network.from_id(id).is_none() }
+    assert Network.Mainnet.is_mainnet() && !Network.Testnet.is_mainnet()
+    let ptr = ShelleyDelegationPart.from_pointer(b"\x81\x00\x02\x03\xff")?
+    assert ptr == .Pointer(Pointer.new(128, 2, 3))
+    assert (try ptr.to_bech32()).err() == .Some(.InvalidForContent)
+    assert ptr.as_hash().is_none() && !ptr.is_script()
+    let enterprise: Address = .Shelley(ShelleyAddress.new(.Mainnet, script, .Null))
+    assert enterprise.is_enterprise() && enterprise.has_script() && enterprise.hrp()? == "addr"
+    let stake: Address = .Stake(StakeAddress.new(.Testnet, .Stake(h)))
+    assert !stake.is_enterprise() && !stake.has_script() && stake.hrp()? == "stake_test"
+    let byron = Address.from_str(mainnet()[10])?
+    assert !byron.is_enterprise() && !byron.has_script()
+    assert (try byron.hrp()).err() == .Some(.InvalidForByron)
+    assert byron.to_hex() == std.enc.hex_str(pallas.addresses.base58.decode(mainnet()[10])?)
+}

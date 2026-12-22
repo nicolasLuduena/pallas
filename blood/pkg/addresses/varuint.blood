@@ -1,0 +1,81 @@
+/// The variable-length integers of pointer addresses: seven bits per byte, most significant first,
+/// the high bit set on every byte but the last.
+///
+/// Three readers, because the chain has seen three rules. Each takes a position and moves it.
+namespace pallas.addresses.varuint
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Overflow
+    UnexpectedEof
+    /// A longer encoding than the value needs.
+    NonCanonical
+}
+
+/// Reads any length and keeps the low 64 bits, as the ledger's `decodeVariableLengthWord64` does.
+/// That is how pointers were read before protocol version 9.
+pub fn read(data: [u8], mut at: u64) -> u64 fails { Error } {
+    let value: u64 = 0
+    loop {
+        let byte = next_byte(data, mut at)?
+        value = (value << 7) | (byte & 0x7f).to_u64()
+        if byte & 0x80 == 0 { return value }
+    }
+}
+
+/// The ledger's `decodeVariableLengthWord32`: at most five bytes and 32 bits. Padding with leading
+/// zero groups is accepted within that.
+pub fn read_u32(data: [u8], mut at: u64) -> u32 fails { Error } {
+    read_bounded(data, mut at, 5, 0xf0)?.to_u32()
+}
+
+/// The ledger's `decodeVariableLengthWord16`: at most three bytes and 16 bits. Padding with leading
+/// zero groups is accepted within that.
+pub fn read_u16(data: [u8], mut at: u64) -> u16 fails { Error } {
+    read_bounded(data, mut at, 3, 0xfc)?.to_u16()
+}
+
+/// Reads a value of at most 64 bits in its shortest encoding. Stricter than any ledger rule.
+pub fn read_strict(data: [u8], mut at: u64) -> u64 fails { Error } {
+    let start = at
+    let value: u64 = 0
+    loop {
+        let byte = next_byte(data, mut at)?
+        if value > std.u64.MAX >> 7 { fail .Overflow }
+        value = (value << 7) | (byte & 0x7f).to_u64()
+        if byte & 0x80 == 0 { break }
+    }
+    if at - start > 1 && data[start] == 0x80 { fail .NonCanonical }
+    value
+}
+
+/// Appends the shortest encoding of `value`.
+pub fn write(mut out: std.bytes.Bytes, value: u64) {
+    let shift: u64 = 63
+    while shift > 0 && value >> shift == 0 { shift -= 7 }
+    while shift > 0 {
+        out.push_byte(((value >> shift) & 0x7f).to_u8() | 0x80)
+        shift -= 7
+    }
+    out.push_byte((value & 0x7f).to_u8())
+}
+
+priv fn next_byte(data: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= data.len() { fail .UnexpectedEof }
+    let byte = data[at]
+    at += 1
+    byte
+}
+
+/// `spare` covers the bits of the first byte that must be `1000...` when all `max` bytes are used.
+priv fn read_bounded(data: [u8], mut at: u64, max: u64, spare: u8) -> u64 fails { Error } {
+    let start = at
+    let value: u64 = 0
+    for used in 1..=max {
+        let byte = next_byte(data, mut at)?
+        value = (value << 7) | (byte & 0x7f).to_u64()
+        if used == max && (byte & 0x80 != 0 || data[start] & spare != 0x80) { fail .Overflow }
+        if byte & 0x80 == 0 { return value }
+    }
+    fail .Overflow
+}

@@ -1,0 +1,61 @@
+namespace pallas.addresses.varuint
+
+test "read_accepts_noncanonical_zero_for_compatibility" {
+    let at: u64 = 0
+    assert read(b"\x80\x00", mut at)? == 0
+    assert at == 2
+}
+
+test "read_strict_rejects_noncanonical_zero" {
+    let at: u64 = 0
+    assert (try read_strict(b"\x80\x00", mut at)).err() == .Some(.NonCanonical)
+}
+
+test "read_strict_accepts_canonical_zero" {
+    let at: u64 = 0
+    assert read_strict(b"\x00", mut at)? == 0
+    assert at == 1
+}
+
+test "read_strict_rejects_overflow" {
+    let at: u64 = 0
+    assert (try read_strict(b"\x82\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00", mut at)).err() == .Some(.Overflow)
+}
+
+test "write round-trips through every reader that can hold the value" {
+    for shift in 0u64..64 {
+        for near in 0u64..3 {
+            let value = (1u64 << shift).wrapping_add(near).wrapping_sub(1)
+            let out = std.bytes.Bytes.new()
+            write(mut out, value)
+            let at: u64 = 0
+            assert read_strict(out, mut at)? == value
+            assert at == out.len()
+            at = 0
+            assert read(out, mut at)? == value
+            at = 0
+            let wide = try read_u32(out, mut at)
+            if value <= std.u32.MAX { assert wide.ok() == .Some(value.to_u32()) } else { assert wide.err() == .Some(.Overflow) }
+            at = 0
+            let short = try read_u16(out, mut at)
+            if value <= std.u16.MAX { assert short.ok() == .Some(value.to_u16()) } else { assert short.err() == .Some(.Overflow) }
+        }
+    }
+}
+
+test "read keeps the low 64 bits" {
+    let at: u64 = 0
+    assert read(b"\x83\x80\x80\x80\x80\x80\x80\x80\x80\x05", mut at)? == 0x8000_0000_0000_0005
+    assert at == 10
+}
+
+test "running out of bytes" {
+    let at: u64 = 0
+    assert (try read(b"", mut at)).err() == .Some(.UnexpectedEof)
+    assert (try read_strict(b"\x80", mut at)).err() == .Some(.UnexpectedEof)
+    at = 0
+    assert (try read_u32(b"\x81\x80\x80\x80", mut at)).err() == .Some(.UnexpectedEof)
+    // A position past the end is refused, not a trap.
+    at = 9
+    assert (try read_u16(b"\x01", mut at)).err() == .Some(.UnexpectedEof)
+}

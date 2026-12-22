@@ -1,0 +1,483 @@
+/// Cardano addresses of every kind: Byron, Shelley payment and stake addresses (CIP-19).
+///
+/// `Address.from_bytes` reads anything that was ever valid on chain. `Address.from_output` applies
+/// the rule of one protocol version. Neither turns a pointer into a stake credential: that takes
+/// ledger state.
+namespace pallas.addresses
+
+/// First protocol version (Babbage) that refuses bytes after an address.
+pub const NO_TRAILING_BYTES_VERSION: u64 = 7
+/// First protocol version (Conway) that refuses a pointer out of range.
+pub const STRICT_POINTER_VERSION: u64 = 9
+
+@derive(Eq, Show)
+pub enum Error {
+    BadBech32(pallas.bech32.Error)
+    BadBase58(pallas.addresses.base58.Error)
+    BadHex
+    /// Not bech32, base58 or hex of any address.
+    UnknownStringFormat(str)
+    MissingHeader
+    /// The first byte is no address type, or sets a reserved network bit.
+    InvalidHeader(u8)
+    /// The operation or encoding does not apply to Byron addresses.
+    InvalidForByron
+    /// The operation does not apply to this kind of address part.
+    InvalidForContent
+    InvalidByronCbor(pallas.codec.Error)
+    /// Too short for its type, or too long to read. Counts what follows the header.
+    InvalidAddressLength(u64)
+    VarUint(pallas.addresses.varuint.Error)
+    /// How many bytes follow a complete address or pointer.
+    TrailingBytes(u64)
+}
+
+/// The two networks an address can name. Which testnet is not recorded.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Network {
+    Testnet
+    Mainnet
+}
+
+/// Where a stake key was registered. The ledger's `Ptr`, with its field widths.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Pointer {
+    pub slot: u32
+    pub tx_idx: u16
+    pub cert_idx: u16
+}
+
+/// Who can spend from a Shelley address.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShelleyPaymentPart {
+    Key(pallas.crypto.Hash28)
+    Script(pallas.crypto.Hash28)
+}
+
+/// Who controls the stake of a Shelley address.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShelleyDelegationPart {
+    Key(pallas.crypto.Hash28)
+    Script(pallas.crypto.Hash28)
+    Pointer(Pointer)
+    /// An enterprise address: its stake cannot be delegated.
+    Null
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ShelleyAddress {
+    pub network: Network
+    pub payment: ShelleyPaymentPart
+    pub delegation: ShelleyDelegationPart
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StakePayload {
+    Stake(pallas.crypto.Hash28)
+    Script(pallas.crypto.Hash28)
+}
+
+/// A stake address, also called a reward account.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StakeAddress {
+    pub network: Network
+    pub payload: StakePayload
+}
+
+@derive(Eq, Ord, Hash)
+pub enum Address {
+    Byron(pallas.addresses.byron.ByronAddress)
+    Shelley(ShelleyAddress)
+    Stake(StakeAddress)
+}
+
+/// The address of a transaction output as the ledger reads it, with the bytes it came from. They
+/// differ when a lenient rule dropped trailing bytes or rewrote a pointer.
+@derive(Eq, Ord, Hash)
+pub struct OutputAddress {
+    pub address: Address
+    pub raw: Vec<u8>
+}
+
+/// The network of a numeric id: 0 or 1, `.None` for the rest.
+pub fn Network.from_id(id: u8) -> Option<Network> {
+    match id {
+        0 => .Some(.Testnet)
+        1 => .Some(.Mainnet)
+        _ => .None
+    }
+}
+
+pub fn Network.is_mainnet(n: Network) -> bool { n is .Mainnet }
+
+pub fn Network.value(n: Network) -> u8 {
+    match n {
+        .Testnet => 0
+        .Mainnet => 1
+    }
+}
+
+pub fn Pointer.new(slot: u32, tx_idx: u16, cert_idx: u16) -> Pointer { Pointer { slot, tx_idx, cert_idx } }
+
+/// Reads the pointer at the front of `bytes`, ignoring the rest, as the ledger did before protocol
+/// version 9: a pointer with any part out of range becomes `0, 0, 0`.
+pub fn Pointer.parse(bytes: [u8]) -> Pointer fails { Error } {
+    let at: u64 = 0
+    read_pointer(bytes, mut at, 0)?
+}
+
+/// Reads a pointer that fills `bytes`, in range and in its shortest encoding. Stricter than any
+/// ledger rule: `Address.from_output` at version 9 still accepts zero padding.
+pub fn Pointer.parse_strict(bytes: [u8]) -> Pointer fails { Error } {
+    let at: u64 = 0
+    let slot = pallas.addresses.varuint.read_strict(bytes, mut at) catch { e => fail .VarUint(e) }
+    let tx_idx = pallas.addresses.varuint.read_strict(bytes, mut at) catch { e => fail .VarUint(e) }
+    let cert_idx = pallas.addresses.varuint.read_strict(bytes, mut at) catch { e => fail .VarUint(e) }
+    if at != bytes.len() { fail .TrailingBytes(bytes.len() - at) }
+    let .Some(ptr) = narrow(slot, tx_idx, cert_idx) else { fail .VarUint(.Overflow) }
+    ptr
+}
+
+pub fn Pointer.to_vec(p: Pointer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pallas.addresses.varuint.write(mut out, p.slot.to_u64())
+    pallas.addresses.varuint.write(mut out, p.tx_idx.to_u64())
+    pallas.addresses.varuint.write(mut out, p.cert_idx.to_u64())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ShelleyPaymentPart.as_hash(p: ShelleyPaymentPart) -> pallas.crypto.Hash28 {
+    match p {
+        .Key(h) => h
+        .Script(h) => h
+    }
+}
+
+pub fn ShelleyPaymentPart.to_vec(p: ShelleyPaymentPart) -> Vec<u8> { std.slice.to_vec(p.as_hash().bytes) }
+
+pub fn ShelleyPaymentPart.to_hex(p: ShelleyPaymentPart) -> str { p.as_hash().to_hex() }
+
+/// Bech32 under the CIP-5 prefix for its kind of hash.
+pub fn ShelleyPaymentPart.to_bech32(p: ShelleyPaymentPart) -> str {
+    match p {
+        .Key(h) => bech32_text(pallas.bech32.cip5.ADDR_VKH, h.bytes)
+        .Script(h) => bech32_text(pallas.bech32.cip5.SCRIPT, h.bytes)
+    }
+}
+
+pub fn ShelleyPaymentPart.is_script(p: ShelleyPaymentPart) -> bool { p is .Script(_) }
+
+/// A pointer part from its variable-length encoding, read as `Pointer.parse` does.
+pub fn ShelleyDelegationPart.from_pointer(bytes: [u8]) -> ShelleyDelegationPart fails { Error } {
+    .Pointer(Pointer.parse(bytes)?)
+}
+
+pub fn ShelleyDelegationPart.as_hash(p: ShelleyDelegationPart) -> Option<pallas.crypto.Hash28> {
+    match p {
+        .Key(h) => .Some(h)
+        .Script(h) => .Some(h)
+        .Pointer(_) => .None
+        .Null => .None
+    }
+}
+
+pub fn ShelleyDelegationPart.to_vec(p: ShelleyDelegationPart) -> Vec<u8> {
+    match p {
+        .Key(h) => std.slice.to_vec(h.bytes)
+        .Script(h) => std.slice.to_vec(h.bytes)
+        .Pointer(ptr) => ptr.to_vec()
+        .Null => []
+    }
+}
+
+pub fn ShelleyDelegationPart.to_hex(p: ShelleyDelegationPart) -> str { std.enc.hex_str(p.to_vec()) }
+
+/// Bech32 under the CIP-5 prefix for its kind of hash. Fails for a pointer or no delegation.
+pub fn ShelleyDelegationPart.to_bech32(p: ShelleyDelegationPart) -> str fails { Error } {
+    match p {
+        .Key(h) => bech32_text(pallas.bech32.cip5.STAKE_VKH, h.bytes)
+        .Script(h) => bech32_text(pallas.bech32.cip5.SCRIPT, h.bytes)
+        _ => fail .InvalidForContent
+    }
+}
+
+pub fn ShelleyDelegationPart.is_script(p: ShelleyDelegationPart) -> bool { p is .Script(_) }
+
+pub fn ShelleyAddress.new(network: Network, payment: ShelleyPaymentPart, delegation: ShelleyDelegationPart) -> ShelleyAddress {
+    ShelleyAddress { network, payment, delegation }
+}
+
+/// The CIP-19 header type, 0 to 7.
+pub fn ShelleyAddress.typeid(a: ShelleyAddress) -> u8 {
+    let script: u8 = if a.payment.is_script() { 1 } else { 0 }
+    match a.delegation {
+        .Key(_) => script
+        .Script(_) => 2 + script
+        .Pointer(_) => 4 + script
+        .Null => 6 + script
+    }
+}
+
+pub fn ShelleyAddress.to_header(a: ShelleyAddress) -> u8 { (a.typeid() << 4) | a.network.value() }
+
+pub fn ShelleyAddress.hrp(a: ShelleyAddress) -> str {
+    match a.network {
+        .Testnet => pallas.bech32.cip5.ADDR_TEST.clone()
+        .Mainnet => pallas.bech32.cip5.ADDR.clone()
+    }
+}
+
+pub fn ShelleyAddress.to_vec(a: ShelleyAddress) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(57)
+    out.push_byte(a.to_header())
+    out.push_bytes(a.payment.as_hash().bytes)
+    out.push_bytes(a.delegation.to_vec())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ShelleyAddress.to_hex(a: ShelleyAddress) -> str { std.enc.hex_str(a.to_vec()) }
+
+pub fn ShelleyAddress.to_bech32(a: ShelleyAddress) -> str { bech32_text(a.hrp(), a.to_vec()) }
+
+/// Whether the payment or the delegation part is a script.
+pub fn ShelleyAddress.has_script(a: ShelleyAddress) -> bool { a.payment.is_script() || a.delegation.is_script() }
+
+pub fn StakePayload.is_script(p: StakePayload) -> bool { p is .Script(_) }
+
+pub fn StakePayload.as_hash(p: StakePayload) -> pallas.crypto.Hash28 {
+    match p {
+        .Stake(h) => h
+        .Script(h) => h
+    }
+}
+
+pub fn StakeAddress.new(network: Network, payload: StakePayload) -> StakeAddress { StakeAddress { network, payload } }
+
+/// The stake address of a base address. Fails for a pointer or no delegation.
+pub fn StakeAddress.from_shelley(a: ShelleyAddress) -> StakeAddress fails { Error } {
+    match a.delegation {
+        .Key(h) => StakeAddress { network: a.network, payload: .Stake(h) }
+        .Script(h) => StakeAddress { network: a.network, payload: .Script(h) }
+        _ => fail .InvalidForContent
+    }
+}
+
+/// Exactly 29 bytes at every protocol version: the ledger's `decodeAccountAddress`.
+pub fn StakeAddress.from_bytes(bytes: [u8]) -> StakeAddress fails { Error } {
+    if bytes.len() == 0 { fail .MissingHeader }
+    let header = bytes[0]
+    if header & 0xee != 0xe0 { fail .InvalidHeader(header) }
+    let at: u64 = 1
+    let hash = read_hash(bytes, mut at)?
+    if at != bytes.len() { fail .TrailingBytes(bytes.len() - at) }
+    let payload: StakePayload = if header & 0x10 != 0 { .Script(hash) } else { .Stake(hash) }
+    StakeAddress { network: header_network(header), payload }
+}
+
+/// The CIP-19 header type, 14 or 15.
+pub fn StakeAddress.typeid(a: StakeAddress) -> u8 { if a.is_script() { 15 } else { 14 } }
+
+pub fn StakeAddress.to_header(a: StakeAddress) -> u8 { (a.typeid() << 4) | a.network.value() }
+
+pub fn StakeAddress.hrp(a: StakeAddress) -> str {
+    match a.network {
+        .Testnet => pallas.bech32.cip5.STAKE_TEST.clone()
+        .Mainnet => pallas.bech32.cip5.STAKE.clone()
+    }
+}
+
+pub fn StakeAddress.to_vec(a: StakeAddress) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(29)
+    out.push_byte(a.to_header())
+    out.push_bytes(a.payload.as_hash().bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn StakeAddress.to_hex(a: StakeAddress) -> str { std.enc.hex_str(a.to_vec()) }
+
+pub fn StakeAddress.to_bech32(a: StakeAddress) -> str { bech32_text(a.hrp(), a.to_vec()) }
+
+pub fn StakeAddress.is_script(a: StakeAddress) -> bool { a.payload.is_script() }
+
+/// Reads an address of any kind as leniently as the chain's history needs: bytes after a payment
+/// address are ignored and a pointer out of range becomes `0, 0, 0`.
+pub fn Address.from_bytes(bytes: [u8]) -> Address fails { Error } {
+    if bytes.len() == 0 { fail .MissingHeader }
+    if bytes[0] & 0xee == 0xe0 { return .Stake(StakeAddress.from_bytes(bytes)?) }
+    payment_address(bytes, 0)?
+}
+
+/// Reads the address of a transaction output, with the bytes it came from, under the rule of
+/// protocol version `protocol_major`: the ledger's `fromCborBothAddr`. Stake addresses are refused.
+///
+/// - below 7: bytes after the address are ignored, a pointer out of range becomes `0, 0, 0`;
+/// - 7 and 8: no bytes may follow;
+/// - 9 and up: nor may a pointer be out of range.
+///
+/// UTxO snapshots go through the version 0 rule whatever their era (`fromCborBackwardsBothAddr`).
+pub fn Address.from_output(bytes: [u8], protocol_major: u64) -> OutputAddress fails { Error } {
+    let address = payment_address(bytes, protocol_major)?
+    OutputAddress { address: move address, raw: std.slice.to_vec(bytes) }
+}
+
+/// The prefix is not compared with the network: CIP-19 itself shows addresses where they differ.
+pub fn Address.from_bech32(text: str) -> Address fails { Error } {
+    let d = pallas.bech32.decode(text) catch { e => fail .BadBech32(e) }
+    if d.variant != .Bech32 { fail .BadBech32(.InvalidChecksum) }
+    if d.data.len() > 0 && d.data[0] == BYRON_HEADER { fail .InvalidForByron }
+    Address.from_bytes(d.data)?
+}
+
+pub fn Address.from_hex(text: str) -> Address fails { Error } {
+    let bytes = std.enc.hex_decode_vec(text) catch { _ => fail .BadHex }
+    Address.from_bytes(bytes)?
+}
+
+/// Tries bech32, then base58 of a Byron address, then hex.
+pub fn Address.from_str(text: str) -> Address fails { Error } {
+    let bech = try Address.from_bech32(text)
+    if move bech is .Ok(a) { return a }
+    let byron = try pallas.addresses.byron.ByronAddress.from_base58(text)
+    if move byron is .Ok(a) { return .Byron(a) }
+    let hex = try Address.from_hex(text)
+    if move hex is .Ok(a) { return a }
+    fail .UnknownStringFormat(text.clone())
+}
+
+/// Fails for a Byron address, which has no bech32 form.
+pub fn Address.to_bech32(a: Address) -> str fails { Error } {
+    match a {
+        .Byron(_) => fail .InvalidForByron
+        .Shelley(x) => x.to_bech32()
+        .Stake(x) => x.to_bech32()
+    }
+}
+
+/// `.None` for a Byron address, whose network is in its attributes: see `ByronAddress.network`.
+pub fn Address.network(a: Address) -> Option<Network> {
+    match a {
+        .Byron(_) => .None
+        .Shelley(x) => .Some(x.network)
+        .Stake(x) => .Some(x.network)
+    }
+}
+
+/// The CIP-19 header type.
+pub fn Address.typeid(a: Address) -> u8 {
+    match a {
+        .Byron(x) => x.typeid()
+        .Shelley(x) => x.typeid()
+        .Stake(x) => x.typeid()
+    }
+}
+
+/// The bech32 prefix. Fails for a Byron address.
+pub fn Address.hrp(a: Address) -> str fails { Error } {
+    match a {
+        .Byron(_) => fail .InvalidForByron
+        .Shelley(x) => x.hrp()
+        .Stake(x) => x.hrp()
+    }
+}
+
+pub fn Address.has_script(a: Address) -> bool {
+    match a {
+        .Byron(_) => false
+        .Shelley(x) => x.has_script()
+        .Stake(x) => x.is_script()
+    }
+}
+
+pub fn Address.is_enterprise(a: Address) -> bool {
+    match a {
+        .Shelley(x) => x.delegation is .Null
+        _ => false
+    }
+}
+
+pub fn Address.to_vec(a: Address) -> Vec<u8> {
+    match a {
+        .Byron(x) => x.to_vec()
+        .Shelley(x) => x.to_vec()
+        .Stake(x) => x.to_vec()
+    }
+}
+
+pub fn Address.to_hex(a: Address) -> str { std.enc.hex_str(a.to_vec()) }
+
+/// The user-facing form: base58 for Byron addresses, bech32 for the rest.
+impl std.Show for Address {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Byron(a) => s.push(a.to_base58())
+            .Shelley(a) => s.push(a.to_bech32())
+            .Stake(a) => s.push(a.to_bech32())
+        }
+    }
+}
+
+/// The only first byte of a Byron address: a CBOR array of two.
+priv const BYRON_HEADER: u8 = 0x82
+priv const HASH_LEN: u64 = 28
+
+/// The ledger's `decodeAddrStateLenientT`, with its two leniency flags set from the version.
+priv fn payment_address(bytes: [u8], protocol_major: u64) -> Address fails { Error } {
+    if bytes.len() == 0 { fail .MissingHeader }
+    let header = bytes[0]
+    if header == BYRON_HEADER {
+        let addr = pallas.addresses.byron.ByronAddress.from_bytes(bytes) catch { e => fail .InvalidByronCbor(move e) }
+        return .Byron(move addr)
+    }
+    if header & 0x8e != 0 { fail .InvalidHeader(header) }
+    let at: u64 = 1
+    let first = read_hash(bytes, mut at)?
+    let payment: ShelleyPaymentPart = if header & 0x10 != 0 { .Script(first) } else { .Key(first) }
+    let delegation: ShelleyDelegationPart = match (header >> 5) & 3 {
+        0 => .Key(read_hash(bytes, mut at)?)
+        1 => .Script(read_hash(bytes, mut at)?)
+        2 => .Pointer(read_pointer(bytes, mut at, protocol_major)?)
+        _ => .Null
+    }
+    if protocol_major >= NO_TRAILING_BYTES_VERSION && at != bytes.len() { fail .TrailingBytes(bytes.len() - at) }
+    .Shelley(ShelleyAddress { network: header_network(header), payment, delegation })
+}
+
+priv fn header_network(header: u8) -> Network { if header & 1 == 1 { .Mainnet } else { .Testnet } }
+
+priv fn read_hash(bytes: [u8], mut at: u64) -> pallas.crypto.Hash28 fails { Error } {
+    if at > bytes.len() || bytes.len() - at < HASH_LEN { fail .InvalidAddressLength(bytes.len() - 1) }
+    let out: [u8; 28] = [0; 28]
+    for i in 0..HASH_LEN { out[i] = bytes[at + i] }
+    at += HASH_LEN
+    pallas.crypto.Hash28.new(out)
+}
+
+/// The ledger's `decodePtr` from version 9, `decodePtrLenient` before.
+priv fn read_pointer(bytes: [u8], mut at: u64, protocol_major: u64) -> Pointer fails { Error } {
+    if protocol_major >= STRICT_POINTER_VERSION {
+        let slot = pallas.addresses.varuint.read_u32(bytes, mut at) catch { e => fail .VarUint(e) }
+        let tx_idx = pallas.addresses.varuint.read_u16(bytes, mut at) catch { e => fail .VarUint(e) }
+        let cert_idx = pallas.addresses.varuint.read_u16(bytes, mut at) catch { e => fail .VarUint(e) }
+        return Pointer { slot, tx_idx, cert_idx }
+    }
+    let slot = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
+    let tx_idx = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
+    let cert_idx = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
+    narrow(slot, tx_idx, cert_idx) ?? Pointer { slot: 0, tx_idx: 0, cert_idx: 0 }
+}
+
+/// `.None` when a part is wider than the ledger's `Ptr` holds.
+priv fn narrow(slot: u64, tx_idx: u64, cert_idx: u64) -> Option<Pointer> {
+    if slot > std.u32.MAX || tx_idx > std.u16.MAX || cert_idx > std.u16.MAX { return .None }
+    .Some(Pointer { slot: slot.to_u32(), tx_idx: tx_idx.to_u16(), cert_idx: cert_idx.to_u16() })
+}
+
+/// `hrp` is always one of the CIP-5 constants, which bech32 accepts.
+priv fn bech32_text(hrp: str, data: [u8]) -> str {
+    pallas.bech32.encode(hrp, data, .Bech32) catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+}

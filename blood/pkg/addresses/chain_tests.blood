@@ -1,0 +1,28 @@
+namespace pallas.addresses
+
+// Every distinct address in the outputs and withdrawals of the real blocks under test_data, at the
+// protocol version its block header claims; see oracle/addresses/src/bin/chain.rs.
+
+test "addresses in real blocks decode at their version" {
+    provide { std.sys.Host } {
+        let rows: u64 = 0
+        let pointers: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/addresses/vectors/chain.tsv")?.lines() {
+            rows += 1
+            let col = line.split("\t")
+            let version = std.num.parse_u64(col[0])?
+            let raw = std.enc.hex_decode_vec(col[2])?
+            let addr: Address = if col[1] == "account" {
+                .Stake(StakeAddress.from_bytes(raw)?)
+            } else {
+                Address.from_output(raw, version)?.address
+            }
+            assert addr == Address.from_bytes(raw)?
+            assert addr.to_vec() == raw
+            assert std.text.show(addr) == col[3]
+            assert Address.from_str(col[3])? == addr
+            if addr is .Shelley(s) && s.delegation is .Pointer(_) { pointers += 1 }
+        }
+        assert rows == 1182 && pointers == 1
+    }
+}

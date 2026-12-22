@@ -1,0 +1,85 @@
+/// Base58 with the Bitcoin alphabet, the text form of Byron addresses.
+namespace pallas.addresses.base58
+
+priv const ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+/// 58^5, so that one limb holds five digits.
+priv const LIMB_BASE: u64 = 656_356_768
+
+/// A byte that is not in the alphabet, and its offset.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub at: u64
+    pub byte: u8
+}
+
+/// Time grows with the square of the length: bound untrusted input first.
+pub fn encode(data: [u8]) -> str {
+    let zeros = leading(data, 0)
+    // Little-endian digits in base 58^5.
+    let limbs: Vec<u64> = []
+    for i in zeros..data.len() {
+        let carry = data[i].to_u64()
+        for k in 0..limbs.len() {
+            let t = (limbs[k] << 8) + carry
+            limbs[k] = t % LIMB_BASE
+            carry = t / LIMB_BASE
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    // Digits, least significant first.
+    let digits: Vec<u8> = []
+    for limb in limbs {
+        let rest = limb
+        for _ in 0..5 {
+            digits.push((rest % 58).to_u8())
+            rest /= 58
+        }
+    }
+    let used = digits.len()
+    while used > 0 && digits[used - 1] == 0 { used -= 1 }
+    let out = std.bytes.Bytes.with_capacity(zeros + used)
+    for _ in 0..zeros { out.push_byte('1') }
+    for i in 0..used { out.push_byte(ALPHABET[digits[used - 1 - i].to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Time grows with the square of the length: bound untrusted input first.
+pub fn decode(text: str) -> Vec<u8> fails { Error } {
+    let raw = std.bytes.of_str(text)
+    let zeros = leading(raw, '1')
+    // Little-endian digits in base 2^32.
+    let limbs: Vec<u64> = []
+    for i in zeros..raw.len() {
+        let carry = digit(raw[i], i)?
+        for k in 0..limbs.len() {
+            let t = limbs[k] * 58 + carry
+            limbs[k] = t & 0xffff_ffff
+            carry = t >> 32
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    let bytes: Vec<u8> = []
+    for limb in limbs {
+        for shift in 0u64..4 { bytes.push(((limb >> (shift * 8)) & 0xff).to_u8()) }
+    }
+    let used = bytes.len()
+    while used > 0 && bytes[used - 1] == 0 { used -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(zeros + used)
+    for _ in 0..zeros { out.push(0) }
+    for i in 0..used { out.push(bytes[used - 1 - i]) }
+    out
+}
+
+/// How many times `byte` repeats at the front.
+priv fn leading(data: [u8], byte: u8) -> u64 {
+    let n: u64 = 0
+    while n < data.len() && data[n] == byte { n += 1 }
+    n
+}
+
+priv fn digit(byte: u8, at: u64) -> u64 fails { Error } {
+    for i in 0u64..58 {
+        if ALPHABET[i] == byte { return i }
+    }
+    fail Error { at, byte }
+}

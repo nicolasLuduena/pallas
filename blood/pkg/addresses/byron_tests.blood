@@ -1,0 +1,220 @@
+namespace pallas.addresses.byron
+
+// Ported from pallas-addresses/src/byron.rs, with the ledger's golden files.
+
+const TESTNET_HD: str = "37btjrVyb4KDXBNC4haBVPCrro8AQPHwvCMp3RFhhSVWwfFmZ6wwzSK6JK1hY6wHNmtrpTf1kdbva8TCneM2YsiXT7mrzT21EacHnPpz5YyUdj64na"
+const MAINNET_HD: str = "DdzFFzCqrht7PQiAhzrn6rNNoADJieTWBt8KeK9BZdUsGyX9ooYD9NpMCTGjQoUKcHN47g8JMXhvKogsGpQHtiQ65fZwiypjrC6d3a4Q"
+const MAINNET: str = "Ae2tdPwUPEZLs4HtbuNey7tK4hTKrwNwYtGqp7bDfCy2WdR3P6735W5Yfpe"
+
+/// The refusal of whole address bytes.
+priv fn address_error(raw: [u8]) -> str {
+    let r = try ByronAddress.from_bytes(raw)
+    match r {
+        .Ok(_) => "accepted"
+        .Err(e) => e.msg.clone()
+    }
+}
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+/// A Byron address around any payload, with a matching CRC.
+priv fn wrap(payload: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.tag(24)
+    e.bytes(payload)
+    e.u64(std.hash.crc32(payload).to_u64())
+    cbor.Encoder.finish(move e)
+}
+
+/// The refusal of a payload whose CRC matches.
+priv fn payload_error(payload: [u8]) -> str { address_error(wrap(payload)) }
+
+const ROOT: str = "581c4bf3c2ee56bfef278d65f7388c46efa12a1069698e474f77adf0cf6a"
+
+test "roundtrip_base58" {
+    for text in [TESTNET_HD, MAINNET_HD, MAINNET] { assert ByronAddress.from_base58(text)?.to_base58() == text }
+}
+
+test "roundtrip_cbor" {
+    for text in [TESTNET_HD, MAINNET_HD, MAINNET] {
+        let addr = ByronAddress.from_base58(text)?
+        let again = ByronAddress.from_decoded(addr.decode()?)
+        assert again.to_base58() == text
+        assert again == addr
+    }
+}
+
+test "payload_crc_matches" {
+    for text in [TESTNET_HD, MAINNET_HD, MAINNET] {
+        let addr = ByronAddress.from_base58(text)?
+        assert std.hash.crc32(addr.payload()) == addr.crc()
+        assert ByronAddress.new(addr.payload(), addr.crc())? == addr
+        assert (try ByronAddress.new(addr.payload(), addr.crc() ^ 1)).is_err()
+    }
+}
+
+test "attributes and network" {
+    let hd = ByronAddress.from_base58(TESTNET_HD)?
+    assert hd.decode()?.attributes.network_tag() == .Some(1097911063)
+    let .Some(path) = hd.decode()?.attributes.derivation_path() else { assert false; return }
+    assert path.len() == 28
+    assert hd.network()? is .Testnet
+    let old = ByronAddress.from_base58(MAINNET_HD)?
+    assert old.decode()?.attributes.network_tag().is_none()
+    assert old.decode()?.attributes.derivation_path().is_some()
+    assert old.network()? is .Mainnet
+    assert ByronAddress.from_base58(MAINNET)?.decode()?.attributes == AddrAttrs.empty()
+}
+
+// eras/byron/ledger/impl/golden/cbor/common and Golden/Address.hs of the Shelley test suite.
+
+test "ledger golden addresses" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("pkg/addresses/vectors/goldens.txt")?.lines()
+        let seen: u64 = 0
+        for line in lines {
+            if !line.starts_with("82d818") { continue }
+            seen += 1
+            let addr = ByronAddress.from_bytes(unhex(line)?)?
+            assert addr.to_hex() == line
+            // Built again from its decoded parts, so our encoder agrees with the ledger's.
+            assert ByronAddress.from_decoded(addr.decode()?).to_hex() == line
+        }
+        assert seen == 6
+    }
+    let shelley_suite = "82d818582183581c4bf3c2ee56bfef278d65f7388c46efa12a1069698e474f77adf0cf6aa0001ab4aad9a5"
+    let addr = ByronAddress.from_bytes(unhex(shelley_suite)?)?
+    let payload = addr.decode()?
+    assert payload.root.to_hex() == "4bf3c2ee56bfef278d65f7388c46efa12a1069698e474f77adf0cf6a"
+    assert payload.attributes == AddrAttrs.empty() && payload.addrtype is .PubKey
+    assert ByronAddress.from_decoded(payload).to_hex() == shelley_suite
+}
+
+test "ledger golden spending data" {
+    let redeem = unhex("82025820538960a916726b09f05c9d4d4a922b85b4e11acfcc1434673d95019b7a9a52d2")?
+    let vk = unhex("820058404b6d7977346c4453453553346653483665744e6f756958657a4379456a4b63337447346a61306b466a4f38717a616932365a4d5055454a66457931356f78356b")?
+    assert pallas.codec.decode<SpendingData>(redeem)? is .Redeem(_)
+    assert pallas.codec.decode<SpendingData>(vk)? is .PubKey(_)
+    for raw in [redeem.clone(), vk] {
+        assert pallas.codec.to_vec(pallas.codec.decode<SpendingData>(raw)?) == raw
+        for n in 0..raw.len() { assert (try pallas.codec.decode<SpendingData>(raw.view_of()[0..n])).is_err() }
+    }
+    // Script spending data, a wrong key length and a stretched tag.
+    assert (try pallas.codec.decode<SpendingData>(b"\x82\x01\x41\x00")).is_err()
+    assert (try pallas.codec.decode<SpendingData>(b"\x82\x00\x41\x00")).is_err()
+    assert (try pallas.codec.decode<SpendingData>(b"\x82\x02\x41\x00")).is_err()
+    let stretched: Vec<u8> = b"\x82\x18\x02"
+    for b in redeem.view_of()[2..] { stretched.push(b) }
+    assert (try pallas.codec.decode<SpendingData>(stretched)).is_err()
+}
+
+test "an odd outer encoding is accepted and kept" {
+    // The ledger's Byron decoder asks for shortest forms only inside the attributes and the type.
+    let raw = unhex("82d818582183581c4bf3c2ee56bfef278d65f7388c46efa12a1069698e474f77adf0cf6aa0001ab4aad9a5")?
+    let odd: Vec<u8> = b"\x82\xd9\x00\x18\x59\x00\x21"
+    for b in raw.view_of()[5..38] { odd.push(b) }
+    for b in b"\x1b\x00\x00\x00\x00\xb4\xaa\xd9\xa5" { odd.push(b) }
+    let addr = ByronAddress.from_bytes(odd)?
+    assert addr.to_vec() == odd
+    assert addr.decode()? == ByronAddress.from_bytes(raw)?.decode()?
+    assert pallas.codec.to_vec(addr) == odd
+}
+
+test "payload refusals" {
+    assert payload_error(unhex("83${ROOT}a000")?) == "accepted"
+    assert payload_error(unhex("83${ROOT}a002")?) == "accepted"
+    assert payload_error(unhex("83${ROOT}a10041ff00")?) == "accepted"
+    assert payload_error(unhex("83${ROOT}a0001a")?) == "bytes after the end"
+    assert payload_error(unhex("83${ROOT}a001")?) == "unknown address type"
+    assert payload_error(unhex("83${ROOT}a003")?) == "unknown address type"
+    assert payload_error(unhex("83${ROOT}a01800")?) == "non-canonical integer"
+    assert payload_error(unhex("83${ROOT}bfff00")?) == "indefinite attributes"
+    assert payload_error(unhex("9f${ROOT}a000ff")?) == "wrong array length"
+    assert payload_error(unhex("82${ROOT}a0")?) == "wrong array length"
+    assert payload_error(unhex("83${ROOT}a203410103410200")?) == "attribute keys out of order"
+    assert payload_error(unhex("83${ROOT}a205410103410200")?) == "attribute keys out of order"
+    assert payload_error(unhex("83${ROOT}a1190100410100")?) == "integer out of range"
+    assert payload_error(unhex("83${ROOT}a1035f4101ff00")?) == "indefinite length"
+    // Attribute 1: a byte string inside a byte string.
+    assert payload_error(unhex("83${ROOT}a10142410100")?) == "accepted"
+    assert payload_error(unhex("83${ROOT}a1014358010100")?) == "non-canonical byte string"
+    assert payload_error(unhex("83${ROOT}a1014341010000")?) == "bytes after the end"
+    // Attribute 2: an integer of at most 32 bits.
+    assert payload_error(unhex("83${ROOT}a102451affffffff00")?) == "accepted"
+    assert payload_error(unhex("83${ROOT}a102491b000000010000000000")?) == "integer out of range"
+    assert payload_error(unhex("83${ROOT}a10242180100")?) == "non-canonical integer"
+    assert payload_error(unhex("83581b${ROOT[4..58]}a000")?) == "invalid hash size"
+}
+
+test "address refusals" {
+    let raw = ByronAddress.from_base58(MAINNET)?.to_vec()
+    let longer = raw.clone()
+    longer.push(0)
+    assert address_error(longer) == "bytes after the end"
+    let other_tag = raw.clone()
+    other_tag[2] = 25
+    assert address_error(other_tag) == "address payload is not tagged as encoded CBOR"
+    let damaged = raw.clone()
+    damaged[10] = damaged[10] ^ 1
+    assert address_error(damaged) == "address CRC does not match"
+}
+
+test "hostile input is refused without a trap" {
+    for text in [TESTNET_HD, MAINNET_HD, MAINNET] {
+        let addr = ByronAddress.from_base58(text)?
+        let raw = addr.to_vec()
+        for n in 0..raw.len() { assert (try ByronAddress.from_bytes(raw.view_of()[0..n])).is_err() }
+        let payload = std.slice.to_vec(addr.payload())
+        for n in 0..payload.len() {
+            assert payload_error(payload.view_of()[0..n]) != "accepted"
+            assert (try AddressPayload.from_bytes(payload.view_of()[0..n])).is_err()
+        }
+        // Every wrong major type at the front of both layers.
+        for major in 0u8..8 {
+            if major == 4 { continue }
+            let bent = raw.clone()
+            bent[0] = (major << 5) | 2
+            assert (try ByronAddress.from_bytes(bent)).is_err()
+            let inner = payload.clone()
+            inner[0] = (major << 5) | 3
+            assert payload_error(inner) != "accepted"
+        }
+    }
+    // Length headers far past the input.
+    assert (try ByronAddress.from_bytes(b"\x9b\xff\xff\xff\xff\xff\xff\xff\xff")).is_err()
+    assert (try ByronAddress.from_bytes(b"\x82\xd8\x18\x5b\xff\xff\xff\xff\xff\xff\xff\xff\x00")).is_err()
+    assert payload_error(b"\x83\x5b\xff\xff\xff\xff\xff\xff\xff\xff\x00") != "accepted"
+    assert payload_error(unhex("83${ROOT}bbffffffffffffffff0341000441000541")?) != "accepted"
+    // A hundred thousand nested arrays, in each place a decoder looks.
+    let deep: Vec<u8> = []
+    for _ in 0u64..100_000 { deep.push(0x81) }
+    assert (try ByronAddress.from_bytes(deep)).is_err()
+    assert payload_error(deep) != "accepted"
+    let tail = unhex("83${ROOT}")?
+    tail.append_copy(deep)
+    assert payload_error(tail) != "accepted"
+    let long = std.bytes.Bytes.new()
+    for _ in 0..MAX_BASE58_LEN + 1 { long.push_byte('2') }
+    assert (try ByronAddress.from_base58(long.to_str()?)).err() == .Some(.InvalidAddressLength(MAX_BASE58_LEN + 1))
+}
+
+test "attribute lists are ordered and unique" {
+    let attrs = AddrAttrs.new([.Unknown { key: 9, value: b"\x01" }, .NetworkTag(7), .DerivationPath(b"\x02")])?
+    assert std.enc.hex_str(pallas.codec.to_vec(attrs)) == "a301424102024107094101"
+    assert attrs.items().len() == 3
+    assert (try AddrAttrs.new([.NetworkTag(1), .NetworkTag(2)])).is_err()
+    assert (try AddrAttrs.new([.Unknown { key: 2, value: b"\x01" }])).is_err()
+}
+
+test "retired stake distribution attribute" {
+    let id = pallas.crypto.Hash28.from_hex("4bf3c2ee56bfef278d65f7388c46efa12a1069698e474f77adf0cf6a")?
+    let single: AddrDistr = .SingleKeyDistribution(id)
+    let bootstrap: AddrDistr = .BootstrapEraDistribution
+    assert std.enc.hex_str(pallas.codec.to_vec(single)) == "8200$ROOT"
+    assert std.enc.hex_str(pallas.codec.to_vec(bootstrap)) == "8101"
+    assert pallas.codec.decode<AddrDistr>(pallas.codec.to_vec(single))? == single
+    assert pallas.codec.decode<AddrDistr>(b"\x81\x01")? == bootstrap
+    assert (try pallas.codec.decode<AddrDistr>(b"\x81\x02")).is_err()
+    assert (try pallas.codec.decode<AddrDistr>(b"\x81\x00")).is_err()
+}

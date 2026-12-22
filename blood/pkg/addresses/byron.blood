@@ -1,0 +1,404 @@
+/// Byron addresses: CBOR inside CBOR with a CRC-32, written in base58.
+///
+/// Decoding follows `Cardano.Chain.Common` at protocol version 1, the one rule every era applies to
+/// them: definite lengths, a matching CRC, attribute keys in strictly increasing order.
+namespace pallas.addresses.byron
+
+/// The longest text `ByronAddress.from_base58` reads. Decoding takes quadratic time, and a whole
+/// 16 KiB transaction is under 22,500 digits.
+pub const MAX_BASE58_LEN: u64 = 22_500
+
+/// How stake was spread over an address. Retired attribute 0, which the ledger no longer reads: it
+/// arrives as `AddrAttrProperty.Unknown` with this value's CBOR inside.
+@derive(Copy, Eq, Ord, Show)
+pub enum AddrDistr {
+    SingleKeyDistribution(pallas.crypto.Hash28)
+    BootstrapEraDistribution
+}
+
+/// The kinds of spending data. The ledger refuses every other tag; 1 was for scripts and never
+/// reached the chain.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AddrType {
+    PubKey
+    Redeem
+}
+
+/// What a spender reveals; an address holds only its hash.
+@derive(Eq, Ord, Hash, Show)
+pub enum SpendingData {
+    /// 64 bytes: an Ed25519 public key and its chain code.
+    PubKey(Vec<u8>)
+    /// 32 bytes: an Ed25519 public key.
+    Redeem(Vec<u8>)
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub enum AddrAttrProperty {
+    /// Attribute 1: the encrypted derivation path, without its own CBOR header.
+    DerivationPath(Vec<u8>)
+    /// Attribute 2: the network magic. Mainnet addresses leave it out.
+    NetworkTag(u32)
+    /// Any other key, with its undecoded value.
+    Unknown { key: u8, value: Vec<u8> }
+}
+
+/// Address attributes, in increasing key order without repeats.
+@derive(Eq, Ord, Hash, Show)
+pub struct AddrAttrs {
+    priv items: Vec<AddrAttrProperty>
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct AddressPayload {
+    /// Hash of the address type, spending data and attributes.
+    pub root: pallas.crypto.Hash28
+    pub attributes: AddrAttrs
+    pub addrtype: AddrType
+}
+
+/// A Byron address, always well formed. Keeps the bytes it was decoded from.
+@derive(Eq, Ord, Hash, Show)
+pub struct ByronAddress {
+    priv payload: Vec<u8>
+    priv crc: u32
+    priv raw: Vec<u8>
+}
+
+priv fn AddrAttrProperty.key(p: AddrAttrProperty) -> u8 {
+    match p {
+        .DerivationPath(_) => 1
+        .NetworkTag(_) => 2
+        .Unknown { key, .. } => key
+    }
+}
+
+/// Sorts `items` by key. Fails when a key repeats, or when `Unknown` holds a known key.
+pub fn AddrAttrs.new(move items: Vec<AddrAttrProperty>) -> AddrAttrs fails { pallas.codec.Error } {
+    let out = move items
+    out.sort_by { a, b => a.key().cmp(b.key()) }
+    for i in 0..out.len() {
+        if out[i] is .Unknown { key, .. } && (key == 1 || key == 2) { fail invalid("known key in an unknown attribute") }
+        if i > 0 && out[i - 1].key() == out[i].key() { fail invalid("repeated address attribute") }
+    }
+    AddrAttrs { items: move out }
+}
+
+pub fn AddrAttrs.empty() -> AddrAttrs { AddrAttrs { items: [] } }
+
+pub fn AddrAttrs.items(a: AddrAttrs) -> [AddrAttrProperty] { a.items }
+
+pub fn AddrAttrs.derivation_path(a: AddrAttrs) -> Option<Vec<u8>> {
+    for p in a.items {
+        if p is .DerivationPath(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+pub fn AddrAttrs.network_tag(a: AddrAttrs) -> Option<u32> {
+    for p in a.items {
+        if p is .NetworkTag(magic) { return .Some(magic) }
+    }
+    .None
+}
+
+impl pallas.codec.Cbor for AddrDistr {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .SingleKeyDistribution(id) => {
+                e.array(2)
+                e.u64(0)
+                e.bytes(id.bytes)
+            }
+            .BootstrapEraDistribution => {
+                e.array(1)
+                e.u64(1)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let len = d.array(data)?
+        let tag = d.u64(data)?
+        if tag == 0 && len == .Some(2) { return .SingleKeyDistribution(id28(mut d, data)?) }
+        if tag == 1 && len == .Some(1) { return .BootstrapEraDistribution }
+        fail d.error("invalid variant for address distribution")
+    }
+}
+
+impl pallas.codec.Cbor for AddrType {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.u64(match x {
+            .PubKey => 0
+            .Redeem => 2
+        })
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        match canonical_uint(mut d, data, 255)? {
+            0 => .PubKey
+            2 => .Redeem
+            _ => fail d.error("unknown address type")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for SpendingData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        match x {
+            .PubKey(key) => {
+                e.u64(0)
+                e.bytes(key)
+            }
+            .Redeem(key) => {
+                e.u64(2)
+                e.bytes(key)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d.at()
+        array_of(mut d, data, 2)?
+        if d.at() != at + 1 { fail d.error("non-canonical array length") }
+        match canonical_uint(mut d, data, 255)? {
+            0 => {
+                let key = canonical_bytes(mut d, data)?
+                if key.len() != 64 { fail d.error("extended public key is not 64 bytes") }
+                .PubKey(move key)
+            }
+            2 => {
+                let key = definite_bytes(mut d, data)?
+                if key.len() != 32 { fail d.error("public key is not 32 bytes") }
+                .Redeem(move key)
+            }
+            _ => fail d.error("unknown spending data")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for AddrAttrs {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(x.items.len())
+        for p in x.items {
+            e.u64(p.key().to_u64())
+            match p {
+                .DerivationPath(path) => {
+                    let inner = cbor.Encoder.new()
+                    inner.bytes(path)
+                    e.bytes(inner.view_of())
+                }
+                .NetworkTag(magic) => {
+                    let inner = cbor.Encoder.new()
+                    inner.u64(magic.to_u64())
+                    e.bytes(inner.view_of())
+                }
+                .Unknown { value, .. } => e.bytes(value)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let .Some(len) = d.map(data)? else { fail d.error("indefinite attributes") }
+        let items: Vec<AddrAttrProperty> = []
+        let previous: Option<u8> = .None
+        for _ in 0..len {
+            let key = uint_up_to(mut d, data, 255)?.to_u8()
+            if previous is .Some(p) && key <= p { fail d.error("attribute keys out of order") }
+            previous = .Some(key)
+            let value = definite_bytes(mut d, data)?
+            items.push(match key {
+                1 => .DerivationPath(whole_path(value)?)
+                2 => .NetworkTag(whole_magic(value)?)
+                _ => .Unknown { key, value: move value }
+            })
+        }
+        AddrAttrs { items: move items }
+    }
+}
+
+impl pallas.codec.Cbor for AddressPayload {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        e.bytes(x.root.bytes)
+        pallas.codec.Cbor.encode(x.attributes, mut e)
+        pallas.codec.Cbor.encode(x.addrtype, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        array_of(mut d, data, 3)?
+        let root = id28(mut d, data)?
+        let attributes = pallas.codec.Cbor.decode<AddrAttrs>(mut d, data)?
+        let addrtype = pallas.codec.Cbor.decode<AddrType>(mut d, data)?
+        AddressPayload { root, attributes: move attributes, addrtype }
+    }
+}
+
+impl pallas.codec.Cbor for ByronAddress {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.raw(x.raw) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let from = d.at()
+        array_of(mut d, data, 2)?
+        if d.tag(data)? != 24 { fail d.error("address payload is not tagged as encoded CBOR") }
+        let payload = definite_bytes(mut d, data)?
+        let crc = uint_up_to(mut d, data, std.u32.MAX.to_u64())?.to_u32()
+        check_payload(payload, crc)?
+        ByronAddress { payload: move payload, crc, raw: std.slice.to_vec(data[from..d.at()]) }
+    }
+}
+
+/// Decodes one payload that fills `data`.
+pub fn AddressPayload.from_bytes(data: [u8]) -> AddressPayload fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(data)?
+    let payload = pallas.codec.Cbor.decode<AddressPayload>(mut d, data)?
+    expect_end(d, data)?
+    payload
+}
+
+/// Blake2b-224 of SHA3-256 of the CBOR of the three parts.
+pub fn AddressPayload.hash_address_id(addrtype: AddrType, spending_data: SpendingData, attributes: AddrAttrs) -> pallas.crypto.Hash28 {
+    let e = cbor.Encoder.new()
+    e.array(3)
+    pallas.codec.Cbor.encode(addrtype, mut e)
+    pallas.codec.Cbor.encode(spending_data, mut e)
+    pallas.codec.Cbor.encode(attributes, mut e)
+    pallas.crypto.Hasher224.hash(std.crypto.sha3_256(e.view_of()))
+}
+
+pub fn AddressPayload.new(addrtype: AddrType, spending_data: SpendingData, move attributes: AddrAttrs) -> AddressPayload {
+    AddressPayload {
+        root: AddressPayload.hash_address_id(addrtype, spending_data, attributes)
+        attributes: move attributes
+        addrtype
+    }
+}
+
+/// A redemption address. `network_tag` is the network magic, or `.None` on mainnet.
+pub fn AddressPayload.new_redeem(pubkey: [u8; 32], network_tag: Option<u32>) -> AddressPayload {
+    let items: Vec<AddrAttrProperty> = []
+    if network_tag is .Some(magic) { items.push(.NetworkTag(magic)) }
+    AddressPayload.new(.Redeem, .Redeem(std.slice.to_vec(pubkey)), AddrAttrs { items: move items })
+}
+
+/// Builds an address from its two wire fields. Fails unless `crc` matches and `payload` decodes.
+pub fn ByronAddress.new(payload: [u8], crc: u32) -> ByronAddress fails { pallas.codec.Error } {
+    check_payload(payload, crc)?
+    seal(payload, crc)
+}
+
+pub fn ByronAddress.from_decoded(payload: AddressPayload) -> ByronAddress {
+    let bytes = pallas.codec.to_vec(payload)
+    seal(bytes, std.hash.crc32(bytes))
+}
+
+/// Decodes one address that fills `value`.
+pub fn ByronAddress.from_bytes(value: [u8]) -> ByronAddress fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(value)?
+    let addr = pallas.codec.Cbor.decode<ByronAddress>(mut d, value)?
+    expect_end(d, value)?
+    addr
+}
+
+pub fn ByronAddress.from_base58(value: str) -> ByronAddress fails { pallas.addresses.Error } {
+    if value.len() > MAX_BASE58_LEN { fail .InvalidAddressLength(value.len()) }
+    let bytes = pallas.addresses.base58.decode(value) catch { e => fail .BadBase58(e) }
+    ByronAddress.from_bytes(bytes) catch { e => fail .InvalidByronCbor(move e) }
+}
+
+/// The CBOR inside tag 24.
+pub fn ByronAddress.payload(a: ByronAddress) -> [u8] { a.payload }
+
+pub fn ByronAddress.crc(a: ByronAddress) -> u32 { a.crc }
+
+/// The header type CIP-19 gives Byron addresses.
+pub fn ByronAddress.typeid(_: ByronAddress) -> u8 { 8 }
+
+/// The bytes it was decoded from, or its canonical encoding.
+pub fn ByronAddress.to_vec(a: ByronAddress) -> Vec<u8> { a.raw.clone() }
+
+pub fn ByronAddress.to_base58(a: ByronAddress) -> str { pallas.addresses.base58.encode(a.raw) }
+
+pub fn ByronAddress.to_hex(a: ByronAddress) -> str { std.enc.hex_str(a.raw) }
+
+pub fn ByronAddress.decode(a: ByronAddress) -> AddressPayload fails { pallas.codec.Error } {
+    AddressPayload.from_bytes(a.payload)?
+}
+
+/// Mainnet unless the address names a network magic: the ledger's `getNetwork`.
+pub fn ByronAddress.network(a: ByronAddress) -> pallas.addresses.Network fails { pallas.codec.Error } {
+    if a.decode()?.attributes.network_tag().is_some() { .Testnet } else { .Mainnet }
+}
+
+priv fn seal(payload: [u8], crc: u32) -> ByronAddress {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.tag(24)
+    e.bytes(payload)
+    e.u64(crc.to_u64())
+    ByronAddress { payload: std.slice.to_vec(payload), crc, raw: cbor.Encoder.finish(move e) }
+}
+
+priv fn check_payload(payload: [u8], crc: u32) fails { pallas.codec.Error } {
+    if std.hash.crc32(payload) != crc { fail invalid("address CRC does not match") }
+    let _ = AddressPayload.from_bytes(payload)?
+}
+
+priv fn invalid(msg: str) -> pallas.codec.Error { pallas.codec.Error { at: 0, msg: msg.clone() } }
+
+priv fn expect_end(d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    if d.at() != data.len() { fail d.error("bytes after the end") }
+}
+
+/// Fails when the next item has an indefinite length, which `cborg`'s plain readers refuse.
+priv fn definite(d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    if d.at() < data.len() && data[d.at()] & 0x1f == 0x1f { fail d.error("indefinite length") }
+}
+
+priv fn array_of(mut d: pallas.codec.Decoder, data: [u8], len: u64) fails { pallas.codec.Error } {
+    if d.array(data)? != .Some(len) { fail d.error("wrong array length") }
+}
+
+priv fn definite_bytes(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    definite(d, data)?
+    d.bytes(data)?
+}
+
+priv fn uint_up_to(mut d: pallas.codec.Decoder, data: [u8], max: u64) -> u64 fails { pallas.codec.Error } {
+    let n = d.u64(data)?
+    if n > max { fail d.error("integer out of range") }
+    n
+}
+
+/// Bytes a shortest CBOR header takes for `n`.
+priv fn head_len(n: u64) -> u64 {
+    if n < 24 { 1 } else if n <= 0xff { 2 } else if n <= 0xffff { 3 } else if n <= 0xffff_ffff { 5 } else { 9 }
+}
+
+priv fn canonical_uint(mut d: pallas.codec.Decoder, data: [u8], max: u64) -> u64 fails { pallas.codec.Error } {
+    let from = d.at()
+    let n = uint_up_to(mut d, data, max)?
+    if d.at() - from != head_len(n) { fail d.error("non-canonical integer") }
+    n
+}
+
+priv fn canonical_bytes(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let from = d.at()
+    let bytes = definite_bytes(mut d, data)?
+    if d.at() - from != head_len(bytes.len()) + bytes.len() { fail d.error("non-canonical byte string") }
+    bytes
+}
+
+priv fn id28(mut d: pallas.codec.Decoder, data: [u8]) -> pallas.crypto.Hash28 fails { pallas.codec.Error } {
+    definite(d, data)?
+    pallas.codec.Cbor.decode<pallas.crypto.Hash28>(mut d, data)?
+}
+
+priv fn whole_path(value: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(value)?
+    let path = canonical_bytes(mut d, value)?
+    expect_end(d, value)?
+    path
+}
+
+priv fn whole_magic(value: [u8]) -> u32 fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(value)?
+    let magic = canonical_uint(mut d, value, std.u32.MAX.to_u64())?
+    expect_end(d, value)?
+    magic.to_u32()
+}

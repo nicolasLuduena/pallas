@@ -1,0 +1,266 @@
+namespace pallas.addresses
+
+// Rows from Rust Pallas and from a transcription of the ledger's decoders; see oracle/addresses.
+// `=` in a ledger column repeats the column before it.
+
+const VECTORS: str = "pkg/addresses/vectors"
+
+priv fn show_part(script: bool, hash: pallas.crypto.Hash28) -> str {
+    if script { "s${hash.to_hex()}" } else { "k${hash.to_hex()}" }
+}
+
+priv fn show_byron(a: pallas.addresses.byron.ByronAddress) -> str fails { pallas.codec.Error } {
+    let p = a.decode()?
+    let attrs: Vec<str> = []
+    for item in p.attributes.items() {
+        attrs.push(match item {
+            .DerivationPath(path) => "path=${std.enc.hex_str(path)}"
+            .NetworkTag(magic) => "magic=$magic"
+            .Unknown { key, value } => "$key=${std.enc.hex_str(value)}"
+        })
+    }
+    let kind = match p.addrtype {
+        .PubKey => "vk"
+        .Redeem => "redeem"
+    }
+    "B ${p.root.to_hex()} ${std.text.join(attrs, ",")} $kind"
+}
+
+/// The oracle's text for an address.
+priv fn show_address(a: Address) -> str fails { pallas.codec.Error } {
+    match a {
+        .Byron(b) => show_byron(b)?
+        .Stake(s) => "R${s.network.value()} ${show_part(s.is_script(), s.payload.as_hash())}"
+        .Shelley(s) => {
+            let stake = match s.delegation {
+                .Key(h) => show_part(false, h)
+                .Script(h) => show_part(true, h)
+                .Pointer(p) => "p${p.slot}.${p.tx_idx}.${p.cert_idx}"
+                .Null => "-"
+            }
+            "S${s.network.value()} ${show_part(s.payment.is_script(), s.payment.as_hash())} $stake"
+        }
+    }
+}
+
+priv fn output_text(bytes: [u8], protocol_major: u64) -> str fails { pallas.codec.Error } {
+    let out = Address.from_output(bytes, protocol_major) catch { _ => return "err" }
+    assert out.raw == std.slice.to_vec(bytes)
+    show_address(out.address)?
+}
+
+priv fn bytes_text(bytes: [u8]) -> str fails { pallas.codec.Error } {
+    show_address(Address.from_bytes(bytes) catch { _ => return "err" })?
+}
+
+priv fn stake_text(bytes: [u8]) -> str fails { pallas.codec.Error } {
+    show_address(.Stake(StakeAddress.from_bytes(bytes) catch { _ => return "err" }))?
+}
+
+priv fn tally_reason(mut counts: Map<str, u64>, reason: str) {
+    counts.insert(reason.clone(), (counts.get_cloned(reason) ?? 0) + 1)
+}
+
+/// Every reason must have rows, or the file no longer covers it.
+priv fn assert_covered(counts: Map<str, u64>, reasons: Vec<str>) {
+    for r in reasons { assert counts.contains(r) }
+    assert counts.len() == reasons.len()
+}
+
+test "bytes decode as the ledger decodes them, and as Pallas where no reason is given" {
+    provide { std.sys.Host } {
+        let reasons: Map<str, u64> = Map.new()
+        let rows: u64 = 0
+        for line in std.sys.Fs.read_text("$VECTORS/addr_diff.tsv")?.lines() {
+            rows += 1
+            let col = line.split("\t")
+            assert col.len() == 7
+            let bytes = std.enc.hex_decode_vec(col[0])?
+            let v6 = if col[2] == "=" { col[1].clone() } else { col[2].clone() }
+            let v8 = if col[3] == "=" { v6.clone() } else { col[3].clone() }
+            let v9 = if col[4] == "=" { v8.clone() } else { col[4].clone() }
+            assert output_text(bytes, 2)? == v6
+            assert output_text(bytes, 6)? == v6
+            assert output_text(bytes, 7)? == v8
+            assert output_text(bytes, 8)? == v8
+            assert output_text(bytes, 9)? == v9
+            assert output_text(bytes, 11)? == v9
+            assert stake_text(bytes)? == col[5]
+            let account = bytes.len() > 0 && bytes[0] & 0xe0 == 0xe0
+            let ours = bytes_text(bytes)?
+            assert ours == (if account { col[5].clone() } else { v6.clone() })
+            assert (ours == col[1]) == (col[6] == "-")
+            tally_reason(mut reasons, col[6])
+        }
+        assert rows > 6000
+        assert_covered(reasons, [
+            "-", "header-bits", "trailing", "pointer-range", "pointer-overflow", "byron-crc", "byron-tag",
+            "byron-root-length", "byron-trailing", "byron-indefinite", "byron-non-canonical", "byron-key-order",
+            "byron-type", "byron-cbor", "byron-unknown-attribute",
+        ])
+    }
+}
+
+test "text decodes as Pallas decodes it where no reason is given" {
+    provide { std.sys.Host } {
+        let reasons: Map<str, u64> = Map.new()
+        let accepted: u64 = 0
+        for line in std.sys.Fs.read_text("$VECTORS/text_diff.tsv")?.lines() {
+            let col = line.split("\t")
+            assert col.len() == 4
+            let expected = if col[2] == "=" { col[1].clone() } else { col[2].clone() }
+            let r = try Address.from_str(col[0])
+            let ours = match r {
+                .Ok(a) => show_address(a)?
+                .Err(e) => {
+                    assert e == .UnknownStringFormat(col[0].clone())
+                    "err"
+                }
+            }
+            assert ours == expected
+            if ours != "err" { accepted += 1 }
+            assert (ours == col[1]) == (col[3] == "-")
+            tally_reason(mut reasons, col[3])
+        }
+        assert accepted > 400
+        for r in ["bech32m", "padding", "byron-in-bech32", "pointer-range", "byron-crc"] {
+            assert reasons.contains(r)
+        }
+    }
+}
+
+test "strict pointers agree with Pallas" {
+    provide { std.sys.Host } {
+        let wide: u64 = 0
+        for line in std.sys.Fs.read_text("$VECTORS/pointer_diff.tsv")?.lines() {
+            let col = line.split("\t")
+            let r = try Pointer.parse_strict(std.enc.hex_decode_vec(col[0])?)
+            let ours = match r {
+                .Ok(p) => "p${p.slot}.${p.tx_idx}.${p.cert_idx}"
+                .Err(.TrailingBytes(_)) => "trailing"
+                .Err(.VarUint(.NonCanonical)) => "non-canonical"
+                .Err(.VarUint(.UnexpectedEof)) => "eof"
+                .Err(.VarUint(.Overflow)) => "overflow"
+                .Err(_) => "other"
+            }
+            if col[2] == "pointer-range" {
+                wide += 1
+                assert ours == "overflow"
+            } else {
+                assert ours == col[1]
+            }
+        }
+        assert wide > 20
+    }
+}
+
+test "base58 agrees with the crate Pallas uses" {
+    provide { std.sys.Host } {
+        let refused: u64 = 0
+        for line in std.sys.Fs.read_text("$VECTORS/base58_diff.tsv")?.lines() {
+            let col = line.split("\t")
+            let r = try pallas.addresses.base58.decode(col[1])
+            match r {
+                .Ok(data) => {
+                    assert std.enc.hex_str(data) == col[0]
+                    assert pallas.addresses.base58.encode(data) == col[1]
+                }
+                .Err(e) => {
+                    refused += 1
+                    assert col[0] == "err"
+                    assert col[1].byte(e.at) == e.byte
+                }
+            }
+        }
+        assert refused > 50
+    }
+}
+
+test "Byron addresses built from keys agree with Pallas" {
+    provide { std.sys.Host } {
+        let rows = std.sys.Fs.read_text("$VECTORS/byron_build.tsv")?.lines()
+        assert rows.len() == 200
+        for line in rows {
+            let col = line.split("\t")
+            let key = std.enc.hex_decode_vec(col[0])?
+            let magic: Option<u32> = if col[2] == "-" { .None } else { .Some(std.num.parse_u64(col[2])?.to_u32()) }
+            let items: Vec<pallas.addresses.byron.AddrAttrProperty> = []
+            if magic is .Some(m) { items.push(.NetworkTag(m)) }
+            if col[1] != "-" { items.push(.DerivationPath(std.enc.hex_decode_vec(col[1][1..])?)) }
+            let attributes = pallas.addresses.byron.AddrAttrs.new(move items)?
+            let payload = if key.len() == 32 {
+                pallas.addresses.byron.AddressPayload.new(.Redeem, .Redeem(key.clone()), move attributes)
+            } else {
+                pallas.addresses.byron.AddressPayload.new(.PubKey, .PubKey(key.clone()), move attributes)
+            }
+            let addr = pallas.addresses.byron.ByronAddress.from_decoded(payload)
+            assert addr.to_base58() == col[3]
+            assert pallas.addresses.byron.ByronAddress.from_base58(col[3])? == addr
+            assert addr.decode()? == payload
+            assert (addr.network()? is .Mainnet) == magic.is_none()
+            if key.len() == 32 && col[1] == "-" {
+                let raw: [u8; 32] = [0; 32]
+                for i in 0..32 { raw[i] = key[i] }
+                assert pallas.addresses.byron.AddressPayload.new_redeem(raw, magic) == payload
+            }
+        }
+    }
+}
+
+test "addresses built from parts agree with Pallas" {
+    provide { std.sys.Host } {
+        let rows = std.sys.Fs.read_text("$VECTORS/parts.tsv")?.lines()
+        assert rows.len() == 160
+        for line in rows {
+            let col = line.split("\t")
+            let i = std.num.parse_u64(col[0])?
+            let h1 = pallas.crypto.Hash28.from_hex(col[1])?
+            let h2 = pallas.crypto.Hash28.from_hex(col[2])?
+            let ptr = col[3].split(".")
+            let network: Network = if i % 2 == 0 { .Testnet } else { .Mainnet }
+            let payment: ShelleyPaymentPart = if i / 2 % 2 == 0 { .Key(h1) } else { .Script(h1) }
+            let delegation: ShelleyDelegationPart = match i / 4 % 4 {
+                0 => .Key(h2)
+                1 => .Script(h2)
+                2 => .Pointer(Pointer.new(std.num.parse_u64(ptr[0])?.to_u32(), std.num.parse_u64(ptr[1])?.to_u16(), std.num.parse_u64(ptr[2])?.to_u16()))
+                _ => .Null
+            }
+            let a = ShelleyAddress.new(network, payment, delegation)
+            assert a.to_hex() == col[4]
+            assert a.to_bech32() == col[5]
+            assert "${a.typeid()}" == col[6]
+            assert a.has_script() == (col[7] == "true")
+            // Pallas labels script hashes with the prefixes of shared keys; CIP-5 says `script`.
+            if payment.is_script() {
+                assert col[8].starts_with("addr_shared_vkh1")
+                assert pallas.bech32.decode(payment.to_bech32())?.data == pallas.bech32.decode(col[8])?.data
+                assert payment.to_bech32().starts_with("script1")
+            } else {
+                assert payment.to_bech32() == col[8]
+            }
+            let stake = try delegation.to_bech32()
+            if delegation.is_script() {
+                assert col[9].starts_with("stake_shared_vkh1")
+                assert stake.is_ok()
+                assert pallas.bech32.decode(delegation.to_bech32()?)?.data == pallas.bech32.decode(col[9])?.data
+                assert delegation.to_bech32()?.starts_with("script1")
+            } else if col[9] == "err" {
+                assert stake.err() == .Some(.InvalidForContent)
+            } else {
+                assert delegation.to_bech32()? == col[9]
+            }
+            assert delegation.to_hex() == col[10]
+            let account = try StakeAddress.from_shelley(a)
+            match account {
+                .Ok(s) => {
+                    assert s.to_bech32() == col[11]
+                    assert s.to_hex() == col[12]
+                }
+                .Err(e) => {
+                    assert e == .InvalidForContent
+                    assert col[11] == "err"
+                }
+            }
+        }
+    }
+}

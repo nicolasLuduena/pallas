@@ -1,0 +1,31 @@
+namespace pallas.addresses.base58
+
+// https://datatracker.ietf.org/doc/html/draft-msporny-base58, section 5.
+test "draft-msporny-base58 vectors" {
+    assert encode("Hello World!") == "2NEpo7TZRRrLZSi2U"
+    assert encode("The quick brown fox jumps over the lazy dog.") == "USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z"
+    assert encode(b"\x00\x00\x28\x7f\xb4\xcd") == "11233QC4"
+    assert decode("11233QC4")? == b"\x00\x00\x28\x7f\xb4\xcd"
+}
+
+test "edges" {
+    assert encode(b"") == ""
+    assert decode("")? == b""
+    assert encode(b"\x00") == "1" && decode("1")? == b"\x00"
+    assert encode(b"\x39") == "z" && encode(b"\x3a") == "21"
+    for at in 0u64..4 {
+        let text = std.bytes.Bytes.from_vec(b"2222")
+        for bad in b"0OIl +/" {
+            let raw = std.slice.to_vec(text)
+            raw[at] = bad
+            assert (try decode(std.text.from_utf8_lossy(raw))).err() == .Some(Error { at, byte: bad })
+        }
+    }
+    assert (try decode("1é")).is_err()
+}
+
+test "long input round-trips" {
+    let data: Vec<u8> = []
+    for i in 0u64..2000 { data.push(((i * 131 + 7) & 0xff).to_u8()) }
+    assert decode(encode(data))? == data
+}
