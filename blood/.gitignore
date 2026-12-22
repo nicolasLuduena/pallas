@@ -6,3 +6,5 @@
 *.exp
 *.o
 *.obj
+target/
+__pycache__/

@@ -88,7 +88,7 @@ test "field, scalar and point arithmetic agrees with big integers" {
             seen += 1
         }
         assert wrong == []
-        assert seen > 1300
+        assert seen == 1349
     }
 }
 

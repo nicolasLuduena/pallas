@@ -47,28 +47,41 @@ impl std.Show for PublicKey {
     fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) }
 }
 
-/// Whether the ledger accepts `sig` over `message`: the rule for every witness since Shelley, for
-/// operational certificates and for the Plutus builtin. It is Pallas' `verify_strict`.
+/// Whether nodes accept `sig` over `message` from Shelley on: key witnesses, bootstrap witnesses,
+/// operational certificates and the Plutus builtin. It is Pallas' `verify_strict`.
 ///
 /// This is libsodium 1.0.18's `crypto_sign_ed25519_verify_detached`: S below L, no small-order R or
 /// key, a canonical key encoding, and the cofactorless equation compared by encoding, which also
 /// rules out a non-canonical R. A key with a small-order component is accepted.
+///
+/// Nodes up to 1.28 used `verify_byron`'s rule for Shelley, Allegra and Mary too, but every node
+/// since 1.29 replays those blocks with this one, see `DEVIATIONS.md`.
 pub fn PublicKey.verify(k: PublicKey, message: [u8], sig: Signature) -> bool {
-    let (r, _) = sig.halves()
+    let (r, s) = sig.halves()
+    if pallas.crypto.curve25519.Scalar.from_canonical(s) is .None { return false }
     if is_small_order_encoding(r) || is_small_order_encoding(k.bytes) { return false }
     if !pallas.crypto.curve25519.is_canonical_y(k.bytes) { return false }
-    k.verify_byron(message, sig)
+    equation_holds(k, message, r, s)
 }
 
-/// Whether the Byron ledger accepts `sig` over `message`: the ed25519-donna rule in crypton, behind
-/// `Cardano.Crypto.Wallet.verify`. Unlike `verify` it takes small-order points and non-canonical
-/// key encodings, so use it for Byron witnesses only. It is close to Pallas' permissive `verify`.
+/// Whether nodes accept `sig` over `message` in the Byron era: key and redeem witnesses, delegation
+/// certificates, update proposals, votes and block signatures. Use it for nothing else.
+///
+/// This is ed25519-donna as cryptonite and crypton 1.1 ship it. Unlike `verify` it takes small-order
+/// points, non-canonical keys, and any S below 2^253: adding L to S gives a second valid signature.
+/// Pallas checks Byron with its own `verify`, which refuses S from L up and the all-zero key.
 pub fn PublicKey.verify_byron(k: PublicKey, message: [u8], sig: Signature) -> bool {
     let (r, s) = sig.halves()
-    let .Some(s) = pallas.crypto.curve25519.Scalar.from_canonical(s) else { return false }
+    if s[31] & 0b1110_0000 != 0 { return false }
+    equation_holds(k, message, r, s)
+}
+
+/// R = sB - hA without clearing the cofactor, comparing the encoding of R.
+priv fn equation_holds(k: PublicKey, message: [u8], r: [u8; 32], s: [u8; 32]) -> bool {
     let .Some(a) = pallas.crypto.curve25519.Point.decompress(k.bytes) else { return false }
     let h = challenge(r, k.bytes, message)
-    // R = sB - hA
+    // B has order L, so reducing s changes nothing.
+    let s = pallas.crypto.curve25519.Scalar.reduce(s)
     pallas.crypto.curve25519.double_base_mul_vartime(h, a.neg(), s).compress() == r
 }
 

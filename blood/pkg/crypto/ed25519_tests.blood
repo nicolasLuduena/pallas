@@ -1,0 +1,235 @@
+namespace pallas.crypto.ed25519
+
+const RFC8032_KEY: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+const RFC8032_SIG: str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+const REPRO: str = "70616c6c6173206564323535313920726570726f"
+
+priv fn hex(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s == "-" { [] } else { std.enc.hex_decode_vec(s)? }
+}
+
+/// (verify, verify_byron), where a key or signature of the wrong length is a refusal.
+priv fn verdicts(message: str, key: str, sig: str) -> (bool, bool) fails { std.Malformed } {
+    let m = hex(message)?
+    let k = try PublicKey.from_slice(hex(key)?)
+    let s = try Signature.from_slice(hex(sig)?)
+    let .Ok(k) = k else { return (false, false) }
+    let .Ok(s) = s else { return (false, false) }
+    (k.verify(m, s), k.verify_byron(m, s))
+}
+
+test "verification agrees with the nodes' C libraries on every vector" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let seen: u64 = 0
+        let accepted: u64 = 0
+        let accepted_byron: u64 = 0
+        let wycheproof: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/crypto/vectors/ed25519_verdicts.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let f = line.split(" ")
+            let (modern, byron) = verdicts(f[1], f[2], f[3])?
+            if modern != (f[4] == "1") || byron != (f[5] == "1") { wrong.push(f[0].clone()) }
+            // Wycheproof's own opinion, for the rule that is meant to be sound.
+            if f[0].starts_with("wycheproof") {
+                wycheproof += 1
+                if f[0].ends_with("-valid") && !modern || f[0].ends_with("-invalid") && modern { wrong.push(f[0].clone()) }
+            }
+            seen += 1
+            if modern { accepted += 1 }
+            if byron { accepted_byron += 1 }
+        }
+        assert wrong == []
+        assert seen == 3362 && wycheproof == 210
+        assert accepted == 296 && accepted_byron == 549
+    }
+}
+
+test "verification agrees with the libsodium verdicts Pallas records" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        let accepted: u64 = 0
+        let disagreements: Vec<str> = []
+        for line in std.sys.Fs.read_text("../pallas-crypto/tests/data/ed25519_libsodium_verdicts.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let f = line.split(" ")
+            assert f.len() == 5 && (f[4] == "accept" || f[4] == "reject")
+            let (got, _) = verdicts(f[1], f[2], f[3])?
+            if got != (f[4] == "accept") { disagreements.push(f[0].clone()) }
+            checked += 1
+            if f[4] == "accept" { accepted += 1 }
+        }
+        // 914 C2SP CCTV vectors and 12 speccheck cases, of which libsodium accepts 44.
+        assert disagreements == []
+        assert checked == 926 && accepted == 44
+    }
+}
+
+test "rfc8032 signature passes both checks and an altered S fails both" {
+    assert verdicts("-", RFC8032_KEY, RFC8032_SIG)? == (true, true)
+    assert verdicts("-", RFC8032_KEY, "${RFC8032_SIG[..126]}0a")? == (false, false)
+}
+
+test "only the Byron check takes an identity key and R with zero S" {
+    let zeros = "00000000000000000000000000000000000000000000000000000000000000"
+    assert verdicts(REPRO, "01$zeros", "01$zeros${zeros}00")? == (false, true)
+}
+
+test "only the Byron check takes an identity R" {
+    let sig = "010000000000000000000000000000000000000000000000000000000000000024a865c766f6ef9110dfc32bde1b8e44c55b90e7328a71aedcaf8e4f00748d05"
+    assert verdicts(REPRO, RFC8032_KEY, sig)? == (false, true)
+}
+
+test "only the Byron check takes a small-order key with the sign bit set" {
+    let got = verdicts(
+        "39a591f5321bbe07fd5a23dc2f39d025d74526615746727ceefd6e82ae65c06f",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+    )?
+    assert got == (false, true)
+}
+
+test "a key off the curve fails both checks" {
+    // y = 2 has no x on the curve.
+    let key = "0200000000000000000000000000000000000000000000000000000000000000"
+    assert pallas.crypto.curve25519.Point.decompress(PublicKey.from_hex(key)?.bytes) is .None
+    assert verdicts("-", key, RFC8032_SIG)? == (false, false)
+}
+
+test "public keys and signatures equal Pallas' for both kinds of secret key" {
+    provide { std.sys.Host } {
+        let seeds: u64 = 0
+        let extended: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/crypto/vectors/ed25519_sign.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let f = line.split(" ")
+            let message = hex(f[2])?
+            if f[0] == "seed" {
+                let raw: [u8; 32] = [0; 32]
+                let _ = std.enc.hex_decode(f[1], mut raw)?
+                let k = SecretKey.from_bytes(mut raw)
+                let public = k.public_key()
+                let sig = k.sign(message)
+                k.wipe()
+                assert raw == [0; 32]
+                assert public.to_hex() == f[3] && sig.to_hex() == f[4]
+                assert public.verify(message, sig) && public.verify_byron(message, sig)
+                seeds += 1
+            } else {
+                let raw: [u8; 64] = [0; 64]
+                let _ = std.enc.hex_decode(f[1], mut raw)?
+                let k = SecretKeyExtended.from_bytes(mut raw)?
+                let public = k.public_key()
+                let sig = k.sign(message)
+                k.wipe()
+                assert raw == [0; 64]
+                assert public.to_hex() == f[3] && sig.to_hex() == f[4]
+                assert public.verify(message, sig) && public.verify_byron(message, sig)
+                extended += 1
+            }
+        }
+        assert seeds == 60 && extended == 60
+    }
+}
+
+test "an extended key made from a hashed seed signs like the seed" {
+    let raw: [u8; 32] = [9; 32]
+    let wide = std.crypto.sha512(raw)
+    wide[0] &= 248
+    wide[31] = (wide[31] & 63) | 64
+    let plain = SecretKey.from_bytes(mut raw)
+    defer SecretKey.wipe(move plain)
+    let long = SecretKeyExtended.from_bytes(mut wide)?
+    defer SecretKeyExtended.wipe(move long)
+    let keys = (plain.public_key(), long.public_key())
+    let sigs = (plain.sign(b"same"), long.sign(b"same"))
+    assert keys.0 == keys.1
+    assert sigs.0 == sigs.1
+}
+
+test "extended keys must be clamped" {
+    // Bits that must be clear or set, each wrong on its own.
+    let cases: Vec<(u64, u8)> = [(0, 1), (0, 2), (0, 4), (31, 0b1000_0000), (31, 0b0100_0000)]
+    for c in cases {
+        let raw: [u8; 64] = [0; 64]
+        raw[31] = 0b0100_0000
+        raw[c.0] ^= c.1
+        let before = raw
+        let refused = match move (try SecretKeyExtended.from_bytes(mut raw)) {
+            .Ok(k) => {
+                k.wipe()
+                false
+            }
+            .Err(_) => true
+        }
+        assert refused
+        assert raw == before
+    }
+    // Bit 253 is free.
+    let raw: [u8; 64] = [0; 64]
+    raw[31] = 0b0110_0000
+    let k = SecretKeyExtended.from_bytes(mut raw)?
+    k.wipe()
+}
+
+test "generated keys sign, differ, and extended ones are clamped" {
+    provide { std.sys.Host } {
+        let a = SecretKey.generate()?
+        defer SecretKey.wipe(move a)
+        let b = SecretKey.generate()?
+        defer SecretKey.wipe(move b)
+        let ok = a.public_key().verify(b"x", a.sign(b"x")) && !b.public_key().verify(b"x", a.sign(b"x"))
+        let same = a.public_key() == b.public_key()
+        assert ok && !same
+        for _ in 0..20 {
+            let k = SecretKeyExtended.generate()?
+            let ok = k.public_key().verify(b"x", k.sign(b"x"))
+            let raw: [u8; 64] = [0; 64]
+            for i in 0..64 { raw[i] = k.expose_bytes()[i] }
+            k.wipe()
+            assert ok
+            assert raw[0] & 7 == 0 && raw[31] & 0b1100_0000 == 0b0100_0000
+        }
+    }
+}
+
+test "showing a secret key prints no key material" {
+    let raw: [u8; 32] = [0xab; 32]
+    let k = SecretKey.from_bytes(mut raw)
+    let shown = "$k"
+    let exposed = k.expose_bytes()[31]
+    k.wipe()
+    assert shown == "SecretKey(..)"
+    assert exposed == 0xab
+    let raw: [u8; 64] = [0xab; 64]
+    let k = SecretKeyExtended.from_bytes_unchecked(mut raw)
+    let shown = "$k"
+    let exposed = k.expose_bytes()[63]
+    k.wipe()
+    assert shown == "SecretKeyExtended(..)"
+    assert exposed == 0xab
+}
+
+test "keys and signatures convert from slices of the exact size only" {
+    let data: Vec<u8> = []
+    for n in 0..130 {
+        let k = try PublicKey.from_slice(data)
+        let s = try Signature.from_slice(data)
+        if n == 32 { assert k is .Ok(v) && std.slice.eq(v.bytes, data) } else { assert k == .Err(InvalidSize { expected: 32, actual: n }) }
+        if n == 64 { assert s is .Ok(v) && std.slice.eq(v.bytes, data) } else { assert s == .Err(InvalidSize { expected: 64, actual: n }) }
+        data.push((n * 7).to_u8())
+    }
+}
+
+test "keys and signatures round-trip through hex of the exact length only" {
+    let k = PublicKey.from_hex(RFC8032_KEY)?
+    let s = Signature.from_hex(RFC8032_SIG)?
+    assert k.to_hex() == RFC8032_KEY && "$k" == RFC8032_KEY
+    assert s.to_hex() == RFC8032_SIG && "$s" == RFC8032_SIG
+    assert (try PublicKey.from_hex(RFC8032_KEY[..62])).is_err()
+    assert (try PublicKey.from_hex("${RFC8032_KEY}00")).is_err()
+    assert (try PublicKey.from_hex("g${RFC8032_KEY[1..]}")).is_err()
+    assert (try Signature.from_hex(RFC8032_SIG[..126])).is_err()
+    assert (try Signature.from_hex("${RFC8032_SIG}00")).is_err()
+    assert (try Signature.from_hex("${RFC8032_SIG[..127]}g")).is_err()
+}

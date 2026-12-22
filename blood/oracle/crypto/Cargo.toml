@@ -1,0 +1,13 @@
+# The commands that use this are in README.md.
+[package]
+name = "pallas-crypto-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+ed25519-bip32 = "=0.4.3"
+hex = "0.4"
+pallas-crypto = { path = "../../../pallas-crypto" }
