@@ -4,7 +4,7 @@ namespace pallas.primitives
 /// Traps on bad hex: only literals and vector files reach it.
 priv fn from_hex(hex: str) -> Vec<u8> {
     std.enc.hex_decode_vec(hex.trim()) catch {
-        _ => {
+        std.Malformed { .. } => {
             assert false
             []
         }
@@ -17,20 +17,74 @@ priv fn vector_lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys
     text.lines().filter { line => !line.is_empty() }
 }
 
-priv fn split_once(line: str, sep: str) -> (str, str) {
-    let at: u64 = line.find(sep) catch {
-        NotFound => {
-            assert false
-            0
-        }
-    }
-    (line[0..at], line[at + sep.len()..])
+/// The bytes of a hex file in the repository's `test_data`.
+priv fn test_data(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/$name")?.trim())?
 }
 
 /// The value read from the whole of `input`, encoded again as hex.
 priv fn reencode<T: pallas.codec.Cbor>(input: [u8]) -> str fails { pallas.codec.Error } {
-    let d = pallas.codec.Decoder.new(input)?
-    let x = T.decode(mut d, input)?
-    if d.at() != input.len() { fail d.error("trailing bytes") }
-    std.enc.hex_str(pallas.codec.to_vec(x))
+    std.enc.hex_str(pallas.codec.to_vec(pallas.codec.decode_full<T>(input)?))
+}
+
+priv fn refuses<T: pallas.codec.Cbor>(input: [u8]) -> bool {
+    (try pallas.codec.decode<T>(input)).is_err()
+}
+
+priv fn message<T: pallas.codec.Cbor>(input: [u8]) -> str {
+    let result = try pallas.codec.decode<T>(input)
+    match result { .Ok(_) => "decoded", .Err(e) => e.msg.clone() }
+}
+
+/// `hex` decodes and encodes back to itself, and every proper prefix of it is refused.
+priv fn check_exact<T: pallas.codec.Cbor>(hex: str) {
+    let input = from_hex(hex)
+    assert (reencode<T>(input) ?? "refused") == hex
+    for n in 0..input.len() { assert refuses<T>(input[0..n]) }
+}
+
+/// One item of every CBOR type, whole and well formed.
+priv const ONE_OF_EACH: [str; 14] = [
+    "00", "20", "40", "5fff", "60", "7fff", "80", "9fff", "a0", "bfff", "c000", "f4", "f6", "f90000",
+]
+
+/// Every item in `ONE_OF_EACH` is refused, except those listed in `takes`; so are a stray break, a
+/// reserved header, and headers that promise far more than the input holds.
+priv fn check_refuses_other_types<T: pallas.codec.Cbor>(takes: [str]) {
+    for hex in ONE_OF_EACH {
+        let taken = false
+        for t in takes { taken = taken || t == hex }
+        assert refuses<T>(from_hex(hex)) != taken
+    }
+    for hex in ["", "ff", "1c", "f7", "5bffffffffffffffff", "7bffffffffffffffff", "9bffffffffffffffff",
+        "bbffffffffffffffff", "9b7fffffffffffffff00", "bb7fffffffffffffff0000"] {
+        assert refuses<T>(from_hex(hex))
+    }
+}
+
+/// Runs the `<input> <re-encoding>` lines of a vector file, `!` for an input Rust Pallas refuses,
+/// and checks that there are `count`. Returns why we refuse the ones Pallas reads, each with how
+/// often. Nothing else may differ: what we read, Pallas reads too, to the same encoding.
+priv fn compare_with_pallas<T: pallas.codec.Cbor>(
+    file: str,
+    count: u64,
+) -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let refused: Map<str, u64> = Map.new()
+    let lines = vector_lines(file)?
+    assert lines.len() == count
+    for line in lines {
+        let parts = line.split(" ")
+        let input = from_hex(parts[0])
+        let ours = reencode<T>(input) ?? "!"
+        if ours == parts[1] { continue }
+        assert ours == "!"
+        let why = full_message<T>(input)
+        refused.insert(why.clone(), (refused.lookup(why) ?? 0) + 1)
+    }
+    refused.entries()
+}
+
+priv fn full_message<T: pallas.codec.Cbor>(input: [u8]) -> str {
+    let result = try pallas.codec.decode_full<T>(input)
+    match result { .Ok(_) => "decoded", .Err(e) => e.msg.clone() }
 }

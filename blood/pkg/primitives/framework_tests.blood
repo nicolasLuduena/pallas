@@ -1,0 +1,187 @@
+namespace pallas.primitives
+
+priv const HASH: str = "581c11111111111111111111111111111111111111111111111111111111"
+priv const HASH32: str = "58201111111111111111111111111111111111111111111111111111111111111111"
+
+priv fn hash28() -> pallas.crypto.Hash28 { pallas.crypto.Hash28.new([0x11; 28]) }
+priv fn hash32() -> pallas.crypto.Hash32 { pallas.crypto.Hash32.new([0x11; 32]) }
+
+/// Port of `assert_reads_either_length_form`: a definite array of up to 23 elements re-encodes to
+/// itself, and the same elements in an indefinite array give the same value. An element more or
+/// less, in either form, is refused as the ledger refuses it.
+priv fn check_either_length_form<T: pallas.codec.Cbor>(encodings: Vec<str>) {
+    for hex in encodings {
+        check_exact<T>(hex)
+        let elements: view str = hex[2..]
+        assert (reencode<T>(from_hex("9f${elements}ff")) ?? "refused") == hex
+        assert refuses<T>(from_hex("9f$elements"))
+        assert refuses<T>(from_hex("9f${elements}00ff"))
+        let count = from_hex(hex)[0]
+        let one_more: [u8; 1] = [count + 1]
+        let one_less: [u8; 1] = [count - 1]
+        assert refuses<T>(from_hex("${std.enc.hex_str(one_more)}${elements}00"))
+        assert refuses<T>(from_hex("${std.enc.hex_str(one_less)}$elements"))
+    }
+}
+
+test "pool metadata url decodes in either length form" {
+    for url in ["63616263", "7f6161626263ff"] {
+        let metadata = pallas.codec.decode<PoolMetadata>(from_hex("82${url}43010203"))?
+        assert metadata.url == "abc"
+        assert metadata.hash.view_of() == [1, 2, 3]
+    }
+    check_either_length_form<PoolMetadata>(["826361626343010203"])
+    check_refuses_other_types<PoolMetadata>([])
+}
+
+test "relay strings decode in either length form" {
+    for name in ["63616263", "7f6161626263ff"] {
+        let host = pallas.codec.decode<Relay>(from_hex("8301f6$name"))?
+        assert host == Relay.SingleHostName(.None, "abc")
+        let multi = pallas.codec.decode<Relay>(from_hex("8202$name"))?
+        assert multi == Relay.MultiHostName("abc")
+    }
+}
+
+test "a relay reads each variant in either length form" {
+    check_either_length_form<Relay>([
+        "8400f6f6f6"
+        "8400190bb9447f000001f6"
+        "840019ffff447f0000015000112233445566778899aabbccddeeff"
+        "8301190bb963616263"
+        "8301f663616263"
+        "820263616263"
+    ])
+    let relay = pallas.codec.decode<Relay>(from_hex("8400190bb9447f000001f6"))?
+    let localhost = pallas.codec.Bytes.of([127, 0, 0, 1])
+    assert relay == Relay.SingleHostAddr(.Some(3001), .Some(localhost), .None)
+}
+
+test "a relay refuses ports, addresses and variants the ledger refuses" {
+    // A port above 65535.
+    assert refuses<Relay>(from_hex("84001a00010000f6f6"))
+    assert refuses<Relay>(from_hex("83011a0001000063616263"))
+    // Addresses of the wrong size, and an IPv6 where the IPv4 goes.
+    assert refuses<Relay>(from_hex("8400f6437f0000f6"))
+    assert refuses<Relay>(from_hex("8400f6457f00000100f6"))
+    assert refuses<Relay>(from_hex("8400f6f6447f000001"))
+    assert refuses<Relay>(from_hex("8400f65000112233445566778899aabbccddeefff6"))
+    // An unknown variant, an undefined where a null goes, a name that is bytes.
+    assert refuses<Relay>(from_hex("820363616263"))
+    assert refuses<Relay>(from_hex("8400f7f6f6"))
+    assert refuses<Relay>(from_hex("820243616263"))
+    check_refuses_other_types<Relay>([])
+}
+
+test "a protocol version decodes in either length form" {
+    for hex in ["82031a8a26c280", "9f031a8a26c280ff"] {
+        let version = pallas.codec.decode_full<ProtocolVersion>(from_hex(hex))?
+        assert version == ProtocolVersion { major: 3, minor: 2_317_795_968 }
+    }
+    check_either_length_form<ProtocolVersion>(["82031a8a26c280"])
+    check_refuses_other_types<ProtocolVersion>([])
+}
+
+test "a credential reads either length form" {
+    check_either_length_form<StakeCredential>(["8200$HASH", "8201$HASH"])
+    let key = pallas.codec.decode<StakeCredential>(from_hex("8200$HASH"))?
+    assert key == StakeCredential.AddrKeyhash(hash28())
+    let script = pallas.codec.decode<StakeCredential>(from_hex("8201$HASH"))?
+    assert script == StakeCredential.ScriptHash(hash28())
+}
+
+test "a credential without its hash or with an unknown index is refused" {
+    for hex in ["8100", "9f00ff", "8202$HASH", "9f02${HASH}ff", "8220$HASH", "8200$HASH32"] {
+        assert refuses<StakeCredential>(from_hex(hex))
+    }
+    check_refuses_other_types<StakeCredential>([])
+}
+
+test "script credentials order before key credentials" {
+    let low = pallas.crypto.Hash28.new([0; 28])
+    let script = StakeCredential.ScriptHash(hash28())
+    let key = StakeCredential.AddrKeyhash(low)
+    assert script < key
+    assert StakeCredential.ScriptHash(low) < script
+}
+
+test "a transaction input holds a 16-bit index" {
+    check_either_length_form<TransactionInput>(["82${HASH32}00", "82${HASH32}19ffff"])
+    let input = pallas.codec.decode<TransactionInput>(from_hex("82${HASH32}19ffff"))?
+    assert input == TransactionInput { transaction_id: hash32(), index: 65535 }
+    assert refuses<TransactionInput>(from_hex("82${HASH32}1a00010000"))
+    assert refuses<TransactionInput>(from_hex("82${HASH}00"))
+    check_refuses_other_types<TransactionInput>([])
+}
+
+test "execution units fit an i64" {
+    check_either_length_form<ExUnits>(["820102", "821b7fffffffffffffff1b7fffffffffffffff"])
+    assert pallas.codec.decode<ExUnits>(from_hex("820102"))? == ExUnits { mem: 1, steps: 2 }
+    assert refuses<ExUnits>(from_hex("821b800000000000000002"))
+    assert refuses<ExUnits>(from_hex("82011b8000000000000000"))
+    assert refuses<ExUnits>(from_hex("822002"))
+    check_refuses_other_types<ExUnits>([])
+}
+
+test "execution prices are two rationals" {
+    check_either_length_form<ExUnitPrices>(["82d81e820102d81e820304"])
+    let prices = pallas.codec.decode<ExUnitPrices>(from_hex("82d81e820102d81e820304"))?
+    assert prices.mem_price == RationalNumber { numerator: 1, denominator: 2 }
+    assert prices.step_price == RationalNumber { numerator: 3, denominator: 4 }
+    assert refuses<ExUnitPrices>(from_hex("82820102820304"))
+    check_refuses_other_types<ExUnitPrices>([])
+}
+
+test "network ids are 0 and 1" {
+    check_exact<NetworkId>("00")
+    check_exact<NetworkId>("01")
+    assert pallas.codec.decode<NetworkId>(from_hex("00"))? == NetworkId.Testnet
+    assert pallas.codec.decode<NetworkId>(from_hex("01"))? == NetworkId.Mainnet
+    assert refuses<NetworkId>(from_hex("02"))
+    assert refuses<NetworkId>(from_hex("190100"))
+    check_refuses_other_types<NetworkId>(["00"])
+    for n in 0u8..=255 {
+        let id = NetworkId.from_u8(n)
+        assert id.is_some() == (n < 2)
+        if id is .Some(x) { assert x.to_u8() == n }
+    }
+}
+
+test "a nonce is neutral or a hash" {
+    check_either_length_form<Nonce>(["8100", "8201$HASH32"])
+    assert pallas.codec.decode<Nonce>(from_hex("8100"))? == Nonce.NeutralNonce
+    assert pallas.codec.decode<Nonce>(from_hex("8201$HASH32"))? == Nonce.Nonce(hash32())
+    for hex in ["8101", "8200$HASH32", "8201f6", "8102", "8201$HASH", "80"] {
+        assert refuses<Nonce>(from_hex(hex))
+    }
+    check_refuses_other_types<Nonce>([])
+}
+
+test "a Plutus script is a byte string that knows its version" {
+    check_exact<PlutusScript<PlutusV1>>("43010203")
+    let script = pallas.codec.decode<PlutusScript<PlutusV2>>(from_hex("5f4101420203ff"))?
+    assert script.bytes.view_of() == [1, 2, 3]
+    assert script.version() == 2
+    let v1: PlutusScript<PlutusV1> = PlutusScript { bytes: pallas.codec.Bytes.of([]) }
+    let v3: PlutusScript<PlutusV3> = PlutusScript { bytes: pallas.codec.Bytes.of([]) }
+    let v4: PlutusScript<PlutusV4> = PlutusScript { bytes: pallas.codec.Bytes.of([]) }
+    assert (v1.version(), v3.version(), v4.version()) == (1, 3, 4)
+    check_refuses_other_types<PlutusScript<PlutusV1>>(["40", "5fff"])
+}
+
+test "the Plutus scripts in test_data re-encode byte for byte" {
+    provide { std.sys.Host } {
+        for name in ["jpgstore.plutus", "v2script.plutus"] {
+            let bytes = test_data(name)?
+            assert reencode<PlutusScript<PlutusV2>>(bytes)? == std.enc.hex_str(bytes)
+        }
+    }
+}
+
+test "a VRF certificate is an output and a proof" {
+    check_either_length_form<VrfCert>(["82420102420304"])
+    let cert = pallas.codec.decode<VrfCert>(from_hex("82420102420304"))?
+    assert cert.output.view_of() == [1, 2]
+    assert cert.proof.view_of() == [3, 4]
+    check_refuses_other_types<VrfCert>([])
+}

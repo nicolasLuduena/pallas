@@ -103,21 +103,21 @@ test "large rationals reduce in bounded work" {
     assert (try pallas.codec.decode<RationalNumber>(big_rational(wide.add(one), wide))).is_err()
 }
 
-test "rationals agree with Rust Pallas" {
+test "rationals agree with Rust Pallas, or are refused for a rule of the ledger" {
     provide { std.sys.Host } {
-        let seen: u64 = 0
-        for line in vector_lines("rational.txt")? {
-            let (input, expected) = split_once(line, " ")
-            let got = reencode<RationalNumber>(from_hex(input)) ?? "!"
-            // Pallas also takes any tag, a zero denominator that fits, and extra integers.
-            if got != expected { assert got == "!" && strict_only(input, expected) }
-            seen += 1
-        }
-        assert seen == 300
+        let differences = compare_with_pallas<RationalNumber>("rational.txt", 600)?
+        assert differences == [
+            // `decodeRationalWithoutTag`: a list of two.
+            ("expected two integers in a rational", 17)
+            // `assertTag 30`.
+            ("expected tag 30 for a rational", 14)
+            // "Denominator cannot be zero".
+            ("zero denominator in a rational", 9)
+        ]
     }
 }
 
-priv fn strict_only(input: str, expected: str) -> bool {
-    !input.starts_with("d81e") || !input.starts_with("d81e82") && !input.starts_with("d81e9f")
-        || expected.ends_with("00")
+test "a rational survives hostile input" {
+    check_exact<RationalNumber>("d81e820102")
+    check_refuses_other_types<RationalNumber>([])
 }

@@ -1,0 +1,351 @@
+/// Types every era shares. Rust's `Coin`, `Epoch`, `PolicyId`, `Metadata` and the other aliases of
+/// `pallas-primitives/src/lib.rs` have no counterpart, since Blood has no type aliases: the package
+/// README lists what each one stands for.
+namespace pallas.primitives
+
+/// Plutus execution budget: memory and CPU steps. Both fit an `i64`, as the ledger demands.
+@derive(Copy, Eq, Show)
+pub struct ExUnits {
+    pub mem: u64
+    pub steps: u64
+}
+
+impl pallas.codec.Cbor for ExUnits {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.mem)
+        e.u64(x.steps)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        a.step(d, data)?
+        let mem = ex_unit(mut d, data)?
+        a.step(d, data)?
+        let steps = ex_unit(mut d, data)?
+        a.close(mut d, data)?
+        ExUnits { mem, steps }
+    }
+}
+
+priv fn ex_unit(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { pallas.codec.Error } {
+    let start = d
+    let n = d.u64(data)?
+    if n > std.i64.MAX.to_u64() { fail start.error("execution units above the maximum of an i64") }
+    n
+}
+
+/// Prices that turn `ExUnits` into a fee.
+@derive(Copy, Eq, Show)
+pub struct ExUnitPrices {
+    pub mem_price: RationalNumber
+    pub step_price: RationalNumber
+}
+
+impl pallas.codec.Cbor for ExUnitPrices {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        pallas.codec.Cbor.encode(x.mem_price, mut e)
+        pallas.codec.Cbor.encode(x.step_price, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let mem_price: RationalNumber = a.next(mut d, data)?
+        let step_price: RationalNumber = a.next(mut d, data)?
+        a.close(mut d, data)?
+        ExUnitPrices { mem_price, step_price }
+    }
+}
+
+/// The network an address or transaction is for, written as 0 or 1.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NetworkId {
+    Testnet
+    Mainnet
+}
+
+pub fn NetworkId.to_u8(x: NetworkId) -> u8 { match x { .Testnet => 0, .Mainnet => 1 } }
+
+/// `.None` for any byte but 0 and 1.
+pub fn NetworkId.from_u8(n: u8) -> Option<NetworkId> {
+    match n {
+        0 => .Some(.Testnet)
+        1 => .Some(.Mainnet)
+        _ => .None
+    }
+}
+
+impl pallas.codec.Cbor for NetworkId {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.u64(x.to_u8().to_u64()) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        match NetworkId.from_u8(d.u8(data)?) {
+            .Some(x) => x
+            .None => fail start.error("unknown network id")
+        }
+    }
+}
+
+/// Praos nonce: `[0]`, or `[1, hash]`.
+@derive(Copy, Eq, Show)
+pub enum Nonce {
+    /// The initial nonce, without a hash.
+    NeutralNonce
+    Nonce(pallas.crypto.Hash32)
+}
+
+impl pallas.codec.Cbor for Nonce {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .NeutralNonce => {
+                e.array(1)
+                e.u64(0)
+            }
+            .Nonce(hash) => {
+                e.array(2)
+                e.u64(1)
+                pallas.codec.Cbor.encode(hash, mut e)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let variant: u64 = a.next(mut d, data)?
+        let nonce: Nonce = match variant {
+            0 => .NeutralNonce
+            1 => .Nonce(a.next<pallas.crypto.Hash32>(mut d, data)?)
+            _ => fail start.error("unknown variant $variant for a nonce")
+        }
+        a.close(mut d, data)?
+        nonce
+    }
+}
+
+/// A Plutus language version as a type, for `PlutusScript`. Blood has no const generics.
+pub trait PlutusVersion {
+    fn number() -> u64;
+}
+
+pub struct PlutusV1 {}
+impl PlutusVersion for PlutusV1 { fn number() -> u64 { 1 } }
+
+pub struct PlutusV2 {}
+impl PlutusVersion for PlutusV2 { fn number() -> u64 { 2 } }
+
+pub struct PlutusV3 {}
+impl PlutusVersion for PlutusV3 { fn number() -> u64 { 3 } }
+
+pub struct PlutusV4 {}
+impl PlutusVersion for PlutusV4 { fn number() -> u64 { 4 } }
+
+/// The bytes of a Plutus script of version `V`: `PlutusScript<PlutusV2>` is Rust's `PlutusScript<2>`.
+@derive(Eq, Show)
+pub struct PlutusScript<V> {
+    pub bytes: pallas.codec.Bytes
+}
+
+/// 1 to 4: also the tag its hash is prefixed with.
+pub fn PlutusScript.version<V: PlutusVersion>(_x: PlutusScript<V>) -> u64 { V.number() }
+
+impl<V> pallas.codec.Cbor for PlutusScript<V> {
+    fn encode(x: Self, mut e: cbor.Encoder) { pallas.codec.Cbor.encode(x.bytes, mut e) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        PlutusScript { bytes: pallas.codec.Bytes.decode(mut d, data)? }
+    }
+}
+
+/// Where a stake pool's metadata is, and the hash of what is there.
+///
+/// Lengths are not checked: the ledger's limits depend on the protocol version. A URL holds at most
+/// 64 bytes before version 9 and 128 from then on; the hash is limited after version 4.0
+/// (`restrictPoolMetadataHash`).
+@derive(Eq, Show)
+pub struct PoolMetadata {
+    pub url: str
+    pub hash: pallas.codec.Bytes
+}
+
+impl pallas.codec.Cbor for PoolMetadata {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.text(x.url)
+        pallas.codec.Cbor.encode(x.hash, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let url: str = a.next(mut d, data)?
+        let hash: pallas.codec.Bytes = a.next(mut d, data)?
+        a.close(mut d, data)?
+        PoolMetadata { url: move url, hash: move hash }
+    }
+}
+
+/// A protocol version, `[major, minor]` in either length form.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ProtocolVersion {
+    pub major: u64
+    pub minor: u64
+}
+
+impl pallas.codec.Cbor for ProtocolVersion {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.major)
+        e.u64(x.minor)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let major: u64 = a.next(mut d, data)?
+        let minor: u64 = a.next(mut d, data)?
+        a.close(mut d, data)?
+        ProtocolVersion { major, minor }
+    }
+}
+
+/// A network endpoint of a stake pool. Name lengths are not checked: the ledger's limit is 64 bytes
+/// before protocol version 9 and 128 from then on.
+@derive(Eq, Show)
+pub enum Relay {
+    /// Port, IPv4 (4 bytes) and IPv6 (16 bytes).
+    SingleHostAddr(Option<u16>, Option<pallas.codec.Bytes>, Option<pallas.codec.Bytes>)
+    /// Port, and a name with an A or AAAA record.
+    SingleHostName(Option<u16>, str)
+    /// A name with an SRV record.
+    MultiHostName(str)
+}
+
+impl pallas.codec.Cbor for Relay {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .SingleHostAddr(port, ipv4, ipv6) => {
+                e.array(4)
+                e.u64(0)
+                pallas.codec.Cbor.encode(port, mut e)
+                pallas.codec.Cbor.encode(ipv4, mut e)
+                pallas.codec.Cbor.encode(ipv6, mut e)
+            }
+            .SingleHostName(port, name) => {
+                e.array(3)
+                e.u64(1)
+                pallas.codec.Cbor.encode(port, mut e)
+                e.text(name)
+            }
+            .MultiHostName(name) => {
+                e.array(2)
+                e.u64(2)
+                e.text(name)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let variant: u64 = a.next(mut d, data)?
+        let relay: Relay = match variant {
+            0 => {
+                let port: Option<u16> = a.next(mut d, data)?
+                let ipv4 = ip_address(mut a, mut d, data, 4)?
+                let ipv6 = ip_address(mut a, mut d, data, 16)?
+                .SingleHostAddr(port, move ipv4, move ipv6)
+            }
+            1 => {
+                let port: Option<u16> = a.next(mut d, data)?
+                let name: str = a.next(mut d, data)?
+                .SingleHostName(port, move name)
+            }
+            2 => .MultiHostName(a.next<str>(mut d, data)?)
+            _ => fail start.error("unknown variant $variant for a relay")
+        }
+        a.close(mut d, data)?
+        relay
+    }
+}
+
+priv fn ip_address(
+    mut a: pallas.codec.ArrayFields,
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+    size: u64,
+) -> Option<pallas.codec.Bytes> fails { pallas.codec.Error } {
+    let start = d
+    let ip: Option<pallas.codec.Bytes> = a.next(mut d, data)?
+    if ip is .Some(bytes) && bytes.len() != size {
+        fail start.error("expected an address of $size bytes")
+    }
+    ip
+}
+
+/// Who controls a stake address: `[0, key hash]` or `[1, script hash]`.
+///
+/// `ScriptHash` comes first although its index is 1. The Haskell type is declared in that order, and
+/// the order of maps keyed by credentials follows from it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StakeCredential {
+    ScriptHash(pallas.crypto.Hash28)
+    AddrKeyhash(pallas.crypto.Hash28)
+}
+
+impl pallas.codec.Cbor for StakeCredential {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        let (variant, hash): (u64, pallas.crypto.Hash28) = match x {
+            .AddrKeyhash(hash) => (0, hash)
+            .ScriptHash(hash) => (1, hash)
+        }
+        e.array(2)
+        e.u64(variant)
+        pallas.codec.Cbor.encode(hash, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let variant: u64 = a.next(mut d, data)?
+        if variant > 1 { fail start.error("unknown variant $variant for a credential") }
+        let hash: pallas.crypto.Hash28 = a.next(mut d, data)?
+        a.close(mut d, data)?
+        if variant == 0 { .AddrKeyhash(hash) } else { .ScriptHash(hash) }
+    }
+}
+
+/// A transaction output, by transaction id and position. The ledger's position fits 16 bits.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TransactionInput {
+    pub transaction_id: pallas.crypto.Hash32
+    pub index: u64
+}
+
+impl pallas.codec.Cbor for TransactionInput {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        pallas.codec.Cbor.encode(x.transaction_id, mut e)
+        e.u64(x.index)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let transaction_id: pallas.crypto.Hash32 = a.next(mut d, data)?
+        let index: u16 = a.next(mut d, data)?
+        a.close(mut d, data)?
+        TransactionInput { transaction_id, index: index.to_u64() }
+    }
+}
+
+/// A VRF result: `[output, proof]`. Neither length is checked here.
+@derive(Eq, Show)
+pub struct VrfCert {
+    pub output: pallas.codec.Bytes
+    pub proof: pallas.codec.Bytes
+}
+
+impl pallas.codec.Cbor for VrfCert {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        pallas.codec.Cbor.encode(x.output, mut e)
+        pallas.codec.Cbor.encode(x.proof, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let output: pallas.codec.Bytes = a.next(mut d, data)?
+        let proof: pallas.codec.Bytes = a.next(mut d, data)?
+        a.close(mut d, data)?
+        VrfCert { output: move output, proof: move proof }
+    }
+}

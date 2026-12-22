@@ -181,6 +181,48 @@ fn script(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
     }
 }
 
+/// Mostly pairs of integers; some have another tag, another length, a zero or a shared factor.
+fn rational(r: &mut Rng, out: &mut Vec<u8>) {
+    let tag = if r.one_in(12) { 28 + r.below(5) } else { 30 };
+    head(r, out, 6, tag);
+    let count = if r.one_in(10) { 1 + r.below(4) } else { 2 };
+    let indefinite = r.one_in(3);
+    out.push(if indefinite { 0x9f } else { 0x80 | count as u8 });
+    // Multiples of one nine-byte factor are out of range until the pair is reduced.
+    let factor = r.bytes(9);
+    for _ in 0..count {
+        match r.below(6) {
+            0..=2 => {
+                let (major, n) = (r.one_in(6) as u8, if r.one_in(8) { 0 } else { number(r) });
+                head(r, out, major, n);
+            }
+            3 => {
+                out.push(0xc2 + r.one_in(4) as u8);
+                let len = r.below(10);
+                head(r, out, 2, len);
+                let magnitude = r.bytes(len);
+                out.extend(magnitude);
+            }
+            _ => {
+                out.push(0xc2);
+                let times = 1 + r.below(200) as u16;
+                let (mut product, mut carry) = (vec![0u8; 11], 0u16);
+                for i in (0..11).rev() {
+                    let digit = if i >= 2 { factor[i - 2] as u16 } else { 0 };
+                    let n = digit * times + carry;
+                    product[i] = n as u8;
+                    carry = n >> 8;
+                }
+                head(r, out, 2, 11);
+                out.extend(product);
+            }
+        }
+    }
+    if indefinite {
+        out.push(0xff);
+    }
+}
+
 /// `<input> <re-encoding>` when Pallas reads all of the input, `<input> !` when it does not.
 fn codec_line<T: for<'b> Decode<'b, ()> + Encode<()>>(input: &[u8]) -> String {
     let mut d = minicbor::Decoder::new(input);
@@ -334,41 +376,7 @@ fn main() {
     save("metadatum_order.txt", &order_file::<Metadatum>(&metadatum_inputs[..90]));
     let (text, _) = codec_file::<NativeScript>(0xB100F, 400, |r, out| script(r, out, 3));
     save("native_script.txt", &text);
-    let (text, _) = codec_file::<RationalNumber>(0xB1010, 300, |r, out| {
-        out.extend([0xd8, 0x1e]);
-        let indefinite = r.one_in(3);
-        out.push(if indefinite { 0x9f } else { 0x82 });
-        // A shared factor makes some pairs reduce into range.
-        let factor = r.bytes(9);
-        for _ in 0..2 {
-            match r.below(4) {
-                0 | 1 => {
-                    let (major, n) = (r.one_in(6) as u8, number(r));
-                    head(r, out, major, n);
-                }
-                2 => {
-                    out.push(0xc2 + r.one_in(4) as u8);
-                    string(r, out, 2);
-                }
-                _ => {
-                    out.push(0xc2);
-                    let times = 1 + r.below(200) as u16;
-                    let (mut product, mut carry) = (vec![0u8; 11], 0u16);
-                    for i in (0..11).rev() {
-                        let digit = if i >= 2 { factor[i - 2] as u16 } else { 0 };
-                        let n = digit * times + carry;
-                        product[i] = n as u8;
-                        carry = n >> 8;
-                    }
-                    head(r, out, 2, 11);
-                    out.extend(product);
-                }
-            }
-        }
-        if indefinite {
-            out.push(0xff);
-        }
-    });
+    let (text, _) = codec_file::<RationalNumber>(0xB1010, 600, rational);
     save("rational.txt", &text);
     save("byron_hashes.txt", &byron_hashes(Path::new("../../../test_data")));
     let golden = byron_golden(Path::new(&ledger));
