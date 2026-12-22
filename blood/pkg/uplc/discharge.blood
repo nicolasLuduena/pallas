@@ -115,8 +115,12 @@ priv fn discharge(mut m: Machine, v: Val) -> u32 {
                         todo.push(.Term { id: function, env, shift })
                     }
                     .Constr { tag: _, from, len } => {
-                        todo.push(.Rebuild(id))
-                        push_kid_terms(m, from, len, env, shift, mut todo)
+                        if len == 0 {
+                            done.push(id)
+                        } else {
+                            todo.push(.Rebuild(id))
+                            push_kid_terms(m, from, len, env, shift, mut todo)
+                        }
                     }
                     .Case { scrutinee, from, len } => {
                         todo.push(.Rebuild(id))
@@ -170,8 +174,8 @@ priv fn replace_last(mut a: Arena, mut done: Vec<u32>, t: Term) {
     done[last] = a.push_term(t)
 }
 
-/// Takes the new subterms of `id` off `done` and leaves the term with them in place. A term whose
-/// subterms did not change is kept.
+/// Takes the new subterms of `id`, at least one, off `done` and leaves the term with them in place.
+/// A term whose subterms did not change is kept.
 priv fn rebuild(mut a: Arena, id: u32, mut done: Vec<u32>) {
     let last = done[done.len() - 1]
     match a.term(id) {

@@ -1,0 +1,561 @@
+/// The binary form of programs, with de Bruijn indices, by `UntypedPlutusCore.Core.Instance.Flat`.
+/// Scripts nest as deeply as they like, so reading and writing use explicit stacks.
+namespace pallas.uplc
+
+/// Tags in a constant's type; the ledger refuses longer ones.
+const MAX_TYPE_TAGS: u64 = 32
+/// Fields of a `constr`; the ledger refuses more.
+const MAX_CONSTR_FIELDS: u64 = 1024
+
+/// What the ledger lets a script contain. Without rules anything well formed is read.
+@derive(Copy)
+priv struct Rules {
+    language: Language
+    protocol_version: u64
+}
+
+@derive(Copy)
+priv enum OpenFlat {
+    Lambda
+    Delay
+    Force
+    Function
+    Argument { function: u32 }
+    Constr { tag: u64, from: u64 }
+    Scrutinee
+    Case { scrutinee: u32, from: u64 }
+}
+
+/// Reads a script as the ledger does at a protocol version: builtins that version does not know,
+/// oversized constant types and oversized constructors are errors. The input must end with the
+/// padding of the last term. The program's version and scoping are not checked, since those
+/// failures belong to evaluation; see `script.blood`.
+pub fn Program.from_flat(data: [u8], l: Language, pv: u64) -> Program fails { pallas.codec.flat.Error } {
+    read_program(data, .Some(Rules { language: l, protocol_version: pv }))?
+}
+
+/// Reads any well-formed program, for tools. Never use it to judge what the chain accepted.
+pub fn Program.from_flat_unrestricted(data: [u8]) -> Program fails { pallas.codec.flat.Error } {
+    read_program(data, .None)?
+}
+
+priv fn read_program(data: [u8], rules: Option<Rules>) -> Program fails { pallas.codec.flat.Error } {
+    let d = pallas.codec.flat.Decoder.new()
+    let a = Arena.new()
+    let version = Version {
+        major: version_number(mut d, data)?
+        minor: version_number(mut d, data)?
+        patch: version_number(mut d, data)?
+    }
+    let term = read_term(mut d, data, mut a, version, rules)?
+    d.finish(data)?
+    Program { version, arena: move a, term }
+}
+
+/// Any natural. One beyond 64 bits stops at the largest, which is no released version either.
+priv fn version_number(mut d: pallas.codec.flat.Decoder, data: [u8]) -> u64 fails { pallas.codec.flat.Error } {
+    let n = d.natural(data)?
+    let word = try n.to_u64_checked()
+    if word is .Ok(v) { v } else { std.u64.MAX }
+}
+
+priv fn read_term(
+    mut d: pallas.codec.flat.Decoder, data: [u8], mut a: Arena, version: Version, rules: Option<Rules>
+) -> u32 fails { pallas.codec.flat.Error } {
+    let open: Vec<OpenFlat> = []
+    let ids: Vec<u32> = []
+    loop {
+        let done: Option<u32> = .None
+        match d.bits8(data, 4)? {
+            0 => { done = .Some(a.push_term(.Var(d.word(data)?))) }
+            1 => open.push(.Delay)
+            2 => open.push(.Lambda)
+            3 => open.push(.Function)
+            4 => {
+                let ty = read_type(mut d, data, mut a, rules)?
+                let c = read_con(mut d, data, mut a, ty)?
+                done = .Some(a.constant(c))
+            }
+            5 => open.push(.Force)
+            6 => { done = .Some(a.push_term(.Error)) }
+            7 => {
+                let tag = d.bits8(data, 7)?.to_u64()
+                let .Some(fun) = Builtin.from_tag(tag) else { fail d.error("unknown builtin tag $tag") }
+                if rules is .Some(r) && !fun.is_available_in(r.language, r.protocol_version) {
+                    fail d.error("builtin ${fun.name()} is not available in this language and protocol version")
+                }
+                done = .Some(a.push_term(.Builtin(fun)))
+            }
+            8 => {
+                if version < VERSION_110 { fail d.error("`constr` is not allowed before version 1.1.0") }
+                let tag = d.word(data)?
+                if d.bool(data)? {
+                    open.push(.Constr { tag, from: ids.len() })
+                } else {
+                    done = .Some(a.push_term(.Constr { tag, from: 0, len: 0 }))
+                }
+            }
+            9 => {
+                if version < VERSION_110 { fail d.error("`case` is not allowed before version 1.1.0") }
+                open.push(.Scrutinee)
+            }
+            tag => fail d.error("unknown term tag $tag")
+        }
+        // Hand the finished term to whatever was waiting for it.
+        while done is .Some(id) {
+            let top = (try open.pop()).ok()
+            let .Some(frame) = top else { return id }
+            done = match frame {
+                .Lambda => .Some(a.push_term(.Lambda(id)))
+                .Delay => .Some(a.push_term(.Delay(id)))
+                .Force => .Some(a.push_term(.Force(id)))
+                .Function => {
+                    open.push(.Argument(id))
+                    Option<u32>.None
+                }
+                .Argument(function) => .Some(a.push_term(.Apply { function, argument: id }))
+                .Constr { tag, from } => {
+                    ids.push(id)
+                    if d.bool(data)? {
+                        open.push(frame)
+                        Option<u32>.None
+                    } else {
+                        if rules.is_some() && ids.len() - from > MAX_CONSTR_FIELDS {
+                            fail d.error("`constr` with more than 1024 fields")
+                        }
+                        let kids = a.push_kids(ids[from..])
+                        let len = (ids.len() - from).to_u32()
+                        ids.truncate(from)
+                        .Some(a.push_term(.Constr { tag, from: kids, len }))
+                    }
+                }
+                .Scrutinee => {
+                    if d.bool(data)? {
+                        open.push(.Case { scrutinee: id, from: ids.len() })
+                        Option<u32>.None
+                    } else {
+                        .Some(a.push_term(.Case { scrutinee: id, from: 0, len: 0 }))
+                    }
+                }
+                .Case { scrutinee, from } => {
+                    ids.push(id)
+                    if d.bool(data)? {
+                        open.push(frame)
+                        Option<u32>.None
+                    } else {
+                        let kids = a.push_kids(ids[from..])
+                        let len = (ids.len() - from).to_u32()
+                        ids.truncate(from)
+                        .Some(a.push_term(.Case { scrutinee, from: kids, len }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A type as a list of 4-bit tags in prefix order, where 7 applies one type to another. Every tag
+/// has to be used, and the result has to be a full type.
+priv fn read_type(
+    mut d: pallas.codec.flat.Decoder, data: [u8], mut a: Arena, rules: Option<Rules>
+) -> u32 fails { pallas.codec.flat.Error } {
+    // Per open application: its head, once read.
+    let open: Vec<Option<Kinded>> = []
+    let result: Option<Kinded> = .None
+    let tags: u64 = 0
+    while d.bool(data)? {
+        let tag = d.bits8(data, 4)?
+        tags += 1
+        if result.is_some() { fail d.error("tags left over after a type") }
+        let kinded: Kinded = match tag {
+            0 => .Full(TY_INTEGER)
+            1 => .Full(TY_BYTE_STRING)
+            2 => .Full(TY_STRING)
+            3 => .Full(TY_UNIT)
+            4 => .Full(TY_BOOL)
+            5 => .List
+            6 => .Pair
+            7 => {
+                open.push(.None)
+                continue
+            }
+            8 => .Full(TY_DATA)
+            9 => .Full(TY_G1)
+            10 => .Full(TY_G2)
+            11 => .Full(TY_ML_RESULT)
+            12 => .Array
+            13 => .Full(TY_VALUE)
+            _ => fail d.error("unknown type tag $tag")
+        }
+        loop {
+            let n = open.len()
+            if n == 0 {
+                result = .Some(kinded)
+                break
+            }
+            let .Some(head) = open[n - 1] else {
+                open[n - 1] = .Some(kinded)
+                break
+            }
+            let .Some(applied) = apply_kind(mut a, head, kinded) else { fail d.error("ill-kinded type") }
+            kinded = applied
+            open.truncate(n - 1)
+        }
+    }
+    let .Some(.Full(ty)) = result else { fail d.error("incomplete type") }
+    if rules.is_some() && tags > MAX_TYPE_TAGS { fail d.error("constant type longer than 32 tags") }
+    ty
+}
+
+@derive(Copy)
+priv enum OpenFlatCon {
+    List { elem: u32, from: u64, array: bool }
+    PairFst { ty: u32, snd: u32 }
+    PairSnd { ty: u32, fst: Con }
+}
+
+/// The value of a type made of units only. It takes no bits, so a list of them could be far
+/// larger than its input if every element were built.
+priv fn zero_width(mut a: Arena, ty: u32) -> Option<Con> {
+    let todo: Vec<u32> = [ty]
+    while (try todo.pop()).ok() is .Some(next) {
+        match a.ty(next) {
+            .Unit => {}
+            .Pair { fst, snd } => {
+                todo.push(snd)
+                todo.push(fst)
+            }
+            _ => { return .None }
+        }
+    }
+    .Some(unit_value(mut a, ty))
+}
+
+/// The value of `ty`, which holds only units and pairs. Shares equal halves.
+priv fn unit_value(mut a: Arena, ty: u32) -> Con {
+    let made: Map<u32, Con> = Map.new()
+    let todo: Vec<u32> = [ty]
+    while todo.len() > 0 {
+        let next = todo[todo.len() - 1]
+        let value: Option<Con> = if a.ty(next) is .Pair { fst, snd } {
+            let p = made.get_cloned(fst)
+            let q = made.get_cloned(snd)
+            if p is .None { todo.push(fst) }
+            if q is .None { todo.push(snd) }
+            if p is .Some(x) && q is .Some(y) { .Some(a.pair(next, x, y)) } else { Option<Con>.None }
+        } else {
+            .Some(Con.Unit)
+        }
+        if value is .Some(v) {
+            made.insert(next, v)
+            todo.truncate(todo.len() - 1)
+        }
+    }
+    made.get_cloned(ty) ?? .Unit
+}
+
+priv fn read_con(
+    mut d: pallas.codec.flat.Decoder, data: [u8], mut a: Arena, ty: u32
+) -> Con fails { pallas.codec.flat.Error } {
+    let open: Vec<OpenFlatCon> = []
+    let items: Vec<Con> = []
+    let want = ty
+    loop {
+        let done: Option<Con> = .None
+        match a.ty(want) {
+            .List(elem) => { done = open_flat_list(mut d, data, mut a, elem, false, mut open, items.len())? }
+            .Array(elem) => { done = open_flat_list(mut d, data, mut a, elem, true, mut open, items.len())? }
+            .Pair { fst, snd } => open.push(.PairFst { ty: want, snd })
+            _ => { done = .Some(read_leaf(mut d, data, mut a, want)?) }
+        }
+        if done.is_none() {
+            want = match open[open.len() - 1] {
+                .List { elem, .. } => elem
+                .PairFst { ty: pair, snd: _ } => if a.ty(pair) is .Pair { fst, snd: _ } { fst } else { want }
+                .PairSnd { .. } => want
+            }
+            continue
+        }
+        while done is .Some(value) {
+            let top = (try open.pop()).ok()
+            let .Some(frame) = top else { return value }
+            done = match frame {
+                .PairFst { ty: pair, snd } => {
+                    open.push(.PairSnd { ty: pair, fst: value })
+                    want = snd
+                    Option<Con>.None
+                }
+                .PairSnd { ty: pair, fst } => .Some(a.pair(pair, fst, value))
+                .List { elem, from, array } => {
+                    items.push(value)
+                    if d.bool(data)? {
+                        open.push(frame)
+                        want = elem
+                        Option<Con>.None
+                    } else {
+                        let whole = flat_sequence(mut a, elem, items[from..], array)
+                        items.truncate(from)
+                        .Some(whole)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn flat_sequence(mut a: Arena, elem: u32, items: [Con], array: bool) -> Con {
+    if array { a.array(elem, items) } else { .List { ty: elem, head: a.list_from(items) } }
+}
+
+/// Starts a list or array: `.None` when an element follows.
+priv fn open_flat_list(
+    mut d: pallas.codec.flat.Decoder, data: [u8], mut a: Arena, elem: u32, array: bool,
+    mut open: Vec<OpenFlatCon>, from: u64
+) -> Option<Con> fails { pallas.codec.flat.Error } {
+    if !d.bool(data)? { return .Some(flat_sequence(mut a, elem, [], array)) }
+    let unit = zero_width(mut a, elem)
+    let .Some(value) = unit else {
+        open.push(.List { elem, from, array })
+        return .None
+    }
+    let all: Vec<Con> = [value]
+    while d.bool(data)? { all.push(value) }
+    .Some(flat_sequence(mut a, elem, all, array))
+}
+
+priv fn read_leaf(
+    mut d: pallas.codec.flat.Decoder, data: [u8], mut a: Arena, ty: u32
+) -> Con fails { pallas.codec.flat.Error } {
+    match a.ty(ty) {
+        .Integer => a.integer(d.integer(data)?)
+        .ByteString => a.byte_string(d.bytes(data)?)
+        .String => a.string(d.utf8(data)?)
+        .Unit => .Unit
+        .Bool => .Bool(d.bool(data)?)
+        .Data => {
+            let cbor = d.bytes(data)?
+            // Bytes after the value are ignored, as `deserialiseOrFail` does.
+            let (value, _) = read_data(mut a, cbor) catch {
+                e => fail d.error("malformed data at byte ${e.at}: ${e.msg}")
+            }
+            value
+        }
+        .Value => read_flat_value(mut d, data, mut a)?
+        _ => fail d.error("BLS12-381 constants have no flat form")
+    }
+}
+
+priv fn read_flat_value(
+    mut d: pallas.codec.flat.Decoder, data: [u8], mut a: Arena
+) -> Con fails { pallas.codec.flat.Error } {
+    let b = value_builder()
+    while d.bool(data)? {
+        let policy = a.byte_string(d.bytes(data)?)
+        while d.bool(data)? {
+            let token = a.byte_string(d.bytes(data)?)
+            let qty = a.integer(d.integer(data)?)
+            value_coin(a, mut b, token, qty) catch { e => fail d.error(e.msg) }
+        }
+        value_policy(mut a, mut b, policy) catch { e => fail d.error(e.msg) }
+    }
+    value_finish(mut a, b)
+}
+
+@derive(Copy)
+priv enum FlatOut {
+    Term { id: u32 }
+    /// The terms `kids[at..to]`, each behind a one bit, then a zero bit.
+    Kids { at: u32, to: u32 }
+}
+
+/// The binary form of the program. Fails on constants that have none: BLS12-381 elements and
+/// anything holding one.
+pub fn Program.to_flat(p: Program) -> Vec<u8> fails { pallas.codec.flat.Error } {
+    let e = pallas.codec.flat.Encoder.new()
+    e.word(p.version.major)
+    e.word(p.version.minor)
+    e.word(p.version.patch)
+    let todo: Vec<FlatOut> = [.Term(p.term)]
+    while (try todo.pop()).ok() is .Some(next) {
+        match next {
+            .Kids { at, to } => {
+                e.bool(at < to)
+                if at < to {
+                    todo.push(.Kids { at: at + 1, to })
+                    todo.push(.Term(p.arena.kid(at)))
+                }
+            }
+            .Term(id) => match p.arena.term(id) {
+                .Var(index) => {
+                    e.bits8(4, 0)?
+                    e.word(index)
+                }
+                .Delay(body) => {
+                    e.bits8(4, 1)?
+                    todo.push(.Term(body))
+                }
+                .Lambda(body) => {
+                    e.bits8(4, 2)?
+                    todo.push(.Term(body))
+                }
+                .Apply { function, argument } => {
+                    e.bits8(4, 3)?
+                    todo.push(.Term(argument))
+                    todo.push(.Term(function))
+                }
+                .Constant(con) => {
+                    e.bits8(4, 4)?
+                    write_con(mut e, p.arena, p.arena.con(con))?
+                }
+                .Force(body) => {
+                    e.bits8(4, 5)?
+                    todo.push(.Term(body))
+                }
+                .Error => e.bits8(4, 6)?
+                .Builtin(fun) => {
+                    e.bits8(4, 7)?
+                    e.bits8(7, fun.tag().to_u8())?
+                }
+                .Constr { tag, from, len } => {
+                    e.bits8(4, 8)?
+                    e.word(tag)
+                    todo.push(.Kids { at: from, to: from + len })
+                }
+                .Case { scrutinee, from, len } => {
+                    e.bits8(4, 9)?
+                    todo.push(.Kids { at: from, to: from + len })
+                    todo.push(.Term(scrutinee))
+                }
+            }
+        }
+    }
+    pallas.codec.flat.Encoder.finish(move e)
+}
+
+/// The type of a constant as a tree the arena may not hold yet: `list` and `array` constants know
+/// only their element type.
+priv fn write_type(mut e: pallas.codec.flat.Encoder, a: Arena, c: Con) fails { pallas.codec.flat.Error } {
+    let todo: Vec<u32> = []
+    match c {
+        .List { ty, head: _ } => {
+            write_type_tags(mut e, [7, 5])?
+            todo.push(ty)
+        }
+        .Array { ty, .. } => {
+            write_type_tags(mut e, [7, 12])?
+            todo.push(ty)
+        }
+        .Pair { ty, at: _ } => todo.push(ty)
+        .Unit => todo.push(TY_UNIT)
+        .Bool(_) => todo.push(TY_BOOL)
+        .Small(_) | .Big(_) => todo.push(TY_INTEGER)
+        .Bytes { .. } => todo.push(TY_BYTE_STRING)
+        .Str { .. } => todo.push(TY_STRING)
+        .Value(_) => todo.push(TY_VALUE)
+        .G1(_) => todo.push(TY_G1)
+        .G2(_) => todo.push(TY_G2)
+        .MlResult(_) => todo.push(TY_ML_RESULT)
+        _ => todo.push(TY_DATA)
+    }
+    while (try todo.pop()).ok() is .Some(id) {
+        match a.ty(id) {
+            .Integer => write_type_tags(mut e, [0])?
+            .ByteString => write_type_tags(mut e, [1])?
+            .String => write_type_tags(mut e, [2])?
+            .Unit => write_type_tags(mut e, [3])?
+            .Bool => write_type_tags(mut e, [4])?
+            .Data => write_type_tags(mut e, [8])?
+            .Bls12_381G1Element => write_type_tags(mut e, [9])?
+            .Bls12_381G2Element => write_type_tags(mut e, [10])?
+            .Bls12_381MlResult => write_type_tags(mut e, [11])?
+            .Value => write_type_tags(mut e, [13])?
+            .List(elem) => {
+                write_type_tags(mut e, [7, 5])?
+                todo.push(elem)
+            }
+            .Array(elem) => {
+                write_type_tags(mut e, [7, 12])?
+                todo.push(elem)
+            }
+            .Pair { fst, snd } => {
+                write_type_tags(mut e, [7, 7, 6])?
+                todo.push(snd)
+                todo.push(fst)
+            }
+        }
+    }
+    e.bool(false)
+}
+
+priv fn write_type_tags(mut e: pallas.codec.flat.Encoder, tags: [u8]) fails { pallas.codec.flat.Error } {
+    for tag in tags {
+        e.bool(true)
+        e.bits8(4, tag)?
+    }
+}
+
+@derive(Copy)
+priv enum FlatConOut {
+    Con { c: Con }
+    Cells { head: u32 }
+    Slots { at: u32, to: u32 }
+}
+
+priv fn write_con(mut e: pallas.codec.flat.Encoder, a: Arena, c: Con) fails { pallas.codec.flat.Error } {
+    write_type(mut e, a, c)?
+    let todo: Vec<FlatConOut> = [.Con(c)]
+    while (try todo.pop()).ok() is .Some(next) {
+        match next {
+            .Cells(head) => {
+                e.bool(head != NIL)
+                if head != NIL {
+                    let cell = a.cell(head)
+                    todo.push(.Cells(cell.next))
+                    todo.push(.Con(cell.val))
+                }
+            }
+            .Slots { at, to } => {
+                e.bool(at < to)
+                if at < to {
+                    todo.push(.Slots { at: at + 1, to })
+                    todo.push(.Con(a.con(at)))
+                }
+            }
+            .Con(v) => match v {
+                .Unit => {}
+                .Bool(b) => e.bool(b)
+                .Small(_) | .Big(_) => e.integer(a.big_int(v))
+                .Bytes { .. } | .Str { .. } => e.bytes(a.view(v))
+                .List { ty: _, head } => todo.push(.Cells(head))
+                .Array { ty: _, from, len } => todo.push(.Slots { at: from, to: from + len })
+                .Pair { ty: _, at } => {
+                    todo.push(.Con(a.con(at + 1)))
+                    todo.push(.Con(a.con(at)))
+                }
+                .Value(root) => write_flat_value(mut e, a, root)
+                .G1(_) | .G2(_) | .MlResult(_) => {
+                    fail pallas.codec.flat.Error {
+                        at_bit: e.at_bit(), fault: .Message("BLS12-381 constants have no flat form")
+                    }
+                }
+                _ => e.bytes(a.data_to_cbor(v))
+            }
+        }
+    }
+}
+
+priv fn write_flat_value(mut e: pallas.codec.flat.Encoder, a: Arena, root: u32) {
+    for policy in map_entries(a, root) {
+        e.bool(true)
+        e.bytes(a.view(policy.0))
+        if policy.1 is .Value(inner) {
+            for coin in map_entries(a, inner) {
+                e.bool(true)
+                e.bytes(a.view(coin.0))
+                e.integer(a.big_int(coin.1))
+            }
+        }
+        e.bool(false)
+    }
+    e.bool(false)
+}

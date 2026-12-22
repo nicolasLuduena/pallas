@@ -55,17 +55,25 @@ pub fn parse_program(text: str) -> Program fails { ParseError } {
     skip_space(mut p, s)?
     expect(mut p, s, "(")?
     expect(mut p, s, "program")?
-    let major = small_decimal(mut p, s, "version number")?
+    let major = version_part(mut p, s)?
     expect_tight(mut p, s, ".")?
-    let minor = small_decimal(mut p, s, "version number")?
+    let minor = version_part(mut p, s)?
     expect_tight(mut p, s, ".")?
-    let patch = small_decimal(mut p, s, "version number")?
+    let patch = version_part(mut p, s)?
     p.version = Version { major, minor, patch }
     skip_space(mut p, s)?
     let term = parse_term(mut p, s)?
     expect(mut p, s, ")")?
     if p.at < s.len() { return fail_at(p, "expected end of input")? }
     Program { version: p.version, arena: std.mem.replace(mut p.arena, Arena.new()), term }
+}
+
+/// Any natural. One beyond 64 bits stops at the largest, which is no released version either.
+priv fn version_part(mut p: Parser, s: [u8]) -> u64 fails { ParseError } {
+    let from = digits(mut p, s)?
+    let n: u64 = 0
+    for i in from..p.at { n = n.saturating_mul(10).saturating_add((s[i] - '0').to_u64()) }
+    n
 }
 
 priv fn parse_term(mut p: Parser, s: [u8]) -> u32 fails { ParseError } {
@@ -249,13 +257,19 @@ priv fn named_type(i: u64) -> Kinded {
 }
 
 priv fn apply_type(mut p: Parser, head: Kinded, arg: Kinded) -> Kinded fails { ParseError } {
-    let .Full(ty) = arg else { return fail_at(p, "a type argument needs to be a full type")? }
+    let applied = apply_kind(mut p.arena, head, arg)
+    if applied is .Some(k) { k } else { return fail_at(p, "ill-kinded type")? }
+}
+
+/// `head arg`, unless the kinds do not fit.
+priv fn apply_kind(mut a: Arena, head: Kinded, arg: Kinded) -> Option<Kinded> {
+    let .Full(ty) = arg else { return .None }
     match head {
-        .List => .Full(p.arena.list_type(ty))
-        .Array => .Full(p.arena.array_type(ty))
-        .Pair => .PairOf(ty)
-        .PairOf(fst) => .Full(p.arena.pair_type(fst, ty))
-        .Full(_) => fail_at(p, "this type takes no argument")?
+        .List => .Some(.Full(a.list_type(ty)))
+        .Array => .Some(.Full(a.array_type(ty)))
+        .Pair => .Some(.PairOf(ty))
+        .PairOf(fst) => .Some(.Full(a.pair_type(fst, ty)))
+        .Full(_) => .None
     }
 }
 
