@@ -236,14 +236,14 @@ impl pallas.codec.Cbor for Message {
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let h = pallas.network2.wire.head(mut d, data)?
         match h.label {
-            0 => .Done
-            1 => .BlockRequest(pallas.network2.Point.decode(mut d, data)?)
-            2 => .Block(pallas.network2.wire.take_raw(mut d, data)?)
-            3 => {
+            0 if h.has(1) => .Done
+            1 if h.has(2) => .BlockRequest(pallas.network2.Point.decode(mut d, data)?)
+            2 if h.has(2) => .Block(pallas.network2.wire.take_raw(mut d, data)?)
+            3 if h.has(3) => {
                 let point = pallas.network2.Point.decode(mut d, data)?
                 .BlockTxsRequest(move point, Bitmaps.decode(mut d, data)?)
             }
-            4 => .BlockTxs(pallas.network2.wire.take_wrapped_list(mut d, data)?)
+            4 if h.has(2) => .BlockTxs(pallas.network2.wire.take_wrapped_list(mut d, data)?)
             _ => fail d.error("unknown leios-fetch message")
         }
     }

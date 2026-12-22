@@ -46,17 +46,17 @@ priv fn decode_error(channel: u16, raw: Vec<u8>) -> str {
 }
 
 /// Reasons for which this port refuses bytes Rust Pallas accepts. The node refuses them too: its
-/// decoders check the declared array length together with the label, and tag 24.
+/// decoders (for Leios, the blueprint CDDL) check the declared array length together with the label, and tag 24.
 /// `Fault.UnexpectedEof` is an array that declares more items than there are bytes left, and
 /// `unexpected break` a break where minicbor skips an item: neither is well-formed CBOR, so the
 /// transport refuses both before a decoder sees them.
-priv const STRICTER: [str; 16] = [
+priv const STRICTER: [str; 18] = [
     "unknown handshake message", "version data has 2, 4 or 5 items", "versions out of order"
     "unknown keep-alive message", "unknown chain-sync message", "unknown block-fetch message"
     "unknown tx-submission message", "a header is an array of 2 items", "a tip is an array of 2 items"
     "a Byron header is [[kind, size], bytes]", "a transaction id is [era, id]"
     "a transaction is [era, bytes]", "expected [id, size]", "expected tag 24", "Fault.UnexpectedEof"
-    "unexpected break"
+    "unexpected break", "unknown leios-notify message", "unknown leios-fetch message"
 ]
 
 priv fn sets_versions_aside(m: AnyMessage) -> bool {
@@ -113,7 +113,7 @@ test "damaged messages: agree with Rust, except where the node sides with us" {
             }
         }
         assert agreed + stricter + looser + reread == 14_660
-        assert (stricter, looser, reread) == (445, 271, 4)
+        assert (stricter, looser, reread) == (527, 271, 4)
     }
 }
 

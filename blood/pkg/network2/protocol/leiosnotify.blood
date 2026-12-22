@@ -110,17 +110,17 @@ impl pallas.codec.Cbor for Message {
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let h = pallas.network2.wire.head(mut d, data)?
         match h.label {
-            0 => .Done
-            1 => .Quit
-            2 => .Canceled
-            3 => .RequestNext
-            4 => .BlockAnnouncement(pallas.network2.wire.take_raw(mut d, data)?)
-            5 => {
+            0 if h.has(1) => .Done
+            1 if h.has(1) => .Quit
+            2 if h.has(1) => .Canceled
+            3 if h.has(1) => .RequestNext
+            4 if h.has(2) => .BlockAnnouncement(pallas.network2.wire.take_raw(mut d, data)?)
+            5 if h.has(3) => {
                 let point = pallas.network2.Point.decode(mut d, data)?
                 .BlockOffer(move point, pallas.network2.wire.take_u32(mut d, data)?)
             }
-            6 => .BlockTxsOffer(pallas.network2.Point.decode(mut d, data)?)
-            7 => .Votes(pallas.network2.wire.take_raw_list(mut d, data)?)
+            6 if h.has(2) => .BlockTxsOffer(pallas.network2.Point.decode(mut d, data)?)
+            7 if h.has(2) => .Votes(pallas.network2.wire.take_raw_list(mut d, data)?)
             _ => fail d.error("unknown leios-notify message")
         }
     }
