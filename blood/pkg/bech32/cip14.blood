@@ -1,0 +1,28 @@
+/// CIP-14 user-facing asset fingerprints.
+namespace pallas.bech32.cip14
+
+/// Blake2b-160 of a policy id followed by an asset name.
+@derive(Copy, Eq, Hash)
+pub struct AssetFingerprint {
+    pub hash: [u8; 20]
+}
+
+/// `policy_id` and `asset_name` are raw bytes.
+pub fn AssetFingerprint.new(policy_id: [u8], asset_name: [u8]) -> AssetFingerprint {
+    let message = std.bytes.Bytes.with_capacity(policy_id.len() + asset_name.len())
+    message.push_bytes(policy_id)
+    message.push_bytes(asset_name)
+    let hash: [u8; 20] = [0; 20]
+    std.crypto.blake2b_into(message, mut hash) catch { _ => assert false }
+    AssetFingerprint { hash }
+}
+
+/// Both parts are hexadecimal, as Pallas takes them.
+pub fn AssetFingerprint.from_parts(policy_id: str, asset_name: str) -> AssetFingerprint fails { std.Malformed } {
+    AssetFingerprint.new(std.enc.hex_decode_vec(policy_id)?, std.enc.hex_decode_vec(asset_name)?)
+}
+
+/// The `asset1...` form.
+pub fn AssetFingerprint.finger_print(f: AssetFingerprint) -> str fails { pallas.bech32.Error } {
+    pallas.bech32.encode(pallas.bech32.cip5.ASSET, f.hash, .Bech32)?
+}

@@ -1,0 +1,185 @@
+/// Bech32 prefixes registered by CIP-5.
+namespace pallas.bech32.cip5
+
+pub const ACCT_SK: str = "acct_sk"
+pub const ACCT_VK: str = "acct_vk"
+pub const ACCT_XSK: str = "acct_xsk"
+pub const ACCT_XVK: str = "acct_xvk"
+pub const ACCT_SHARED_SK: str = "acct_shared_sk"
+pub const ACCT_SHARED_VK: str = "acct_shared_vk"
+pub const ACCT_SHARED_XSK: str = "acct_shared_xsk"
+pub const ACCT_SHARED_XVK: str = "acct_shared_xvk"
+pub const ADDR_SK: str = "addr_sk"
+pub const ADDR_VK: str = "addr_vk"
+pub const ADDR_XSK: str = "addr_xsk"
+pub const ADDR_XVK: str = "addr_xvk"
+pub const ADDR_SHARED_SK: str = "addr_shared_sk"
+pub const ADDR_SHARED_VK: str = "addr_shared_vk"
+pub const ADDR_SHARED_XSK: str = "addr_shared_xsk"
+pub const ADDR_SHARED_XVK: str = "addr_shared_xvk"
+pub const CC_COLD_SK: str = "cc_cold_sk"
+pub const CC_COLD_VK: str = "cc_cold_vk"
+pub const CC_COLD_XSK: str = "cc_cold_xsk"
+pub const CC_COLD_XVK: str = "cc_cold_xvk"
+pub const CC_HOT_SK: str = "cc_hot_sk"
+pub const CC_HOT_VK: str = "cc_hot_vk"
+pub const CC_HOT_XSK: str = "cc_hot_xsk"
+pub const CC_HOT_XVK: str = "cc_hot_xvk"
+pub const CVOTE_SK: str = "cvote_sk"
+pub const CVOTE_VK: str = "cvote_vk"
+pub const DREP_SK: str = "drep_sk"
+pub const DREP_VK: str = "drep_vk"
+pub const DREP_XSK: str = "drep_xsk"
+pub const DREP_XVK: str = "drep_xvk"
+pub const GEN_SK: str = "gen_sk"
+pub const GEN_VK: str = "gen_vk"
+pub const GEN_DELEG_SK: str = "gen_deleg_sk"
+pub const GEN_DELEG_VK: str = "gen_deleg_vk"
+pub const GEN_UTXO_SK: str = "gen_utxo_sk"
+pub const GEN_UTXO_VK: str = "gen_utxo_vk"
+pub const KES_SK: str = "kes_sk"
+pub const KES_VK: str = "kes_vk"
+pub const POLICY_SK: str = "policy_sk"
+pub const POLICY_VK: str = "policy_vk"
+pub const POOL_SK: str = "pool_sk"
+pub const POOL_VK: str = "pool_vk"
+pub const POOL_XSK: str = "pool_xsk"
+pub const POOL_XVK: str = "pool_xvk"
+pub const ROOT_SK: str = "root_sk"
+pub const ROOT_VK: str = "root_vk"
+pub const ROOT_XSK: str = "root_xsk"
+pub const ROOT_XVK: str = "root_xvk"
+pub const ROOT_SHARED_SK: str = "root_shared_sk"
+pub const ROOT_SHARED_VK: str = "root_shared_vk"
+pub const ROOT_SHARED_XSK: str = "root_shared_xsk"
+pub const ROOT_SHARED_XVK: str = "root_shared_xvk"
+pub const STAKE_SK: str = "stake_sk"
+pub const STAKE_VK: str = "stake_vk"
+pub const STAKE_XSK: str = "stake_xsk"
+pub const STAKE_XVK: str = "stake_xvk"
+pub const STAKE_SHARED_SK: str = "stake_shared_sk"
+pub const STAKE_SHARED_VK: str = "stake_shared_vk"
+pub const STAKE_SHARED_XSK: str = "stake_shared_xsk"
+pub const STAKE_SHARED_XVK: str = "stake_shared_xvk"
+pub const VRF_SK: str = "vrf_sk"
+pub const VRF_VK: str = "vrf_vk"
+pub const ASSET: str = "asset"
+pub const POOL: str = "pool"
+pub const SCRIPT: str = "script"
+pub const ADDR_VKH: str = "addr_vkh"
+pub const ADDR_SHARED_VKH: str = "addr_shared_vkh"
+pub const POLICY_VKH: str = "policy_vkh"
+pub const STAKE_VKH: str = "stake_vkh"
+pub const STAKE_SHARED_VKH: str = "stake_shared_vkh"
+pub const REQ_SIGNER_VKH: str = "req_signer_vkh"
+pub const VRF_VKH: str = "vrf_vkh"
+pub const DATUM: str = "datum"
+pub const SCRIPT_DATA: str = "script_data"
+pub const DREP_VKH: str = "drep_vkh"
+pub const CC_COLD_VKH: str = "cc_cold_vkh"
+pub const CC_HOT_VKH: str = "cc_hot_vkh"
+pub const ADDR: str = "addr"
+pub const ADDR_TEST: str = "addr_test"
+pub const STAKE: str = "stake"
+pub const STAKE_TEST: str = "stake_test"
+pub const DREP: str = "drep"
+pub const CC_COLD: str = "cc_cold"
+pub const CC_HOT: str = "cc_hot"
+pub const GOV_ACTION: str = "gov_action"
+pub const DREP_SCRIPT: str = "drep_script"
+pub const CC_COLD_SCRIPT: str = "cc_cold_script"
+pub const CC_HOT_SCRIPT: str = "cc_hot_script"
+
+/// Every prefix above, in CIP-5 order.
+pub fn all() -> Vec<str> {
+    [
+        ACCT_SK.clone(),
+        ACCT_VK.clone(),
+        ACCT_XSK.clone(),
+        ACCT_XVK.clone(),
+        ACCT_SHARED_SK.clone(),
+        ACCT_SHARED_VK.clone(),
+        ACCT_SHARED_XSK.clone(),
+        ACCT_SHARED_XVK.clone(),
+        ADDR_SK.clone(),
+        ADDR_VK.clone(),
+        ADDR_XSK.clone(),
+        ADDR_XVK.clone(),
+        ADDR_SHARED_SK.clone(),
+        ADDR_SHARED_VK.clone(),
+        ADDR_SHARED_XSK.clone(),
+        ADDR_SHARED_XVK.clone(),
+        CC_COLD_SK.clone(),
+        CC_COLD_VK.clone(),
+        CC_COLD_XSK.clone(),
+        CC_COLD_XVK.clone(),
+        CC_HOT_SK.clone(),
+        CC_HOT_VK.clone(),
+        CC_HOT_XSK.clone(),
+        CC_HOT_XVK.clone(),
+        CVOTE_SK.clone(),
+        CVOTE_VK.clone(),
+        DREP_SK.clone(),
+        DREP_VK.clone(),
+        DREP_XSK.clone(),
+        DREP_XVK.clone(),
+        GEN_SK.clone(),
+        GEN_VK.clone(),
+        GEN_DELEG_SK.clone(),
+        GEN_DELEG_VK.clone(),
+        GEN_UTXO_SK.clone(),
+        GEN_UTXO_VK.clone(),
+        KES_SK.clone(),
+        KES_VK.clone(),
+        POLICY_SK.clone(),
+        POLICY_VK.clone(),
+        POOL_SK.clone(),
+        POOL_VK.clone(),
+        POOL_XSK.clone(),
+        POOL_XVK.clone(),
+        ROOT_SK.clone(),
+        ROOT_VK.clone(),
+        ROOT_XSK.clone(),
+        ROOT_XVK.clone(),
+        ROOT_SHARED_SK.clone(),
+        ROOT_SHARED_VK.clone(),
+        ROOT_SHARED_XSK.clone(),
+        ROOT_SHARED_XVK.clone(),
+        STAKE_SK.clone(),
+        STAKE_VK.clone(),
+        STAKE_XSK.clone(),
+        STAKE_XVK.clone(),
+        STAKE_SHARED_SK.clone(),
+        STAKE_SHARED_VK.clone(),
+        STAKE_SHARED_XSK.clone(),
+        STAKE_SHARED_XVK.clone(),
+        VRF_SK.clone(),
+        VRF_VK.clone(),
+        ASSET.clone(),
+        POOL.clone(),
+        SCRIPT.clone(),
+        ADDR_VKH.clone(),
+        ADDR_SHARED_VKH.clone(),
+        POLICY_VKH.clone(),
+        STAKE_VKH.clone(),
+        STAKE_SHARED_VKH.clone(),
+        REQ_SIGNER_VKH.clone(),
+        VRF_VKH.clone(),
+        DATUM.clone(),
+        SCRIPT_DATA.clone(),
+        DREP_VKH.clone(),
+        CC_COLD_VKH.clone(),
+        CC_HOT_VKH.clone(),
+        ADDR.clone(),
+        ADDR_TEST.clone(),
+        STAKE.clone(),
+        STAKE_TEST.clone(),
+        DREP.clone(),
+        CC_COLD.clone(),
+        CC_HOT.clone(),
+        GOV_ACTION.clone(),
+        DREP_SCRIPT.clone(),
+        CC_COLD_SCRIPT.clone(),
+        CC_HOT_SCRIPT.clone(),
+    ]
+}

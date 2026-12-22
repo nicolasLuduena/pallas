@@ -1,0 +1,15 @@
+[package]
+name = "oracle-bech32"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Cargo refuses the pallas-bech32 manifest, so main.rs includes its cip14.rs by path, with the
+# dependencies that manifest names. This `bech32` is the 0.9 it asks for; pallas-addresses uses 0.11.
+bech32 = "0.9.1"
+bech32_011 = { package = "bech32", version = "=0.11.1" }
+blake2 = "0.10.4"
+hex = "0.4.3"

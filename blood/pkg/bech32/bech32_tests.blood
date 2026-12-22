@@ -1,0 +1,225 @@
+namespace pallas.bech32
+
+// Vectors: https://github.com/bitcoin/bips, bip-0173.mediawiki and bip-0350.mediawiki.
+
+priv fn lowercase(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn assert_valid(text: str, variant: Variant) fails { Error } {
+    let w = decode_words(text, BIP173_MAX_LEN)?
+    assert w.variant == variant
+    assert encode_words(w.hrp, w.words, variant)? == lowercase(text)
+}
+
+/// The error for `text` read as `variant`; `.None` when it is valid.
+priv fn refusal(text: str, variant: Variant) -> Option<Error> {
+    let w = decode_words(text, BIP173_MAX_LEN) catch { e => return .Some(move e) }
+    if w.variant == variant { .None } else { .Some(.InvalidChecksum) }
+}
+
+test "BIP-173 valid strings" {
+    let vectors: Vec<str> = [
+        "A12UEL5L",
+        "a12uel5l",
+        "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs",
+        "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw",
+        "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j",
+        "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w",
+        "?1ezyfcl",
+    ]
+    for v in vectors {
+        assert_valid(v, .Bech32)?
+        assert refusal(v, .Bech32m) == .Some(.InvalidChecksum)
+    }
+}
+
+test "BIP-350 valid strings" {
+    let vectors: Vec<str> = [
+        "A1LQFN3A",
+        "a1lqfn3a",
+        "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6",
+        "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx",
+        "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8",
+        "split1checkupstagehandshakeupstreamerranterredcaperredlc445v",
+        "?1v759aa",
+    ]
+    for v in vectors {
+        assert_valid(v, .Bech32m)?
+        assert refusal(v, .Bech32) == .Some(.InvalidChecksum)
+    }
+}
+
+test "BIP-173 invalid strings" {
+    assert refusal("\u{20}1nwldj5", .Bech32) == .Some(.InvalidHrp)
+    assert refusal("\u{7f}1axkwrx", .Bech32) == .Some(.InvalidHrp)
+    assert refusal("\u{80}1eym55h", .Bech32) == .Some(.InvalidHrp)
+    assert refusal("an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx", .Bech32) == .Some(.TooLong(91))
+    assert refusal("pzry9x0s0muk", .Bech32) == .Some(.MissingSeparator)
+    assert refusal("1pzry9x0s0muk", .Bech32) == .Some(.InvalidHrp)
+    assert refusal("x1b4n0q5v", .Bech32) == .Some(.InvalidChar('b'))
+    assert refusal("li1dgmt3", .Bech32) == .Some(.ChecksumTooShort)
+    assert refusal("de1lg7wt\u{ff}", .Bech32) == .Some(.InvalidChar(0xc3))
+    assert refusal("A1G7SGD8", .Bech32) == .Some(.InvalidChecksum)
+    assert refusal("10a06t8", .Bech32) == .Some(.InvalidHrp)
+    assert refusal("1qzzfhee", .Bech32) == .Some(.InvalidHrp)
+}
+
+test "BIP-350 invalid strings" {
+    assert refusal("\u{20}1xj0phk", .Bech32m) == .Some(.InvalidHrp)
+    assert refusal("\u{7f}1g6xzxy", .Bech32m) == .Some(.InvalidHrp)
+    assert refusal("\u{80}1vctc34", .Bech32m) == .Some(.InvalidHrp)
+    assert refusal("an84characterslonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11d6pts4", .Bech32m) == .Some(.TooLong(91))
+    assert refusal("qyrz8wqd2c9m", .Bech32m) == .Some(.MissingSeparator)
+    assert refusal("1qyrz8wqd2c9m", .Bech32m) == .Some(.InvalidHrp)
+    assert refusal("y1b0jsk6g", .Bech32m) == .Some(.InvalidChar('b'))
+    assert refusal("lt1igcx5c0", .Bech32m) == .Some(.InvalidChar('i'))
+    assert refusal("in1muywd", .Bech32m) == .Some(.ChecksumTooShort)
+    assert refusal("mm1crxm3i", .Bech32m) == .Some(.InvalidChar('i'))
+    assert refusal("au1s5cgom", .Bech32m) == .Some(.InvalidChar('o'))
+    assert refusal("M1VUXWEZ", .Bech32m) == .Some(.InvalidChecksum)
+    assert refusal("16plkw9", .Bech32m) == .Some(.InvalidHrp)
+    assert refusal("1p2gdwpf", .Bech32m) == .Some(.InvalidHrp)
+}
+
+/// The scriptPubKey of a segwit address, `.None` when a BIP refuses it. Test-only: Cardano has no
+/// segwit, but the BIPs' longest vector lists are segwit addresses.
+priv fn segwit_script(text: str, bip350: bool) -> Option<str> {
+    let w = decode_words(text, BIP173_MAX_LEN) catch { _ => return .None }
+    if w.hrp != "bc" && w.hrp != "tb" || w.words.is_empty() { return .None }
+    let version = w.words[0]
+    let expected: Variant = if bip350 && version != 0 { .Bech32m } else { .Bech32 }
+    if version > 16 || w.variant != expected { return .None }
+    let program = from_words(w.words.view_of()[1..]) catch { _ => return .None }
+    let n = program.len()
+    if n < 2 || n > 40 || version == 0 && n != 20 && n != 32 { return .None }
+    let script = std.bytes.Bytes.new()
+    script.push_byte(if version == 0 { 0 } else { 0x50 + version })
+    script.push_byte(n.to_u8())
+    script.push_bytes(program)
+    .Some(std.enc.hex_str(script))
+}
+
+test "BIP-173 valid segwit addresses" {
+    assert segwit_script("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", false) == .Some("0014751e76e8199196d454941c45d1b3a323f1433bd6")
+    assert segwit_script("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7", false) == .Some("00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262")
+    assert segwit_script("bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k7grplx", false) == .Some("5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6")
+    assert segwit_script("BC1SW50QA3JX3S", false) == .Some("6002751e")
+    assert segwit_script("bc1zw508d6qejxtdg4y5r3zarvaryvg6kdaj", false) == .Some("5210751e76e8199196d454941c45d1b3a323")
+    assert segwit_script("tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy", false) == .Some("0020000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")
+}
+
+test "BIP-173 invalid segwit addresses" {
+    // Invalid human-readable part
+    assert segwit_script("tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty", false).is_none()
+    // Invalid checksum
+    assert segwit_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5", false).is_none()
+    // Invalid witness version
+    assert segwit_script("BC13W508D6QEJXTDG4Y5R3ZARVARY0C5XW7KN40WF2", false).is_none()
+    // Invalid program length
+    assert segwit_script("bc1rw5uspcuh", false).is_none()
+    // Invalid program length
+    assert segwit_script("bc10w508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kw5rljs90", false).is_none()
+    // Invalid program length for witness version 0 (per BIP141)
+    assert segwit_script("BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", false).is_none()
+    // Mixed case
+    assert segwit_script("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sL5k7", false).is_none()
+    // zero padding of more than 4 bits
+    assert segwit_script("bc1zw508d6qejxtdg4y5r3zarvaryvqyzf3du", false).is_none()
+    // Non-zero padding in 8-to-5 conversion
+    assert segwit_script("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3pjxtptv", false).is_none()
+    // Empty data section
+    assert segwit_script("bc1gmk9yu", false).is_none()
+}
+
+test "BIP-350 valid segwit addresses" {
+    assert segwit_script("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4", true) == .Some("0014751e76e8199196d454941c45d1b3a323f1433bd6")
+    assert segwit_script("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7", true) == .Some("00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262")
+    assert segwit_script("bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y", true) == .Some("5128751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6")
+    assert segwit_script("BC1SW50QGDZ25J", true) == .Some("6002751e")
+    assert segwit_script("bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs", true) == .Some("5210751e76e8199196d454941c45d1b3a323")
+    assert segwit_script("tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy", true) == .Some("0020000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")
+    assert segwit_script("tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c", true) == .Some("5120000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")
+    assert segwit_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", true) == .Some("512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+}
+
+test "BIP-350 invalid segwit addresses" {
+    // Invalid human-readable part
+    assert segwit_script("tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut", true).is_none()
+    // Invalid checksum (Bech32 instead of Bech32m)
+    assert segwit_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd", true).is_none()
+    // Invalid checksum (Bech32 instead of Bech32m)
+    assert segwit_script("tb1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqglt7rf", true).is_none()
+    // Invalid checksum (Bech32 instead of Bech32m)
+    assert segwit_script("BC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ54WELL", true).is_none()
+    // Invalid checksum (Bech32m instead of Bech32)
+    assert segwit_script("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh", true).is_none()
+    // Invalid checksum (Bech32m instead of Bech32)
+    assert segwit_script("tb1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq24jc47", true).is_none()
+    // Invalid character in checksum
+    assert segwit_script("bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jow4", true).is_none()
+    // Invalid witness version
+    assert segwit_script("BC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ7ZWS8R", true).is_none()
+    // Invalid program length (1 byte)
+    assert segwit_script("bc1pw5dgrnzv", true).is_none()
+    // Invalid program length (41 bytes)
+    assert segwit_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx0muaewav253zgeav", true).is_none()
+    // Invalid program length for witness version 0 (per BIP141)
+    assert segwit_script("BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", true).is_none()
+    // Mixed case
+    assert segwit_script("tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Zagq", true).is_none()
+    // zero padding of more than 4 bits
+    assert segwit_script("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07qwwzcrf", true).is_none()
+    // Non-zero padding in 8-to-5 conversion
+    assert segwit_script("tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpggkg4j", true).is_none()
+    // Empty data section
+    assert segwit_script("bc1gmk9yu", true).is_none()
+}
+
+test "padding refusals name the padding" {
+    let w = decode_words("bc1zw508d6qejxtdg4y5r3zarvaryvqyzf3du", BIP173_MAX_LEN)?
+    assert (try from_words(w.words.view_of()[1..])).err() == .Some(.InvalidPadding)
+    assert (try from_words(b"\x00\x01")).err() == .Some(.InvalidPadding)
+    assert (try from_words(b"\x00")).err() == .Some(.InvalidPadding)
+    assert from_words(b"\x00\x00")? == b"\x00"
+    assert (try from_words(b"\x20\x00")).err() == .Some(.InvalidWord(32))
+}
+
+test "strings past 90 characters round-trip" {
+    let data: Vec<u8> = []
+    for i in 0u64..608 {
+        data.push((i & 0xff).to_u8())
+        let d = decode(encode("kes_sk", data, .Bech32)?)?
+        assert d.hrp == "kes_sk" && d.data == data && d.variant == .Bech32
+    }
+    let long = encode("kes_sk", data, .Bech32)?
+    assert (try decode_limited(long, BIP173_MAX_LEN)).err() == .Some(.TooLong(long.len()))
+}
+
+test "encoding refuses bad parts" {
+    assert (try encode("", b"a", .Bech32)).err() == .Some(.InvalidHrp)
+    assert (try encode("Ab", b"a", .Bech32)).err() == .Some(.MixedCase)
+    assert (try encode_words("a", b"\x20", .Bech32)).err() == .Some(.InvalidWord(32))
+    assert encode_words("A", b"", .Bech32)? == "a12uel5l"
+}
+
+test "truncating a string at any byte is refused" {
+    let whole = "addr1vx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzers66hrl8"
+    assert (try decode(whole)).is_ok()
+    for n in 0..whole.len() {
+        assert (try decode(whole[0..n])).is_err()
+    }
+}
+
+test "every single-character change is refused" {
+    let whole = std.bytes.of_str("addr1vx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzers66hrl8")
+    for at in 0..whole.len() {
+        for step in 1u8..32 {
+            let bent = std.slice.to_vec(whole)
+            bent[at] = bent[at] ^ step
+            assert (try decode(std.text.from_utf8_lossy(bent))).is_err()
+        }
+    }
+}

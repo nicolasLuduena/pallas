@@ -1,0 +1,17 @@
+namespace pallas.bech32.cip14
+
+test "CIP-14 vectors" {
+    let p1 = "7eae28af2208be856f7a119668ae52a49b73725e326dc16579dcc373"
+    let p2 = "7eae28af2208be856f7a119668ae52a49b73725e326dc16579dcc37e"
+    let p3 = "1e349c9bdea19fd6c147626a5260bc44b71635f398b67c59881df209"
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert AssetFingerprint.from_parts(p1, "")?.finger_print()? == "asset1rjklcrnsdzqp65wjgrg55sy9723kw09mlgvlc3"
+    assert AssetFingerprint.from_parts(p2, "")?.finger_print()? == "asset1nl0puwxmhas8fawxp8nx4e2q3wekg969n2auw3"
+    assert AssetFingerprint.from_parts(p3, "")?.finger_print()? == "asset1uyuxku60yqe57nusqzjx38aan3f2wq6s93f6ea"
+    assert AssetFingerprint.from_parts(p1, "504154415445")?.finger_print()? == "asset13n25uv0yaf5kus35fm2k86cqy60z58d9xmde92"
+    assert AssetFingerprint.from_parts(p3, "504154415445")?.finger_print()? == "asset1hv4p5tv2a837mzqrst04d0dcptdjmluqvdx9k3"
+    assert AssetFingerprint.from_parts(p3, p1)?.finger_print()? == "asset1aqrdypg669jgazruv5ah07nuyqe0wxjhe2el6f"
+    assert AssetFingerprint.from_parts(p1, p3)?.finger_print()? == "asset17jd78wukhtrnmjh3fngzasxm8rck0l2r4hhyyt"
+    assert AssetFingerprint.from_parts(p1, zeros)?.finger_print()? == "asset1pkpwyknlvul7az0xx8czhl60pyel45rpje4z8w"
+    assert (try AssetFingerprint.from_parts("zz", "")).is_err()
+}

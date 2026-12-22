@@ -1,0 +1,14 @@
+namespace pallas.bech32.cip5
+
+test "prefixes match the CIP-5 tables" {
+    provide { std.sys.Host } {
+        let listed = std.sys.Fs.read_text("pkg/bech32/vectors/cip5_prefixes.txt")?
+        assert all() == listed.trim().lines()
+    }
+}
+
+test "Pallas prefix tests" {
+    assert ASSET == "asset"
+    assert ACCT_SHARED_SK == "acct_shared_sk"
+    assert ADDR == "addr"
+}

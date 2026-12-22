@@ -1,0 +1,51 @@
+namespace pallas.bech32
+
+// Vectors from Rust Pallas and its bech32 crate; see oracle/bech32.
+
+priv fn answer(text: str) -> str {
+    let d = decode(text) catch { _ => return "err" }
+    "${d.hrp}:${std.enc.hex_str(d.data)}"
+}
+
+test "decode agrees with the bech32 crate, accepting and refusing" {
+    provide { std.sys.Host } {
+        let accepted: u64 = 0
+        let refused: u64 = 0
+        let by_padding: u64 = 0
+        let by_length: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/bech32/vectors/bech32_diff.tsv")?.lines() {
+            let col = line.split("\t")
+            assert col.len() == 3
+            if col[2] == "padding" {
+                by_padding += 1
+                assert (try decode(col[0])).err() == .Some(.InvalidPadding)
+                continue
+            }
+            if col[2] == "length" { by_length += 1 }
+            assert answer(col[0]) == col[1]
+            if col[1] == "err" { refused += 1 } else { accepted += 1 }
+        }
+        assert accepted > 500 && refused > 500 && by_padding > 100 && by_length > 5
+    }
+}
+
+test "accepted strings encode back to themselves" {
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text("pkg/bech32/vectors/bech32_diff.tsv")?.lines() {
+            let col = line.split("\t")
+            let d = decode(col[0]) catch { _ => continue }
+            assert encode(d.hrp, d.data, d.variant)? == lowercase(col[0])
+        }
+    }
+}
+
+test "asset fingerprints agree with Pallas" {
+    provide { std.sys.Host } {
+        let rows = std.sys.Fs.read_text("pkg/bech32/vectors/cip14_diff.tsv")?.lines()
+        assert rows.len() == 100
+        for line in rows {
+            let col = line.split("\t")
+            assert pallas.bech32.cip14.AssetFingerprint.from_parts(col[0], col[1])?.finger_print()? == col[2]
+        }
+    }
+}
