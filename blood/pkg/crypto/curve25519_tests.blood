@@ -1,0 +1,102 @@
+namespace pallas.crypto.curve25519
+
+priv fn hex32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0; 32]
+    if s.len() != 64 { fail std.Malformed { at: s.len() } }
+    let _ = std.enc.hex_decode(s, mut out)?
+    out
+}
+
+/// All 256 bits as they are, so that limbs above p are exercised too.
+priv fn raw_fe(s: str) -> Fe fails { std.Malformed } { Fe { l: load4(hex32(s)?) } }
+
+priv fn scalar_at(s: str) -> Scalar fails { std.Malformed, NotFound } {
+    let .Some(k) = Scalar.from_canonical(hex32(s)?) else { fail NotFound {} }
+    k
+}
+
+priv fn point_at(s: str) -> Point fails { std.Malformed, NotFound } {
+    let .Some(p) = Point.decompress(hex32(s)?) else { fail NotFound {} }
+    p
+}
+
+priv fn hex_of(b: [u8; 32]) -> str { std.enc.hex_str(b) }
+
+/// Whether our arithmetic gives what the vector line says.
+priv fn line_holds(f: Vec<str>) -> bool fails { std.Malformed, NotFound } {
+    let op: view str = f[0]
+    if op == "fe" {
+        let a = raw_fe(f[1])?
+        let b = raw_fe(f[2])?
+        return hex_of(a.add(b).to_bytes()) == f[3] && hex_of(a.sub(b).to_bytes()) == f[4] && hex_of(a.mul(b).to_bytes()) == f[5]
+    }
+    if op == "fe1" {
+        let a = raw_fe(f[1])?
+        return hex_of(a.sq().to_bytes()) == f[2] && hex_of(a.invert().to_bytes()) == f[3]
+            && hex_of(a.neg().to_bytes()) == f[4] && std.text.show(a.is_negative()) == f[5]
+            && (a.is_zero() == 1) == (a.neg().eq(a) == 1)
+    }
+    if op == "sqrt" {
+        let u = raw_fe(f[1])?
+        let v = raw_fe(f[2])?
+        let (ok, r) = Fe.sqrt_ratio(u, v)
+        return std.text.show(ok) == f[3] && (ok == 0 || r.sq().mul(v).eq(u) == 1)
+    }
+    if op == "wide" {
+        let x: [u8; 64] = [0; 64]
+        let _ = std.enc.hex_decode(f[1], mut x)?
+        return hex_of(Scalar.from_wide(x).to_bytes()) == f[2]
+    }
+    if op == "muladd" {
+        let a = scalar_at(f[1])?
+        return hex_of(a.mul_add(scalar_at(f[2])?, scalar_at(f[3])?).to_bytes()) == f[4] && hex_of(a.neg().to_bytes()) == f[5]
+    }
+    if op == "canon" { return Scalar.from_canonical(hex32(f[1])?).is_some() == (f[2] == "1") }
+    if op == "add" {
+        let p = point_at(f[1])?
+        let q = point_at(f[2])?
+        let sum = p.add(q)
+        return hex_of(sum.compress()) == f[3] && hex_of(p.sub(q).compress()) == f[4]
+            && sum.sub(q).eq(p) == 1 && (p.eq(q) == 1) == (f[1] == f[2]) && p.double().eq(p.add(p)) == 1
+    }
+    if op == "small" { return point_at(f[1])?.is_small_order() == (f[2] == "1") }
+    if op == "mul" {
+        let k = hex32(f[1])?
+        return hex_of(point_at(f[2])?.mul(k).compress()) == f[3]
+    }
+    if op == "dbl" {
+        return hex_of(double_base_mul_vartime(scalar_at(f[1])?, point_at(f[2])?, scalar_at(f[3])?).compress()) == f[4]
+    }
+    if op == "dec" {
+        let b = hex32(f[1])?
+        let got = match Point.decompress(b) {
+            .None => "-"
+            .Some(p) => hex_of(p.compress())
+        }
+        return got == f[2] && is_canonical_y(b) == (f[3] == "1")
+    }
+    false
+}
+
+test "field, scalar and point arithmetic agrees with big integers" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/crypto/vectors/curve25519.txt")?.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            if !line_holds(line.split(" "))? { wrong.push(line.clone()) }
+            seen += 1
+        }
+        assert wrong == []
+        assert seen > 1300
+    }
+}
+
+test "wiping clears scalars and points" {
+    let s = Scalar.reduce([7; 32])
+    s.wipe()
+    assert s.to_bytes() == [0; 32]
+    let p = BASE
+    p.wipe()
+    assert p.x.l == [0, 0, 0, 0] && p.y.l == [0, 0, 0, 0] && p.z.l == [0, 0, 0, 0] && p.t.l == [0, 0, 0, 0]
+}

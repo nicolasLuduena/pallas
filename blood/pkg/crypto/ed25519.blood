@@ -1,0 +1,267 @@
+/// Ed25519 keys and signatures, with the two verification rules Cardano nodes apply.
+///
+/// Secret keys are linear: the compiler makes every path end in `wipe`, where Pallas scrubs on
+/// drop. Signing is constant time in the key (see `pallas.crypto.curve25519`); verification handles
+/// public data and is not. Unaudited.
+namespace pallas.crypto.ed25519
+
+/// A key or signature of the wrong length.
+@derive(Copy, Eq, Show)
+pub struct InvalidSize {
+    pub expected: u64
+    pub actual: u64
+}
+
+/// The first half of an extended secret key is not a clamped scalar.
+@derive(Copy, Eq, Show)
+pub struct InvalidBitTweaks {}
+
+// --- Public keys ---
+
+/// 32 bytes standing for a public key. They need not be a curve point: verification finds out.
+@derive(Copy, Eq, Hash)
+pub struct PublicKey {
+    pub bytes: [u8; 32]
+}
+
+pub fn PublicKey.new(bytes: [u8; 32]) -> PublicKey { PublicKey { bytes } }
+
+pub fn PublicKey.from_slice(data: [u8]) -> PublicKey fails { InvalidSize } {
+    if data.len() != 32 { fail InvalidSize { expected: 32, actual: data.len() } }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32 { bytes[i] = data[i] }
+    PublicKey { bytes }
+}
+
+/// Parses exactly 64 hex digits of either case.
+pub fn PublicKey.from_hex(s: str) -> PublicKey fails { std.Malformed } {
+    if s.len() != 64 { fail std.Malformed { at: std.num.min(s.len(), 64) } }
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(s, mut bytes)?
+    PublicKey { bytes }
+}
+
+pub fn PublicKey.to_hex(k: PublicKey) -> str { std.enc.hex_str(k.bytes) }
+
+impl std.Show for PublicKey {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) }
+}
+
+/// Whether the ledger accepts `sig` over `message`: the rule for every witness since Shelley, for
+/// operational certificates and for the Plutus builtin. It is Pallas' `verify_strict`.
+///
+/// This is libsodium 1.0.18's `crypto_sign_ed25519_verify_detached`: S below L, no small-order R or
+/// key, a canonical key encoding, and the cofactorless equation compared by encoding, which also
+/// rules out a non-canonical R. A key with a small-order component is accepted.
+pub fn PublicKey.verify(k: PublicKey, message: [u8], sig: Signature) -> bool {
+    let (r, _) = sig.halves()
+    if is_small_order_encoding(r) || is_small_order_encoding(k.bytes) { return false }
+    if !pallas.crypto.curve25519.is_canonical_y(k.bytes) { return false }
+    k.verify_byron(message, sig)
+}
+
+/// Whether the Byron ledger accepts `sig` over `message`: the ed25519-donna rule in crypton, behind
+/// `Cardano.Crypto.Wallet.verify`. Unlike `verify` it takes small-order points and non-canonical
+/// key encodings, so use it for Byron witnesses only. It is close to Pallas' permissive `verify`.
+pub fn PublicKey.verify_byron(k: PublicKey, message: [u8], sig: Signature) -> bool {
+    let (r, s) = sig.halves()
+    let .Some(s) = pallas.crypto.curve25519.Scalar.from_canonical(s) else { return false }
+    let .Some(a) = pallas.crypto.curve25519.Point.decompress(k.bytes) else { return false }
+    let h = challenge(r, k.bytes, message)
+    // R = sB - hA
+    pallas.crypto.curve25519.double_base_mul_vartime(h, a.neg(), s).compress() == r
+}
+
+/// Whether the y coordinate, taken mod p and whatever the sign, belongs to one of the eight points
+/// of small order. Same set as libsodium's `ge25519_has_small_order` blacklist.
+priv fn is_small_order_encoding(b: [u8; 32]) -> bool {
+    let y = pallas.crypto.curve25519.Fe.from_bytes(b).to_bytes()
+    for bad in SMALL_ORDER_Y { if y == bad { return true } }
+    false
+}
+
+/// 0 (order 4), 1 (order 1), -1 (order 2) and the two of order 8.
+priv const SMALL_ORDER_Y: [[u8; 32]; 5] = [
+    [0; 32],
+    b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    b"\xec\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f",
+    b"\x26\xe8\x95\x8f\xc2\xb2\x27\xb0\x45\xc3\xf4\x89\xf2\xef\x98\xf0\xd5\xdf\xac\x05\xd3\xc6\x33\x39\xb1\x38\x02\x88\x6d\x53\xfc\x05",
+    b"\xc7\x17\x6a\x70\x3d\x4d\xd8\x4f\xba\x3c\x0b\x76\x0d\x10\x67\x0f\x2a\x20\x53\xfa\x2c\x39\xcc\xc6\x4e\xc7\xfd\x77\x92\xac\x03\x7a",
+]
+
+/// SHA-512(R || A || message) mod L.
+priv fn challenge(r: [u8; 32], key: [u8; 32], message: [u8]) -> pallas.crypto.curve25519.Scalar {
+    let h = std.crypto.Sha512.new()
+    h.update(r)
+    h.update(key)
+    h.update(message)
+    pallas.crypto.curve25519.Scalar.from_wide(h.finish())
+}
+
+// --- Signatures ---
+
+/// R then S, 32 bytes each. Not known to be valid until verified.
+@derive(Copy, Eq, Hash)
+pub struct Signature {
+    pub bytes: [u8; 64]
+}
+
+pub fn Signature.new(bytes: [u8; 64]) -> Signature { Signature { bytes } }
+
+pub fn Signature.from_slice(data: [u8]) -> Signature fails { InvalidSize } {
+    if data.len() != 64 { fail InvalidSize { expected: 64, actual: data.len() } }
+    let bytes: [u8; 64] = [0; 64]
+    for i in 0..64 { bytes[i] = data[i] }
+    Signature { bytes }
+}
+
+/// Parses exactly 128 hex digits of either case.
+pub fn Signature.from_hex(s: str) -> Signature fails { std.Malformed } {
+    if s.len() != 128 { fail std.Malformed { at: std.num.min(s.len(), 128) } }
+    let bytes: [u8; 64] = [0; 64]
+    let _ = std.enc.hex_decode(s, mut bytes)?
+    Signature { bytes }
+}
+
+pub fn Signature.to_hex(s: Signature) -> str { std.enc.hex_str(s.bytes) }
+
+impl std.Show for Signature {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 64) }
+}
+
+priv fn Signature.halves(s: Signature) -> ([u8; 32], [u8; 32]) {
+    let r: [u8; 32] = [0; 32]
+    let t: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        r[i] = s.bytes[i]
+        t[i] = s.bytes[i + 32]
+    }
+    (r, t)
+}
+
+// --- Secret keys ---
+
+/// A 32-byte Ed25519 seed. End its life with `wipe`; showing it prints no key material.
+pub linear struct SecretKey {
+    priv seed: std.crypto.Secret<[u8; 32]>
+}
+
+/// A fresh key from the operating system's entropy.
+pub fn SecretKey.generate() -> SecretKey needs { std.sys.Random } fails { std.os.Errno } {
+    SecretKey { seed: std.crypto.Secret.ed25519_keygen()? }
+}
+
+/// Moves `bytes` into the key, leaving zeros behind.
+pub fn SecretKey.from_bytes(mut bytes: [u8; 32]) -> SecretKey {
+    SecretKey { seed: std.crypto.Secret.from_mut(mut bytes) }
+}
+
+pub fn SecretKey.public_key(k: SecretKey) -> PublicKey { PublicKey { bytes: k.seed.ed25519_public() } }
+
+pub fn SecretKey.sign(k: SecretKey, message: [u8]) -> Signature {
+    Signature { bytes: k.seed.ed25519_sign_bytes(message) }
+}
+
+/// The raw key, for storing it encrypted. Pallas' `leak_into_bytes`: do not let it leak.
+pub fn SecretKey.expose_bytes(k: SecretKey) -> [u8] from { k } { k.seed.expose_bytes() }
+
+pub fn SecretKey.wipe(move k: SecretKey) {
+    let SecretKey { seed } = k
+    seed.wipe()
+}
+
+impl std.Show for SecretKey {
+    fn show(x: Self, mut s: str) { s.push("SecretKey(..)") }
+}
+
+/// A 64-byte extended key: a clamped little-endian scalar, then the nonce prefix. This is the form
+/// HD derivation works on, see `pallas.crypto.bip32`.
+pub linear struct SecretKeyExtended {
+    priv key: std.crypto.Secret<[u8; 64]>
+}
+
+/// A fresh key from the operating system's entropy.
+pub fn SecretKeyExtended.generate() -> SecretKeyExtended needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(64)?
+    let bytes: [u8; 64] = [0; 64]
+    let n = raw.len()
+    if n == 64 { for i in 0..64 { bytes[i] = raw[i] } }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    if n != 64 { fail std.os.Errno { code: std.os.EIO } }
+    bytes[0] &= 0b1111_1000
+    bytes[31] &= 0b0011_1111
+    bytes[31] |= 0b0100_0000
+    SecretKeyExtended.from_bytes_unchecked(mut bytes)
+}
+
+/// Moves `bytes` into the key, leaving zeros behind. Fails, and leaves `bytes` alone, unless the low
+/// three bits of the scalar are clear and its top two bits are 01.
+pub fn SecretKeyExtended.from_bytes(mut bytes: [u8; 64]) -> SecretKeyExtended fails { InvalidBitTweaks } {
+    if bytes[0] & 0b0000_0111 != 0 || bytes[31] & 0b1100_0000 != 0b0100_0000 { fail InvalidBitTweaks {} }
+    SecretKeyExtended.from_bytes_unchecked(mut bytes)
+}
+
+/// `from_bytes` without the check. Signatures from an unclamped scalar verify, but a scalar that is
+/// not a multiple of 8, or is tiny, is unsafe in other protocols.
+pub fn SecretKeyExtended.from_bytes_unchecked(mut bytes: [u8; 64]) -> SecretKeyExtended {
+    SecretKeyExtended { key: std.crypto.Secret.from_mut(mut bytes) }
+}
+
+pub fn SecretKeyExtended.public_key(k: SecretKeyExtended) -> PublicKey { extended_public_key(k.key.expose_bytes()) }
+
+pub fn SecretKeyExtended.sign(k: SecretKeyExtended, message: [u8]) -> Signature {
+    extended_sign(k.key.expose_bytes(), message)
+}
+
+/// The raw key, for storing it encrypted. Pallas' `leak_into_bytes`: do not let it leak.
+pub fn SecretKeyExtended.expose_bytes(k: SecretKeyExtended) -> [u8] from { k } { k.key.expose_bytes() }
+
+pub fn SecretKeyExtended.wipe(move k: SecretKeyExtended) {
+    let SecretKeyExtended { key } = k
+    key.wipe()
+}
+
+impl std.Show for SecretKeyExtended {
+    fn show(x: Self, mut s: str) { s.push("SecretKeyExtended(..)") }
+}
+
+/// scalar * B, where the scalar is the first 32 bytes of `key`.
+priv fn extended_public_key(key: [u8]) -> PublicKey requires key.len() >= 32 {
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = key[i] }
+    let p = pallas.crypto.curve25519.mul_base(a)
+    std.mem.volatile_zero(mut a)
+    let bytes = p.compress()
+    p.wipe()
+    PublicKey { bytes }
+}
+
+/// RFC 8032 signing from the point where the seed has been hashed: `key` is scalar || prefix.
+priv fn extended_sign(key: [u8], message: [u8]) -> Signature requires key.len() >= 64 {
+    let public = extended_public_key(key)
+    let h = std.crypto.Sha512.new()
+    h.update(key[32..64])
+    h.update(message)
+    let wide: [u8; 64] = [0; 64]
+    h.finish_into_wipe(mut wide)
+    let nonce = pallas.crypto.curve25519.Scalar.from_wide(wide)
+    std.mem.volatile_zero(mut wide)
+    let nonce_bytes = nonce.to_bytes()
+    let big_r = pallas.crypto.curve25519.mul_base(nonce_bytes)
+    std.mem.volatile_zero(mut nonce_bytes)
+    let r = big_r.compress()
+    big_r.wipe()
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = key[i] }
+    let secret = pallas.crypto.curve25519.Scalar.reduce(a)
+    std.mem.volatile_zero(mut a)
+    let s = challenge(r, public.bytes, message).mul_add(secret, nonce).to_bytes()
+    secret.wipe()
+    nonce.wipe()
+    let bytes: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        bytes[i] = r[i]
+        bytes[i + 32] = s[i]
+    }
+    Signature { bytes }
+}

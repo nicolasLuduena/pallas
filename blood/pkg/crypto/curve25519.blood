@@ -1,0 +1,597 @@
+/// Field, scalar and point arithmetic for edwards25519, the curve under Ed25519, BIP32-Ed25519 and
+/// the VRF. Internal to the package's algorithms: use `pallas.crypto` for keys and signatures.
+/// Unaudited.
+///
+/// `std.crypto` has the same arithmetic but keeps it private, hence this copy.
+///
+/// Constant time: every function runs the same instructions and touches the same addresses for all
+/// inputs of the same length, except those named `*_vartime` and `Point.decompress`, which are for
+/// public data. Carries go through the branch-free `carrying_add`/`borrowing_sub` intrinsics,
+/// choices through `std.crypto` masks (hidden from the optimizer by `black_box`), and table lookups
+/// read every entry. The one hardware assumption is a constant-time 64x64 multiplier.
+namespace pallas.crypto.curve25519
+
+// --- 64-bit limb helpers ---
+
+@inline(always)
+priv fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) { std.crypto.ct_add_carry_u64(a, b, carry) }
+
+@inline(always)
+priv fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) { std.u64.sub_borrow(a, b, borrow) }
+
+/// `acc + x * y + carry` as (low, high); the sum always fits 128 bits.
+@inline(always)
+@overflow(wrap)
+priv fn mac(acc: u64, x: u64, y: u64, carry: u64) -> (u64, u64) {
+    let p = x.mul_wide(y)
+    let (lo, c0) = adc(p.lo, acc, 0)
+    let (lo, c1) = adc(lo, carry, 0)
+    (lo, p.hi + c0 + c1)
+}
+
+/// `a` where `mask` is all ones, `b` where it is zero.
+@inline(always)
+priv fn pick4(mask: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [
+        std.crypto.ct_pick_u64(mask, a[0], b[0]),
+        std.crypto.ct_pick_u64(mask, a[1], b[1]),
+        std.crypto.ct_pick_u64(mask, a[2], b[2]),
+        std.crypto.ct_pick_u64(mask, a[3], b[3]),
+    ]
+}
+
+/// Subtracts `m` once if `a >= m`.
+@inline(always)
+priv fn sub_if_ge(a: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d0, b) = sbb(a[0], m[0], 0)
+    let (d1, b) = sbb(a[1], m[1], b)
+    let (d2, b) = sbb(a[2], m[2], b)
+    let (d3, b) = sbb(a[3], m[3], b)
+    pick4(std.crypto.ct_mask_u64(b), a, [d0, d1, d2, d3])
+}
+
+priv fn load4(b: [u8; 32]) -> [u64; 4] {
+    [std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8), std.bytes.load_u64_le(b, 16), std.bytes.load_u64_le(b, 24)]
+}
+
+priv fn store4(w: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut out, i * 8, w[i]) }
+    out
+}
+
+// --- The field of integers mod p = 2^255 - 19 ---
+
+/// A field element: four little-endian limbs holding any value below 2^256, not always reduced.
+/// Compare with `Fe.eq`, never limb by limb.
+@derive(Copy)
+pub struct Fe {
+    priv l: [u64; 4]
+}
+
+priv const P: [u64; 4] = [0xffffffffffffffed, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff]
+
+pub const FE_ZERO: Fe = Fe { l: [0, 0, 0, 0] }
+pub const FE_ONE: Fe = Fe { l: [1, 0, 0, 0] }
+/// The curve constant d = -121665/121666.
+pub const FE_D: Fe = Fe { l: [0x75eb4dca135978a3, 0x00700a4d4141d8ab, 0x8cc740797779e898, 0x52036cee2b6ffe73] }
+priv const FE_2D: Fe = Fe { l: [0xebd69b9426b2f159, 0x00e0149a8283b156, 0x198e80f2eef3d130, 0x2406d9dc56dffce7] }
+/// 2^((p-1)/4), a square root of -1.
+pub const FE_SQRT_M1: Fe = Fe { l: [0xc4ee1b274a0ea0b0, 0x2f431806ad2fe478, 0x2b4d00993dfbd7a7, 0x2b8324804fc1df0b] }
+
+/// Reads 255 bits, ignoring the top one. Values from p up are accepted and mean their residue.
+pub fn Fe.from_bytes(b: [u8; 32]) -> Fe {
+    let l = load4(b)
+    l[3] &= 0x7fffffffffffffff
+    Fe { l }
+}
+
+/// The canonical encoding, below p.
+pub fn Fe.to_bytes(a: Fe) -> [u8; 32] { store4(fe_canonical(a)) }
+
+/// Two subtractions suffice, since 2^256 - 1 = 2p + 37.
+@inline
+priv fn fe_canonical(a: Fe) -> [u64; 4] { sub_if_ge(sub_if_ge(a.l, P), P) }
+
+/// Folds a carry out of the top limb back in: 2^256 = 38 mod p.
+@inline(always)
+@overflow(wrap)
+priv fn fe_fold(l: [u64; 4], carry: u64) -> Fe {
+    let (r0, c) = adc(l[0], carry * 38, 0)
+    let (r1, c) = adc(l[1], 0, c)
+    let (r2, c) = adc(l[2], 0, c)
+    let (r3, c) = adc(l[3], 0, c)
+    // If this carries again, what is left is far below 2^64 - 38.
+    Fe { l: [r0 + c * 38, r1, r2, r3] }
+}
+
+@inline
+pub fn Fe.add(a: Fe, b: Fe) -> Fe {
+    let (r0, c) = adc(a.l[0], b.l[0], 0)
+    let (r1, c) = adc(a.l[1], b.l[1], c)
+    let (r2, c) = adc(a.l[2], b.l[2], c)
+    let (r3, c) = adc(a.l[3], b.l[3], c)
+    fe_fold([r0, r1, r2, r3], c)
+}
+
+@inline
+@overflow(wrap)
+pub fn Fe.sub(a: Fe, b: Fe) -> Fe {
+    let (r0, w) = sbb(a.l[0], b.l[0], 0)
+    let (r1, w) = sbb(a.l[1], b.l[1], w)
+    let (r2, w) = sbb(a.l[2], b.l[2], w)
+    let (r3, w) = sbb(a.l[3], b.l[3], w)
+    let (r0, w) = sbb(r0, w * 38, 0)
+    let (r1, w) = sbb(r1, 0, w)
+    let (r2, w) = sbb(r2, 0, w)
+    let (r3, w) = sbb(r3, 0, w)
+    Fe { l: [r0 - w * 38, r1, r2, r3] }
+}
+
+pub fn Fe.neg(a: Fe) -> Fe { FE_ZERO.sub(a) }
+
+@inline
+priv fn fe_reduce_wide(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64) -> Fe {
+    let (r0, c) = mac(r0, r4, 38, 0)
+    let (r1, c) = mac(r1, r5, 38, c)
+    let (r2, c) = mac(r2, r6, 38, c)
+    let (r3, c) = mac(r3, r7, 38, c)
+    fe_fold([r0, r1, r2, r3], c)
+}
+
+pub fn Fe.mul(a: Fe, b: Fe) -> Fe {
+    let (a0, a1, a2, a3) = (a.l[0], a.l[1], a.l[2], a.l[3])
+    let (b0, b1, b2, b3) = (b.l[0], b.l[1], b.l[2], b.l[3])
+    let (r0, c) = mac(0, a0, b0, 0)
+    let (r1, c) = mac(0, a0, b1, c)
+    let (r2, c) = mac(0, a0, b2, c)
+    let (r3, r4) = mac(0, a0, b3, c)
+    let (r1, c) = mac(r1, a1, b0, 0)
+    let (r2, c) = mac(r2, a1, b1, c)
+    let (r3, c) = mac(r3, a1, b2, c)
+    let (r4, r5) = mac(r4, a1, b3, c)
+    let (r2, c) = mac(r2, a2, b0, 0)
+    let (r3, c) = mac(r3, a2, b1, c)
+    let (r4, c) = mac(r4, a2, b2, c)
+    let (r5, r6) = mac(r5, a2, b3, c)
+    let (r3, c) = mac(r3, a3, b0, 0)
+    let (r4, c) = mac(r4, a3, b1, c)
+    let (r5, c) = mac(r5, a3, b2, c)
+    let (r6, r7) = mac(r6, a3, b3, c)
+    fe_reduce_wide(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+/// Ten products instead of sixteen: the off-diagonal ones are computed once and doubled.
+pub fn Fe.sq(a: Fe) -> Fe {
+    let (a0, a1, a2, a3) = (a.l[0], a.l[1], a.l[2], a.l[3])
+    let (r1, c) = mac(0, a0, a1, 0)
+    let (r2, c) = mac(0, a0, a2, c)
+    let (r3, r4) = mac(0, a0, a3, c)
+    let (r3, c) = mac(r3, a1, a2, 0)
+    let (r4, r5) = mac(r4, a1, a3, c)
+    let (r5, r6) = mac(r5, a2, a3, 0)
+    let (r1, c) = adc(r1, r1, 0)
+    let (r2, c) = adc(r2, r2, c)
+    let (r3, c) = adc(r3, r3, c)
+    let (r4, c) = adc(r4, r4, c)
+    let (r5, c) = adc(r5, r5, c)
+    let (r6, r7) = adc(r6, r6, c)
+    let d0 = a0.mul_wide(a0)
+    let d1 = a1.mul_wide(a1)
+    let d2 = a2.mul_wide(a2)
+    let d3 = a3.mul_wide(a3)
+    let (r1, c) = adc(r1, d0.hi, 0)
+    let (r2, c) = adc(r2, d1.lo, c)
+    let (r3, c) = adc(r3, d1.hi, c)
+    let (r4, c) = adc(r4, d2.lo, c)
+    let (r5, c) = adc(r5, d2.hi, c)
+    let (r6, c) = adc(r6, d3.lo, c)
+    let (r7, _) = adc(r7, d3.hi, c)
+    fe_reduce_wide(d0.lo, r1, r2, r3, r4, r5, r6, r7)
+}
+
+/// Squares `n` times.
+priv fn fe_sqn(a: Fe, n: u64) -> Fe {
+    let r = a
+    for _ in 0..n { r = r.sq() }
+    r
+}
+
+/// (z^(2^250 - 1), z^11), the shared start of inversion and square roots.
+priv fn fe_pow_chain(z: Fe) -> (Fe, Fe) {
+    let z2 = z.sq()
+    let z9 = fe_sqn(z2, 2).mul(z)
+    let z11 = z9.mul(z2)
+    let e5 = z11.sq().mul(z9)
+    let e10 = fe_sqn(e5, 5).mul(e5)
+    let e20 = fe_sqn(e10, 10).mul(e10)
+    let e40 = fe_sqn(e20, 20).mul(e20)
+    let e50 = fe_sqn(e40, 10).mul(e10)
+    let e100 = fe_sqn(e50, 50).mul(e50)
+    let e200 = fe_sqn(e100, 100).mul(e100)
+    (fe_sqn(e200, 50).mul(e50), z11)
+}
+
+/// 1/a, and 0 for 0.
+pub fn Fe.invert(a: Fe) -> Fe {
+    let (e250, z11) = fe_pow_chain(a)
+    fe_sqn(e250, 5).mul(z11)
+}
+
+/// a^((p-5)/8) = a^(2^252 - 3).
+pub fn Fe.pow22523(a: Fe) -> Fe {
+    let (e250, _) = fe_pow_chain(a)
+    fe_sqn(e250, 2).mul(a)
+}
+
+/// 1 when `a` is 0 mod p, else 0.
+pub fn Fe.is_zero(a: Fe) -> u64 {
+    let c = fe_canonical(a)
+    std.crypto.ct_is_zero_u64(c[0] | c[1] | c[2] | c[3])
+}
+
+/// 1 when `a` and `b` are the same field element, else 0.
+pub fn Fe.eq(a: Fe, b: Fe) -> u64 { a.sub(b).is_zero() }
+
+/// The low bit of the canonical value: the "sign" in RFC 8032.
+pub fn Fe.is_negative(a: Fe) -> u64 { fe_canonical(a)[0] & 1 }
+
+/// `a` when `bit` is 1, `b` when it is 0.
+pub fn Fe.select(bit: u64, a: Fe, b: Fe) -> Fe { Fe { l: pick4(std.crypto.ct_mask_u64(bit), a.l, b.l) } }
+
+/// (1, sqrt(u/v)) when u/v is a square, else (0, something). The root's sign is unspecified.
+pub fn Fe.sqrt_ratio(u: Fe, v: Fe) -> (u64, Fe) {
+    let v3 = v.sq().mul(v)
+    let v7 = v3.sq().mul(v)
+    let r = u.mul(v7).pow22523().mul(v3).mul(u)
+    let check = r.sq().mul(v)
+    let plain = check.eq(u)
+    let flipped = check.add(u).is_zero()
+    (plain | flipped, Fe.select(plain, r, r.mul(FE_SQRT_M1)))
+}
+
+// --- Integers mod the prime order L = 2^252 + 27742317777372353535851937790883648493 ---
+
+/// A scalar below L.
+@derive(Copy)
+pub struct Scalar {
+    priv l: [u64; 4]
+}
+
+priv const L: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000]
+/// floor(2^512 / L)
+priv const MU: [u64; 5] = [0xed9ce5a30a2c131b, 0x2106215d086329a7, 0xffffffffffffffeb, 0xffffffffffffffff, 0xf]
+
+/// Barrett reduction (Handbook of Applied Cryptography 14.42 with b = 2^64, k = 4), whose
+/// remainder needs at most two final subtractions.
+@overflow(wrap)
+priv fn scalar_reduce(x: [u64; 8]) -> Scalar {
+    let q2: [u64; 10] = [0; 10]
+    for i in 0..5 {
+        let c: u64 = 0
+        for j in 0..5 {
+            let (lo, hi) = mac(q2[i + j], x[i + 3], MU[j], c)
+            q2[i + j] = lo
+            c = hi
+        }
+        q2[i + 5] = c
+    }
+    // q3 = q2[5..10]; only the low five limbs of q3 * L matter.
+    let r2: [u64; 5] = [0; 5]
+    for i in 0..5 {
+        let c: u64 = 0
+        for j in 0..(5 - i) {
+            let m = if j < 4 { L[j] } else { 0 }
+            let (lo, hi) = mac(r2[i + j], q2[i + 5], m, c)
+            r2[i + j] = lo
+            c = hi
+        }
+    }
+    let w: u64 = 0
+    let r: [u64; 5] = [0; 5]
+    for i in 0..5 {
+        let (d, b) = sbb(x[i], r2[i], w)
+        r[i] = d
+        w = b
+    }
+    // r < 3L < 2^254, so the fifth limb is zero.
+    let out = Scalar { l: sub_if_ge(sub_if_ge([r[0], r[1], r[2], r[3]], L), L) }
+    std.mem.volatile_zero_slice(mut q2)
+    std.mem.volatile_zero_slice(mut r2)
+    std.mem.volatile_zero_slice(mut r)
+    out
+}
+
+/// A 64-byte little-endian integer mod L.
+pub fn Scalar.from_wide(b: [u8; 64]) -> Scalar {
+    let x: [u64; 8] = [0; 8]
+    for i in 0..8 { x[i] = std.bytes.load_u64_le(b, i * 8) }
+    let out = scalar_reduce(x)
+    std.mem.volatile_zero_slice(mut x)
+    out
+}
+
+/// A 32-byte little-endian integer mod L.
+pub fn Scalar.reduce(b: [u8; 32]) -> Scalar {
+    let w = load4(b)
+    scalar_reduce([w[0], w[1], w[2], w[3], 0, 0, 0, 0])
+}
+
+/// The scalar `b` encodes, or `.None` when it is L or more.
+pub fn Scalar.from_canonical(b: [u8; 32]) -> Option<Scalar> {
+    let w = load4(b)
+    let (_, c) = sbb(w[0], L[0], 0)
+    let (_, c) = sbb(w[1], L[1], c)
+    let (_, c) = sbb(w[2], L[2], c)
+    let (_, c) = sbb(w[3], L[3], c)
+    if c == 1 { .Some(Scalar { l: w }) } else { .None }
+}
+
+pub fn Scalar.to_bytes(a: Scalar) -> [u8; 32] { store4(a.l) }
+
+/// a * b + c mod L.
+@overflow(wrap)
+pub fn Scalar.mul_add(a: Scalar, b: Scalar, c: Scalar) -> Scalar {
+    let x: [u64; 8] = [c.l[0], c.l[1], c.l[2], c.l[3], 0, 0, 0, 0]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let (lo, hi) = mac(x[i + j], a.l[i], b.l[j], carry)
+            x[i + j] = lo
+            carry = hi
+        }
+        x[i + 4] = carry
+    }
+    let out = scalar_reduce(x)
+    std.mem.volatile_zero_slice(mut x)
+    out
+}
+
+pub fn Scalar.neg(a: Scalar) -> Scalar {
+    let (r0, c) = sbb(L[0], a.l[0], 0)
+    let (r1, c) = sbb(L[1], a.l[1], c)
+    let (r2, c) = sbb(L[2], a.l[2], c)
+    let (r3, _) = sbb(L[3], a.l[3], c)
+    Scalar { l: sub_if_ge([r0, r1, r2, r3], L) }
+}
+
+/// Overwrites the scalar in a way the optimizer keeps.
+pub fn Scalar.wipe(mut a: Scalar) { std.mem.volatile_zero_slice(mut a.l) }
+
+// --- Points on -x^2 + y^2 = 1 + d x^2 y^2, in extended coordinates ---
+
+/// A curve point: x = X/Z, y = Y/Z, xy = T/Z. It may have a small-order component. Different
+/// coordinates can mean the same point, so compare with `Point.eq`.
+@derive(Copy)
+pub struct Point {
+    priv x: Fe
+    priv y: Fe
+    priv z: Fe
+    priv t: Fe
+}
+
+pub const IDENTITY: Point = Point { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO }
+
+/// The Ed25519 base point B, of order L.
+pub const BASE: Point = Point {
+    x: Fe { l: [0xc9562d608f25d51a, 0x692cc7609525a7b2, 0xc0a4e231fdd6dc5c, 0x216936d3cd6e53fe] }
+    y: Fe { l: [0x6666666666666658, 0x6666666666666666, 0x6666666666666666, 0x6666666666666666] }
+    z: FE_ONE
+    t: Fe { l: [0x6dde8ab3a5b7dda3, 0x20f09f80775152f5, 0x66ea4e8e64abe37d, 0x67875f0fd78b7665] }
+}
+
+/// A point prepared as the second operand of an addition.
+@derive(Copy)
+priv struct Cached {
+    ypx: Fe
+    ymx: Fe
+    z2: Fe
+    t2d: Fe
+}
+
+priv fn cache(p: Point) -> Cached {
+    Cached { ypx: p.y.add(p.x), ymx: p.y.sub(p.x), z2: p.z.add(p.z), t2d: p.t.mul(FE_2D) }
+}
+
+/// Hisil-Wong-Carter-Dawson unified addition. It is complete on this curve: doublings, the
+/// identity and small-order points need no special case.
+priv fn add_cached(p: Point, q: Cached) -> Point {
+    let a = p.y.sub(p.x).mul(q.ymx)
+    let b = p.y.add(p.x).mul(q.ypx)
+    let c = p.t.mul(q.t2d)
+    let d = p.z.mul(q.z2)
+    let e = b.sub(a)
+    let f = d.sub(c)
+    let g = d.add(c)
+    let h = b.add(a)
+    Point { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+}
+
+priv fn cached_neg(q: Cached) -> Cached {
+    Cached { ypx: q.ymx, ymx: q.ypx, z2: q.z2, t2d: q.t2d.neg() }
+}
+
+pub fn Point.add(p: Point, q: Point) -> Point { add_cached(p, cache(q)) }
+
+pub fn Point.sub(p: Point, q: Point) -> Point { add_cached(p, cached_neg(cache(q))) }
+
+pub fn Point.neg(p: Point) -> Point { Point { x: p.x.neg(), y: p.y, z: p.z, t: p.t.neg() } }
+
+pub fn Point.double(p: Point) -> Point { double_n(p, 1) }
+
+/// Doubles `n >= 1` times, computing T only at the end since doubling does not read it.
+priv fn double_n(p: Point, n: u64) -> Point {
+    let (x, y, z, t) = (p.x, p.y, p.z, p.t)
+    for i in 0..n {
+        let xx = x.sq()
+        let yy = y.sq()
+        let zz = z.sq()
+        let h = xx.add(yy)
+        let e = h.sub(x.add(y).sq())
+        let g = xx.sub(yy)
+        let f = zz.add(zz).add(g)
+        x = e.mul(f)
+        y = g.mul(h)
+        z = f.mul(g)
+        if i + 1 == n { t = e.mul(h) }
+    }
+    Point { x, y, z, t }
+}
+
+/// 8P, which has no small-order component.
+pub fn Point.mul_cofactor(p: Point) -> Point { double_n(p, 3) }
+
+/// 1 when both are the same point, else 0.
+pub fn Point.eq(p: Point, q: Point) -> u64 {
+    p.x.mul(q.z).eq(q.x.mul(p.z)) & p.y.mul(q.z).eq(q.y.mul(p.z))
+}
+
+/// True for the eight points whose order divides 8.
+pub fn Point.is_small_order(p: Point) -> bool { p.mul_cofactor().eq(IDENTITY) == 1 }
+
+/// Overwrites the point in a way the optimizer keeps.
+pub fn Point.wipe(mut p: Point) {
+    std.mem.volatile_zero_slice(mut p.x.l)
+    std.mem.volatile_zero_slice(mut p.y.l)
+    std.mem.volatile_zero_slice(mut p.z.l)
+    std.mem.volatile_zero_slice(mut p.t.l)
+}
+
+/// The canonical 32-byte encoding: y, with the sign of x in the top bit.
+pub fn Point.compress(p: Point) -> [u8; 32] {
+    let zi = p.z.invert()
+    let out = p.y.mul(zi).to_bytes()
+    out[31] ^= (p.x.mul(zi).is_negative() << 7).to_u8()
+    out
+}
+
+/// The point `b` encodes, or `.None` off the curve. Exactly as lenient as libsodium's
+/// `ge25519_frombytes`: y may be p or more, and x = 0 may carry a sign bit. Callers that need more
+/// check `is_canonical_y` and small order themselves. Variable time.
+pub fn Point.decompress(b: [u8; 32]) -> Option<Point> {
+    let y = Fe.from_bytes(b)
+    let yy = y.sq()
+    let (ok, x) = Fe.sqrt_ratio(yy.sub(FE_ONE), yy.mul(FE_D).add(FE_ONE))
+    if ok == 0 { return .None }
+    let sign = (b[31] >> 7).to_u64()
+    let x = Fe.select(x.is_negative() ^ sign, x.neg(), x)
+    .Some(Point { x, y, z: FE_ONE, t: x.mul(y) })
+}
+
+/// Whether the y coordinate in a point encoding is below p, whatever the sign bit.
+pub fn is_canonical_y(b: [u8; 32]) -> bool {
+    let w = load4(b)
+    w[3] &= 0x7fffffffffffffff
+    let (_, c) = sbb(w[0], P[0], 0)
+    let (_, c) = sbb(w[1], P[1], c)
+    let (_, c) = sbb(w[2], P[2], c)
+    let (_, c) = sbb(w[3], P[3], c)
+    c == 1
+}
+
+/// kP for any 256-bit little-endian integer `k`, clamped or not. `k` is not reduced mod L, which
+/// would change the result for a P with a small-order component. Constant time.
+pub fn Point.mul(p: Point, k: [u8; 32]) -> Point {
+    let table: [Cached; 16] = [cache(IDENTITY); 16]
+    let multiple = p
+    for i in 1..16 {
+        table[i] = cache(multiple)
+        multiple = add_cached(multiple, table[1])
+    }
+    let acc = IDENTITY
+    for i in 0..32 {
+        let byte = k[31 - i].to_u64()
+        acc = double_n(acc, 4)
+        acc = add_cached(acc, lookup(table, byte >> 4))
+        acc = double_n(acc, 4)
+        acc = add_cached(acc, lookup(table, byte & 15))
+    }
+    acc
+}
+
+/// `table[index]`, reading every entry.
+priv fn lookup(table: [Cached; 16], index: u64) -> Cached {
+    let out = table[0]
+    for i in 1..16 {
+        let m = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(i ^ index))
+        out.ypx.l = pick4(m, table[i].ypx.l, out.ypx.l)
+        out.ymx.l = pick4(m, table[i].ymx.l, out.ymx.l)
+        out.z2.l = pick4(m, table[i].z2.l, out.z2.l)
+        out.t2d.l = pick4(m, table[i].t2d.l, out.t2d.l)
+    }
+    out
+}
+
+/// kB for any 256-bit little-endian integer `k`. Constant time.
+pub fn mul_base(k: [u8; 32]) -> Point { BASE.mul(k) }
+
+/// aA + bB for public data only, as signature checks need. Variable time.
+pub fn double_base_mul_vartime(a: Scalar, p: Point, b: Scalar) -> Point {
+    let digits_a = naf5(a)
+    let digits_b = naf5(b)
+    let table_a = odd_multiples(p)
+    let table_b = odd_multiples(BASE)
+    let acc = IDENTITY
+    let pending: u64 = 0
+    for k in 0..256 {
+        let i = 255 - k
+        pending += 1
+        let da = digits_a[i]
+        let db = digits_b[i]
+        if da == 0 && db == 0 { continue }
+        acc = double_n(acc, pending)
+        pending = 0
+        if da != 0 { acc = add_digit(acc, table_a, da) }
+        if db != 0 { acc = add_digit(acc, table_b, db) }
+    }
+    if pending > 0 { double_n(acc, pending) } else { acc }
+}
+
+/// P, 3P, 5P .. 15P.
+priv fn odd_multiples(p: Point) -> [Cached; 8] {
+    let step = cache(p.double())
+    let table: [Cached; 8] = [cache(p); 8]
+    let multiple = p
+    for i in 1..8 {
+        multiple = add_cached(multiple, step)
+        table[i] = cache(multiple)
+    }
+    table
+}
+
+priv fn add_digit(acc: Point, table: [Cached; 8], digit: i64) -> Point {
+    if digit > 0 {
+        add_cached(acc, table[(digit / 2).to_u64()])
+    } else {
+        add_cached(acc, cached_neg(table[(-digit / 2).to_u64()]))
+    }
+}
+
+/// Width-5 non-adjacent form: digits are 0 or odd within -15..=15.
+@overflow(wrap)
+priv fn naf5(k: Scalar) -> [i64; 256] {
+    let out: [i64; 256] = [0; 256]
+    let carry: u64 = 0
+    let at: u64 = 0
+    while at < 256 {
+        let limb = at / 64
+        let bit = at % 64
+        let window = k.l[limb] >> bit
+        if bit > 59 && limb < 3 { window |= k.l[limb + 1] << (64 - bit) }
+        window = (window & 31) + carry
+        if window & 1 == 0 {
+            at += 1
+            continue
+        }
+        // Odd, so at most 31.
+        if window < 16 {
+            out[at] = window.to_i64()
+            carry = 0
+        } else {
+            out[at] = window.to_i64() - 32
+            carry = 1
+        }
+        at += 5
+    }
+    out
+}
