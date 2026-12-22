@@ -214,6 +214,13 @@ pub fn Arena.pair(mut a: Arena, ty: u32, fst: Con, snd: Con) -> Con {
     .Pair { ty, at }
 }
 
+/// The array of `items`.
+pub fn Arena.array(mut a: Arena, elem: u32, items: [Con]) -> Con {
+    let from = index(a.cons.len() + items.len()) - items.len().to_u32()
+    for c in items { a.cons.push(c) }
+    .Array { ty: elem, from, len: items.len().to_u32() }
+}
+
 /// An integer constant, small when it can be.
 pub fn Arena.integer(mut a: Arena, move v: std.bigint.BigInt) -> Con {
     if v.bit_len() < 64 { return .Small(v.to_i64_wrapping()) }
@@ -236,6 +243,17 @@ pub fn Arena.big_int(a: Arena, c: Con) -> std.bigint.BigInt {
             std.bigint.BigInt.zero()
         }
     }
+}
+
+/// A `data` constructor node; `tag` is any integer constant.
+priv fn data_constr(mut a: Arena, tag: Con, fields: u32) -> Con {
+    if tag is .Small(v) && v >= 0 { return .DataConstr { tag: v.to_u64(), fields } }
+    let big = a.big_int(tag)
+    let word = try big.to_u64_checked()
+    if word is .Ok(t) { return .DataConstr { tag: t, fields } }
+    let at = index(a.ints.len())
+    a.ints.push(move big)
+    .DataConstrBig { tag: at, fields }
 }
 
 pub fn Arena.byte_string(mut a: Arena, b: [u8]) -> Con {

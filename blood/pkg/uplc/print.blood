@@ -1,0 +1,331 @@
+/// Prints programs in the textual syntax, on one line. The output parses back to the same program
+/// (except for a Miller loop result, which has no literal form).
+namespace pallas.uplc
+
+@derive(Copy)
+priv enum Out {
+    Term { id: u32, depth: u64 }
+    Con { c: Con, ty: u32 }
+    /// The rest of a list of constants of type `ty`, starting with a comma unless `first`.
+    Cells { head: u32, ty: u32, first: bool }
+    Type { id: u32 }
+    Space
+    Comma
+    Paren
+    Bracket
+}
+
+/// The whole program as text. Bound variables are named after the depth of their binder.
+pub fn Program.to_text(p: Program) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("(program ")
+    out.push_u64(p.version.major)
+    out.push_str(".")
+    out.push_u64(p.version.minor)
+    out.push_str(".")
+    out.push_u64(p.version.patch)
+    out.push_str(" ")
+    print_all(p.arena, .Term { id: p.term, depth: 0 }, mut out)
+    out.push_str(")")
+    out.to_str() ?? ""
+}
+
+/// One constant as text, without the `con` and its type.
+pub fn Arena.con_text(a: Arena, c: Con) -> str {
+    let out = std.bytes.Bytes.new()
+    print_all(a, .Con { c, ty: con_type_hint(c) }, mut out)
+    out.to_str() ?? ""
+}
+
+/// Only whether it is `data` matters to the printer: top-level data is parenthesised by its owner.
+priv fn con_type_hint(c: Con) -> u32 {
+    match c {
+        .DataConstr { .. } | .DataConstrBig { .. } | .DataMap(_) | .DataList(_) => TY_DATA
+        .DataSmall(_) | .DataBig(_) | .DataBytes { .. } => TY_DATA
+        _ => TY_UNIT
+    }
+}
+
+priv fn print_all(a: Arena, start: Out, mut out: std.bytes.Bytes) {
+    let todo: Vec<Out> = [start]
+    while (try todo.pop()).ok() is .Some(next) {
+        match next {
+            .Space => out.push_str(" ")
+            .Comma => out.push_str(", ")
+            .Paren => out.push_str(")")
+            .Bracket => out.push_str("]")
+            .Term { id, depth } => print_term(a, a.term(id), depth, mut out, mut todo)
+            .Con { c, ty: _ } => print_con(a, c, mut out, mut todo)
+            .Type(id) => print_type(a, id, mut out, mut todo)
+            .Cells { head, ty, first } => {
+                if head == NIL {
+                    out.push_str("]")
+                } else {
+                    if !first { out.push_str(", ") }
+                    let cell = a.cell(head)
+                    todo.push(.Cells { head: cell.next, ty, first: false })
+                    todo.push(.Con { c: cell.val, ty })
+                }
+            }
+        }
+    }
+}
+
+priv fn print_term(a: Arena, t: Term, depth: u64, mut out: std.bytes.Bytes, mut todo: Vec<Out>) {
+    match t {
+        .Var(index) => {
+            // A free variable gets a name no binder has.
+            if index == 0 || index > depth {
+                out.push_str("free")
+                out.push_u64(index)
+            } else {
+                out.push_str("i")
+                out.push_u64(depth - index)
+            }
+        }
+        .Lambda(body) => {
+            out.push_str("(lam i")
+            out.push_u64(depth)
+            out.push_str(" ")
+            todo.push(.Paren)
+            todo.push(.Term { id: body, depth: depth + 1 })
+        }
+        .Apply { function, argument } => {
+            out.push_str("[")
+            todo.push(.Bracket)
+            todo.push(.Term { id: argument, depth })
+            todo.push(.Space)
+            todo.push(.Term { id: function, depth })
+        }
+        .Force(body) => {
+            out.push_str("(force ")
+            todo.push(.Paren)
+            todo.push(.Term { id: body, depth })
+        }
+        .Delay(body) => {
+            out.push_str("(delay ")
+            todo.push(.Paren)
+            todo.push(.Term { id: body, depth })
+        }
+        .Constant(con) => {
+            let c = a.con(con)
+            let ty = con_type_hint(c)
+            out.push_str("(con ")
+            todo.push(.Paren)
+            if ty == TY_DATA { todo.push(.Paren) }
+            todo.push(.Con { c, ty })
+            print_con_type(a, c, mut out, mut todo)
+        }
+        .Builtin(fun) => {
+            out.push_str("(builtin ")
+            out.push_str(fun.name())
+            out.push_str(")")
+        }
+        .Error => out.push_str("(error)")
+        .Constr { tag, from, len } => {
+            out.push_str("(constr ")
+            out.push_u64(tag)
+            print_kids(a, from, len, depth, mut todo)
+        }
+        .Case { scrutinee, from, len } => {
+            out.push_str("(case ")
+            print_kids(a, from, len, depth, mut todo)
+            todo.push(.Term { id: scrutinee, depth })
+        }
+    }
+}
+
+priv fn print_kids(a: Arena, from: u32, len: u32, depth: u64, mut todo: Vec<Out>) {
+    todo.push(.Paren)
+    let i = len
+    while i > 0 {
+        i -= 1
+        todo.push(.Term { id: a.kid(from + i), depth })
+        todo.push(.Space)
+    }
+}
+
+/// The type of a top-level constant and the space after it. The printer's stack already holds the
+/// constant, so the type goes on top.
+priv fn print_con_type(a: Arena, c: Con, mut out: std.bytes.Bytes, mut todo: Vec<Out>) {
+    match c {
+        .List { ty, head: _ } => {
+            out.push_str("(list ")
+            todo.push(.Space)
+            todo.push(.Paren)
+            todo.push(.Type(ty))
+        }
+        .Array { ty, .. } => {
+            out.push_str("(array ")
+            todo.push(.Space)
+            todo.push(.Paren)
+            todo.push(.Type(ty))
+        }
+        .Pair { ty, .. } => {
+            todo.push(.Space)
+            todo.push(.Type(ty))
+        }
+        .Unit => out.push_str("unit ")
+        .Bool(_) => out.push_str("bool ")
+        .Small(_) | .Big(_) => out.push_str("integer ")
+        .Bytes { .. } => out.push_str("bytestring ")
+        .Str { .. } => out.push_str("string ")
+        .Value(_) => out.push_str("value ")
+        .G1(_) => out.push_str("bls12_381_G1_element ")
+        .G2(_) => out.push_str("bls12_381_G2_element ")
+        .MlResult(_) => out.push_str("bls12_381_mlresult ")
+        _ => out.push_str("data (")
+    }
+}
+
+priv fn print_type(a: Arena, id: u32, mut out: std.bytes.Bytes, mut todo: Vec<Out>) {
+    match a.ty(id) {
+        .Integer => out.push_str("integer")
+        .ByteString => out.push_str("bytestring")
+        .String => out.push_str("string")
+        .Unit => out.push_str("unit")
+        .Bool => out.push_str("bool")
+        .Data => out.push_str("data")
+        .Value => out.push_str("value")
+        .Bls12_381G1Element => out.push_str("bls12_381_G1_element")
+        .Bls12_381G2Element => out.push_str("bls12_381_G2_element")
+        .Bls12_381MlResult => out.push_str("bls12_381_mlresult")
+        .List(elem) => {
+            out.push_str("(list ")
+            todo.push(.Paren)
+            todo.push(.Type(elem))
+        }
+        .Array(elem) => {
+            out.push_str("(array ")
+            todo.push(.Paren)
+            todo.push(.Type(elem))
+        }
+        .Pair { fst, snd } => {
+            out.push_str("(pair ")
+            todo.push(.Paren)
+            todo.push(.Type(snd))
+            todo.push(.Space)
+            todo.push(.Type(fst))
+        }
+    }
+}
+
+priv fn print_con(a: Arena, c: Con, mut out: std.bytes.Bytes, mut todo: Vec<Out>) {
+    match c {
+        .Unit => out.push_str("()")
+        .Bool(b) => out.push_str(if b { "True" } else { "False" })
+        .Small(v) => out.push_i64(v)
+        .Big(at) => out.push_str(a.ints[at.to_u64()].to_str())
+        .Bytes { .. } => print_hex(a.view(c), "#", mut out)
+        .Str { .. } => print_string(a.view(c), mut out)
+        .List { ty, head } => {
+            out.push_str("[")
+            todo.push(.Cells { head, ty, first: true })
+        }
+        .Array { ty, from, len } => {
+            out.push_str("[")
+            todo.push(.Bracket)
+            let i = len
+            while i > 0 {
+                i -= 1
+                todo.push(.Con { c: a.con(from + i), ty })
+                if i > 0 { todo.push(.Comma) }
+            }
+        }
+        .Pair { ty, at } => {
+            out.push_str("(")
+            todo.push(.Paren)
+            todo.push(.Con { c: a.con(at + 1), ty })
+            todo.push(.Comma)
+            todo.push(.Con { c: a.con(at), ty })
+        }
+        .Value(root) => print_value(a, root, mut out)
+        .G1(_) | .G2(_) => print_point(a, c, mut out)
+        .MlResult(_) => out.push_str("<opaque>")
+        .DataConstr { tag, fields } => {
+            out.push_str("Constr ")
+            out.push_u64(tag)
+            out.push_str(" [")
+            todo.push(.Cells { head: fields, ty: TY_DATA, first: true })
+        }
+        .DataConstrBig { tag, fields } => {
+            out.push_str("Constr ")
+            out.push_str(a.ints[tag.to_u64()].to_str())
+            out.push_str(" [")
+            todo.push(.Cells { head: fields, ty: TY_DATA, first: true })
+        }
+        .DataMap(head) => {
+            out.push_str("Map [")
+            todo.push(.Cells { head, ty: TY_PAIR_DATA, first: true })
+        }
+        .DataList(head) => {
+            out.push_str("List [")
+            todo.push(.Cells { head, ty: TY_DATA, first: true })
+        }
+        .DataSmall(v) => {
+            out.push_str("I ")
+            out.push_i64(v)
+        }
+        .DataBig(at) => {
+            out.push_str("I ")
+            out.push_str(a.ints[at.to_u64()].to_str())
+        }
+        .DataBytes { .. } => {
+            out.push_str("B ")
+            print_hex(a.view(c), "#", mut out)
+        }
+    }
+}
+
+priv fn print_hex(b: [u8], mark: str, mut out: std.bytes.Bytes) {
+    out.push_str(mark)
+    out.push_str(std.enc.hex_str(b))
+}
+
+/// Quotes and backslashes are escaped, and control characters by number. A digit after a numeric
+/// escape would extend it, so `\&` separates them.
+priv fn print_string(s: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("\"")
+    let numeric = false
+    for c in s {
+        if c == '"' || c == '\\' {
+            out.push_str("\\")
+            out.push_byte(c)
+            numeric = false
+        } else if c < ' ' || c == 127 {
+            out.push_str("\\")
+            out.push_u64(c.to_u64())
+            numeric = true
+        } else {
+            if numeric && is_digit(c) { out.push_str("\\&") }
+            out.push_byte(c)
+            numeric = false
+        }
+    }
+    out.push_str("\"")
+}
+
+priv fn print_value(a: Arena, root: u32, mut out: std.bytes.Bytes) {
+    out.push_str("[")
+    let first = true
+    for policy in map_entries(a, root) {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_str("(")
+        print_hex(a.view(policy.0), "#", mut out)
+        out.push_str(", [")
+        let inner = if policy.1 is .Value(r) { r } else { NIL }
+        let first_coin = true
+        for coin in map_entries(a, inner) {
+            if !first_coin { out.push_str(", ") }
+            first_coin = false
+            out.push_str("(")
+            print_hex(a.view(coin.0), "#", mut out)
+            out.push_str(", ")
+            out.push_str(a.big_int(coin.1).to_str())
+            out.push_str(")")
+        }
+        out.push_str("])")
+    }
+    out.push_str("]")
+}

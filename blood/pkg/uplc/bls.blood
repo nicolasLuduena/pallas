@@ -1,0 +1,14 @@
+/// BLS12-381 constants and builtins. The curve comes from `pallas_bls12_381`.
+namespace pallas.uplc
+
+priv fn parse_g1(mut p: Parser, s: [u8]) -> Con fails { ParseError } {
+    let _ = parse_hex(mut p, s, "0x")?
+    fail_at(p, "bls12_381_G1_element is not supported yet")?
+}
+
+priv fn parse_g2(mut p: Parser, s: [u8]) -> Con fails { ParseError } {
+    let _ = parse_hex(mut p, s, "0x")?
+    fail_at(p, "bls12_381_G2_element is not supported yet")?
+}
+
+priv fn print_point(_a: Arena, _c: Con, mut out: std.bytes.Bytes) { out.push_str("0x") }

@@ -1,0 +1,153 @@
+namespace pallas.uplc
+
+priv fn round_trip(text: str) -> str fails { ParseError } {
+    let p = parse_program(text)?
+    let printed = p.to_text()
+    let again = parse_program(printed)?
+    assert p.same_as(again)
+    printed
+}
+
+test "terms print back" {
+    assert round_trip("(program 1.0.0 (lam x (lam y [x y (force (delay (error)))])))")?
+        == "(program 1.0.0 (lam i0 (lam i1 [[i0 i1] (force (delay (error)))])))"
+    assert round_trip("(program 1.1.0 (case (constr 3 (con unit ()) (builtin addInteger)) (con bool True)))")?
+        == "(program 1.1.0 (case (constr 3 (con unit ()) (builtin addInteger)) (con bool True)))"
+    assert round_trip("(program 1.1.0 (constr 0))")? == "(program 1.1.0 (constr 0))"
+}
+
+test "constants print back" {
+    let cases: Vec<str> = [
+        "(con integer -5)"
+        "(con integer 123456789012345678901234567890)"
+        "(con bytestring #00ff)"
+        "(con string \"a\\\"b\\\\ \\7\\&1 é\")"
+        "(con (list integer) [1, 2, 3])"
+        "(con (list (list bool)) [[], [True, False]])"
+        "(con (array integer) [1, 2])"
+        "(con (pair integer (pair unit bool)) (1, ((), True)))"
+        "(con data (Constr 1 [I 5, B #aa, List [], Map [(I 1, List [I 2])]]))"
+        "(con data (Constr 18446744073709551616 []))"
+        "(con data (Constr -1 [I -9223372036854775809]))"
+        "(con (list data) [I 1, Constr 0 []])"
+        "(con value [(#, [(#, -5)]), (#aa, [(#01, 1), (#02, 170141183460469231731687303715884105727)])])"
+    ]
+    for c in cases { assert round_trip("(program 1.0.0 $c)")? == "(program 1.0.0 $c)" }
+}
+
+test "names are compared by unique suffix" {
+    // `x` gets the first fresh unique, 0, so `y-0` shadows it, as in the Haskell parser.
+    assert round_trip("(program 1.0.0 (lam x (lam y-0 x)))")? == "(program 1.0.0 (lam i0 (lam i1 i1)))"
+    assert round_trip("(program 1.0.0 (lam a-7 (lam a-8 b-7)))")? == "(program 1.0.0 (lam i0 (lam i1 i0)))"
+    assert round_trip("(program 1.0.0 (lam `!x` (lam x `!x`)))")? == "(program 1.0.0 (lam i0 (lam i1 i0)))"
+}
+
+test "keywords match by prefix and comments nest" {
+    assert round_trip("{- a {- b -} -}(program1.0.0(lamx x)) -- end")? == "(program 1.0.0 (lam i0 i0))"
+    assert round_trip("(program 1.0.0 (coninteger+ 5))")? == "(program 1.0.0 (con integer 5))"
+    assert round_trip("(program 1.0.0 (con ((pair) integer ((list) bool)) (1,[True])))")?
+        == "(program 1.0.0 (con (pair integer (list bool)) (1, [True])))"
+}
+
+test "string escapes follow Haskell" {
+    let cases: Vec<(str, str)> = [
+        ("\\x41\\o101\\65", "AAA")
+        ("\\SOHx\\SO\\&H", "\u{1}x\u{e}H")
+        ("\\^A\\^_", "\u{1}\u{1f}")
+        ("\\DEL\\SP\\ESC", "\u{7f} \u{1b}")
+        ("\\xD800", "\u{fffd}")
+        // The tenth character of the window ends a numeric escape: the backslash and nine digits.
+        ("\\00000000065", "\u{0}65")
+        ("\\1114111", "\u{10ffff}")
+    ]
+    for c in cases {
+        let p = parse_program("(program 1.0.0 (con string \"${c.0}\"))")?
+        let .Constant(con) = p.arena.term(p.term) else { fail ParseError { at: 0, msg: "not a constant" } }
+        assert text_of(p.arena.view(p.arena.con(con))) == c.1
+    }
+}
+
+test "malformed programs are refused" {
+    let bad: Vec<str> = [
+        ""
+        "(program 1.0.0 (con unit ())) x"
+        "(program 1.0 (con unit ()))"
+        "(program 1.0.0 x)"
+        "(program 1.0.0 (lam x y))"
+        "(program 1.0.0 [(error)])"
+        "(program 1.0.0 (constr 0))"
+        "(program 1.0.0 (case (error)))"
+        "(program 1.1.0 (constr -1))"
+        "(program 1.1.0 (constr 18446744073709551616))"
+        "(program 1.0.0 (builtin addInt))"
+        "(program 1.0.0 (con integer))"
+        "(program 1.0.0 (con bytestring #0))"
+        "(program 1.0.0 (con bytestring #0g))"
+        "(program 1.0.0 (con string \"abc))"
+        "(program 1.0.0 (con string \"\\q\"))"
+        "(program 1.0.0 (con string \"\\1114112\"))"
+        "(program 1.0.0 (con string \"\\&\"))"
+        "(program 1.0.0 (con list []))"
+        "(program 1.0.0 (con (list) []))"
+        "(program 1.0.0 (con (list list) []))"
+        "(program 1.0.0 (con (integer integer) 1))"
+        "(program 1.0.0 (con (pair integer) (1, 2)))"
+        "(program 1.0.0 (con (pair integer integer integer) (1, 2)))"
+        "(program 1.0.0 (con () 1))"
+        "(program 1.0.0 (con (list integer) [1, ]))"
+        "(program 1.0.0 (con (list integer) [1 2]))"
+        "(program 1.0.0 (con (list integer) [True]))"
+        "(program 1.0.0 (con data I 5))"
+        "(program 1.0.0 (con data (J 5)))"
+        "(program 1.0.0 (con (list data) [(I 5)]))"
+        "(program 1.0.0 (con bls12_381_mlresult 0x))"
+        "(program 1.0.0 (con value [(#aa, [])]))"
+        "(program 1.0.0 (con value [(#aa, [(#, 0)])]))"
+        "(program 1.0.0 (con value [(#aa, [(#, 1)]), (#aa, [(#, 1)])]))"
+        "(program 1.0.0 (con value [(#aa, [(#02, 1), (#01, 1)])]))"
+        "(program 1.0.0 (con value [(#, [(#, 170141183460469231731687303715884105728)])]))"
+        "{- (program 1.0.0 (error))"
+    ]
+    for text in bad { assert (try parse_program(text)).is_err() }
+}
+
+test "every truncation is refused" {
+    let text = "(program 1.1.0 [(lam x (case x (con (list data) [Constr 1 [I 5, B #aa]]))) (con string \"\\65z\")])"
+    let _ = parse_program(text)?
+    for n in 0..text.len() { assert (try parse_program(text[..n])).is_err() }
+}
+
+/// `n` copies of `open`, then `middle`, then `n` copies of `close`.
+priv fn nested(n: u64, open: str, middle: str, close: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("(program 1.1.0 ")
+    for _ in 0..n { b.push_str(open) }
+    b.push_str(middle)
+    for _ in 0..n { b.push_str(close) }
+    b.push_str(")")
+    b.to_str() ?? ""
+}
+
+test "deep nesting needs no host stack" {
+    let n: u64 = 100_000
+    let shapes: Vec<(str, str, str)> = [
+        ("(delay ", "(error)", ")")
+        ("(lam x ", "x", ")")
+        ("[(error) ", "(error)", "]")
+        ("[", "(error)", " (error)]")
+        ("(constr 0 ", "(error)", ")")
+        ("(case ", "(error)", ")")
+    ]
+    for t in shapes {
+        let p = parse_program(nested(n, t.0, t.1, t.2))?
+        assert p.free_variable(.Full).is_none()
+        assert p.same_as(parse_program(p.to_text())?)
+        assert (try parse_program(nested(n, t.0, "", ""))).is_err()
+    }
+    let data = nested(n, "List [", "I 1", "]").replace("(program 1.1.0 ", "(program 1.1.0 (con data (").clone()
+    let p = parse_program("$data))")?
+    assert p.same_as(parse_program(p.to_text())?)
+    let ty = nested(n, "(list ", "integer", ")").replace("(program 1.1.0 ", "(program 1.1.0 (con ").clone()
+    let q = parse_program("${ty[..ty.len() - 1]} []))")?
+    assert q.same_as(parse_program(q.to_text())?)
+}
