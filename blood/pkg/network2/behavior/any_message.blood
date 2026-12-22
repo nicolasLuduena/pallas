@@ -59,13 +59,13 @@ impl Message for AnyMessage {
     /// Payload of a channel this type does not cover is skipped.
     fn from_payload(channel: u16, mut payload: Vec<u8>) -> Option<Self> {
         if channel == handshake.CHANNEL_ID { return .Some(.Handshake(take_message<handshake.Message<handshake.n2n.VersionData>>(mut payload)?)) }
-        if channel == keepalive.CHANNEL_ID { return .Some(.KeepAlive(take_message(mut payload)?)) }
-        if channel == chainsync.CHANNEL_ID { return .Some(.ChainSync(take_message(mut payload)?)) }
-        if channel == peersharing.CHANNEL_ID { return .Some(.PeerSharing(take_message(mut payload)?)) }
-        if channel == blockfetch.CHANNEL_ID { return .Some(.BlockFetch(take_message(mut payload)?)) }
-        if channel == txsubmission.CHANNEL_ID { return .Some(.TxSubmission(take_message(mut payload)?)) }
-        if channel == leiosnotify.CHANNEL_ID { return .Some(.LeiosNotify(take_message(mut payload)?)) }
-        if channel == leiosfetch.CHANNEL_ID { return .Some(.LeiosFetch(take_message(mut payload)?)) }
+        if channel == keepalive.CHANNEL_ID { return .Some(.KeepAlive(take_message<keepalive.Message>(mut payload)?)) }
+        if channel == chainsync.CHANNEL_ID { return .Some(.ChainSync(take_message<chainsync.Message<chainsync.HeaderContent>>(mut payload)?)) }
+        if channel == peersharing.CHANNEL_ID { return .Some(.PeerSharing(take_message<peersharing.Message>(mut payload)?)) }
+        if channel == blockfetch.CHANNEL_ID { return .Some(.BlockFetch(take_message<blockfetch.Message>(mut payload)?)) }
+        if channel == txsubmission.CHANNEL_ID { return .Some(.TxSubmission(take_message<txsubmission.Message>(mut payload)?)) }
+        if channel == leiosnotify.CHANNEL_ID { return .Some(.LeiosNotify(take_message<leiosnotify.Message>(mut payload)?)) }
+        if channel == leiosfetch.CHANNEL_ID { return .Some(.LeiosFetch(take_message<leiosfetch.Message>(mut payload)?)) }
         payload.clear()
         .None
     }

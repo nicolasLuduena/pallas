@@ -1,0 +1,182 @@
+namespace pallas.network2.leiosfetch
+
+priv fn point() -> pallas.network2.Point { .Specific(99, [0xCDu8; 32].to_vec()) }
+
+priv fn captured_point() -> pallas.network2.Point fails { std.Malformed } {
+    .Specific(529, std.enc.hex_decode_vec("17c497727d273e8dbd0bc188752ef8a7334f5fac6dc077324424a5410cc77fc0")?)
+}
+
+priv fn bitmaps() -> Bitmaps {
+    let b = Bitmaps.new()
+    b.set(0, 0xff00)
+    b
+}
+
+priv fn capture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("../test_data/leios-rc-2026w42/$name.cbor")?
+}
+
+/// Decodes a captured message and checks that it re-encodes to the same bytes.
+priv fn check_capture(bytes: Vec<u8>) -> Message needs { std.test.Asserts } fails { pallas.codec.Error } {
+    let m = pallas.codec.decode<Message>(bytes)?
+    assert pallas.codec.to_vec(m) == bytes
+    m
+}
+
+priv fn pairs(b: Bitmaps) -> Vec<(u16, u64)> { [(w.index, w.bits) for w in b.windows()] }
+
+test "message roundtrips" {
+    let cases: Vec<Message> = [
+        .BlockRequest(point())
+        .Block(b"\x82\x01\x02".to_vec())
+        .BlockTxsRequest(point(), bitmaps())
+        .BlockTxs([b"\x83\x08\x08\x08".to_vec()])
+        .Done
+    ]
+    for m in cases {
+        let bytes = pallas.codec.to_vec(m)
+        assert pallas.codec.decode<Message>(bytes)? == m
+    }
+    assert pallas.codec.to_vec(Message.Done) == b"\x81\x00"
+}
+
+test "captured messages decode by their numbers" {
+    provide { std.sys.Host } {
+        assert check_capture(capture("fetch-block-request")?)? == Message.BlockRequest(captured_point()?)
+        let block = capture("fetch-block")?
+        assert check_capture(block)? == Message.Block(std.slice.to_vec(block[2..]))
+        assert check_capture(capture("fetch-block-txs-request")?)? == Message.BlockTxsRequest(captured_point()?, Bitmaps.all(67)?)
+        assert check_capture(capture("fetch-block-txs")?)? is .BlockTxs(txs) && txs.len() == 67
+    }
+}
+
+test "captured block txs hold block transactions" {
+    provide { std.sys.Host } {
+        let m = pallas.codec.decode<Message>(capture("fetch-block-txs")?)?
+        let seen: u64 = 0
+        if m is .BlockTxs(txs) {
+            for tx in txs {
+                assert tx[0] == 0x84
+                assert tx[tx.len() - 1] == 0xf5
+                seen += 1
+            }
+        }
+        assert seen == 67
+    }
+}
+
+test "block txs roundtrip" {
+    let bytes = pallas.codec.to_vec(Message.BlockTxs([b"\x83\x08\x08\x08".to_vec()]))
+    assert bytes == b"\x82\x04\x81\xd8\x18\x44\x83\x08\x08\x08"
+    assert pallas.codec.decode<Message>(bytes)? is .BlockTxs(_)
+}
+
+test "state transitions and drain" {
+    assert State.new() == State.Idle(.None)
+    assert State.new().apply(.BlockRequest(point()))? == State.AwaitingBlock(point())
+    let body: Vec<u8> = b"\x83\x01\x02\x03"
+    let want = Delivered { eb: point(), response: .Block(body.clone()) }
+    let idle = State.AwaitingBlock(point()).apply(.Block(body.clone()))?
+    assert idle == State.Idle(.Some(want.clone()))
+    assert idle.drain() == Option.Some(want)
+    assert idle == State.Idle(.None)
+    assert idle.drain() is .None
+    let txs = State.AwaitingBlockTxs(point(), bitmaps()).apply(.BlockTxs([body.clone()]))?
+    assert txs.drain() == Option.Some(Delivered { eb: point(), response: .BlockTxs([body]) })
+}
+
+test "awaiting states retain request params" {
+    assert State.new().apply(.BlockTxsRequest(point(), bitmaps()))? == State.AwaitingBlockTxs(point(), bitmaps())
+}
+
+test "every message out of its state is refused" {
+    let messages: Vec<Message> = [.Done, .BlockRequest(point()), .Block([1]), .BlockTxsRequest(point(), bitmaps()), .BlockTxs([])]
+    // One letter per message: what the state becomes, or o/i for InvalidOutbound/InvalidInbound.
+    let table: Vec<(State, str)> = [
+        (.Idle(.None), "DBoTo")
+        (.AwaitingBlock(point()), "iiIii")
+        (.AwaitingBlockTxs(point(), bitmaps()), "iiiiI")
+        (.Done, "ooooo")
+    ]
+    for (state, want) in table {
+        let got = ""
+        for m in messages {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.Idle(_)) => "I"
+                .Ok(.AwaitingBlock(_)) => "B"
+                .Ok(.AwaitingBlockTxs(_, _)) => "T"
+                .Ok(.Done) => "D"
+                .Err(.InvalidOutbound) => "o"
+                .Err(.InvalidInbound) => "i"
+                .Err(_) => "?"
+            })
+        }
+        assert got == want
+    }
+}
+
+test "bitmaps all is msb first" {
+    assert Bitmaps.all(0)?.windows().len() == 0
+    assert Bitmaps.all(1)?.get(0) == Option.Some(1u64 << 63)
+    assert Bitmaps.all(64)?.get(0) == Option.Some(std.u64.MAX)
+    let two = Bitmaps.all(65)?
+    assert pairs(two) == [(0, std.u64.MAX), (1, 1u64 << 63)]
+}
+
+test "bitmaps from indices is msb first" {
+    // tx 0 is bit 63 of window 0; tx 65 is bit 62 of window 1.
+    let b = Bitmaps.from_indices([65, 0, 65])?
+    assert pairs(b) == [(0, 1u64 << 63), (1, 1u64 << 62)]
+    assert Bitmaps.from_indices([5000, 0, 65, 5001])?.windows().len() == 3
+}
+
+test "bitmaps reach the last window and no further" {
+    let whole = Bitmaps.all(MAX_TXS)?
+    assert whole.windows().len() == 65_536
+    assert whole.get(65_535) == Option.Some(std.u64.MAX)
+    assert Bitmaps.from_indices([MAX_TXS - 1])?.get(65_535) == Option.Some(1)
+    assert (try Bitmaps.all(MAX_TXS + 1)) is .Err(TooManyTxs { index: 4_194_305 })
+    assert (try Bitmaps.from_indices([MAX_TXS])) is .Err(TooManyTxs { index: 4_194_304 })
+}
+
+test "bitmaps encode is indefinite" {
+    let b = Bitmaps.new()
+    b.set(1, 0x1_0000)
+    b.set(0, std.u64.MAX)
+    let bytes = pallas.codec.to_vec(b)
+    assert bytes == b"\xbf\x00\x1b\xff\xff\xff\xff\xff\xff\xff\xff\x01\x1a\x00\x01\x00\x00\xff"
+    assert pallas.codec.decode<Bitmaps>(bytes)? == b
+}
+
+test "bitmaps decode accepts definite" {
+    assert pallas.codec.decode<Bitmaps>(b"\xa1\x00\x01")?.get(0) == Option.Some(1)
+}
+
+test "bitmaps with distinct windows decode in either length form" {
+    assert pairs(pallas.codec.decode<Bitmaps>(b"\xbf\x00\x01\x01\x02\xff")?) == [(0, 1), (1, 2)]
+    assert pairs(pallas.codec.decode<Bitmaps>(b"\xa2\x00\x01\x01\x02")?) == [(0, 1), (1, 2)]
+    assert pairs(pallas.codec.decode<Bitmaps>(b"\xa2\x01\x02\x00\x01")?) == [(0, 1), (1, 2)]
+}
+
+test "a request naming one window twice keeps its last bitmap" {
+    provide { std.sys.Host } {
+        let twice = capture("fetch-block-txs-request")?
+        assert twice[51] == 0x01
+        twice[51] = 0x00
+        let m = pallas.codec.decode<Message>(twice)?
+        assert m is .BlockTxsRequest(_, _)
+        if m is .BlockTxsRequest(p, b) {
+            assert p == captured_point()?
+            assert pairs(b) == [(0, 0xe000_0000_0000_0000)]
+        }
+    }
+    assert pairs(pallas.codec.decode<Bitmaps>(b"\xbf\x00\x01\x00\x02\xff")?) == [(0, 2)]
+    assert pairs(pallas.codec.decode<Bitmaps>(b"\xa2\x00\x01\x00\x02")?) == [(0, 2)]
+}
+
+test "bitmaps refuse window numbers over 16 bits and unclosed maps" {
+    for bad in [b"\xa1\x1a\x00\x01\x00\x00\x01".to_vec(), b"\xbf\x00\x01".to_vec(), b"\xa2\x00\x01".to_vec(), b"\xa1\x00\x20".to_vec(), b"\x80".to_vec()] {
+        assert (try pallas.codec.decode<Bitmaps>(bad)).is_err()
+    }
+}

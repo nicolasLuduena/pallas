@@ -1,0 +1,60 @@
+namespace pallas.network2
+
+test "PeerId parses hostname" {
+    assert PeerId.parse("relays-new.cardano-mainnet.iohk.io:3001")? == PeerId { host: "relays-new.cardano-mainnet.iohk.io", port: 3001 }
+}
+
+test "PeerId parses ipv4" {
+    assert PeerId.parse("127.0.0.1:3001")? == PeerId { host: "127.0.0.1", port: 3001 }
+}
+
+test "PeerId parses bracketed ipv6" {
+    assert PeerId.parse("[::1]:3001")? == PeerId { host: "::1", port: 3001 }
+    assert PeerId.parse("[2001:db8::1]:3001")? == PeerId { host: "2001:db8::1", port: 3001 }
+}
+
+test "PeerId rejects unbracketed ipv6" {
+    assert (try PeerId.parse("2001:db8::1:3001")).is_err()
+}
+
+test "PeerId rejects invalid input" {
+    for s in ["", "host", "host:", "host:notaport", "host:70000", "host:65536", "host:-1", "host:99999999999999999999", "[::1]", "[::1]3001", "[::1:3001", ":3001", "[host]:1"] {
+        let r = try PeerId.parse(s)
+        assert r == Result<PeerId, InvalidPeerId>.Err(InvalidPeerId { text: s.clone() })
+    }
+    assert PeerId.parse("host:65535")?.port == 65535
+}
+
+test "PeerId text roundtrips" {
+    for (host, port, text) in [("example.com", 3001u16, "example.com:3001"), ("127.0.0.1", 3001, "127.0.0.1:3001"), ("::1", 3001, "[::1]:3001"), ("2001:db8::1", 6000, "[2001:db8::1]:6000")] {
+        let p = PeerId { host: host.clone(), port }
+        assert p.text() == text
+        assert PeerId.parse(p.text())? == p
+    }
+}
+
+test "well-known constants" {
+    assert MAINNET_MAGIC == 764824073 && TESTNET_MAGIC == 1097911063 && PREVIEW_MAGIC == 2
+    assert PREPROD_MAGIC == 1 && PRE_PRODUCTION_MAGIC == 1 && SANCHONET_MAGIC == 4
+    assert PROTOCOL_CLIENT == 0 && PROTOCOL_SERVER == 0x8000
+}
+
+test "points" {
+    let p = Point.new(7, [0xab, 0xcd])
+    assert p.slot_or_default() == 7 && Point.Origin.slot_or_default() == 0
+    assert p.text() == "(7, abcd)" && Point.Origin.text() == "Origin"
+    assert Error.InvalidInbound.text() == "inbound message is not valid for current state"
+    assert Error.Other("x").text() == "x"
+}
+
+test "a fifo keeps order across pushes at both ends" {
+    let q: Fifo<u64> = Fifo.new()
+    assert q.pop() is .None && q.peek() is .None && q.is_empty()
+    for i in 0..5 { q.push(i) }
+    assert q.peek() == Option.Some(0) && q.pop() == Option.Some(0) && q.peek() == Option.Some(1)
+    q.push(5)
+    q.push_front(100)
+    let got: Vec<u64> = []
+    while q.pop() is .Some(x) { got.push(x) }
+    assert got == [100, 1, 2, 3, 4, 5] && q.len() == 0
+}

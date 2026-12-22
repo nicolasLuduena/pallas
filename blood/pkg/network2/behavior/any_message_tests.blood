@@ -1,0 +1,196 @@
+namespace pallas.network2
+
+priv fn vector_lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("pkg/network2/vectors/$name")?
+    [line.clone() for line in text.lines() if !line.is_empty()]
+}
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    if s == "-" { return [] }
+    std.enc.hex_decode_vec(s)?
+}
+
+test "Rust messages decode and re-encode byte for byte" {
+    provide { std.sys.Host } {
+        let lines = vector_lines("messages.txt")?
+        assert lines.len() == 59
+        for line in lines {
+            let f = line.split(" ")
+            let raw = unhex(f[1])?
+            let rest = raw.clone()
+            let m = AnyMessage.from_payload(std.num.parse_u64(f[0])?.to_u16(), mut rest)
+            assert m is .Some(_) && rest.is_empty()
+            if m is .Some(x) { assert x.payload() == raw && x.channel().to_u64() == std.num.parse_u64(f[0])? }
+        }
+    }
+}
+
+priv fn error_of<T: pallas.codec.Cbor>(raw: Vec<u8>) -> str {
+    try {
+        let d = pallas.codec.Decoder.new(raw)?
+        let _ = T.decode(mut d, raw)?
+        ""
+    } catch { pallas.codec.Error { msg, .. } => msg.clone() }
+}
+
+/// Why `raw` is not a message of `channel`; empty when it is one.
+priv fn decode_error(channel: u16, raw: Vec<u8>) -> str {
+    if channel == handshake.CHANNEL_ID { return error_of<handshake.Message<handshake.n2n.VersionData>>(raw) }
+    if channel == keepalive.CHANNEL_ID { return error_of<keepalive.Message>(raw) }
+    if channel == chainsync.CHANNEL_ID { return error_of<chainsync.Message<chainsync.HeaderContent>>(raw) }
+    if channel == peersharing.CHANNEL_ID { return error_of<peersharing.Message>(raw) }
+    if channel == blockfetch.CHANNEL_ID { return error_of<blockfetch.Message>(raw) }
+    if channel == txsubmission.CHANNEL_ID { return error_of<txsubmission.Message>(raw) }
+    if channel == leiosnotify.CHANNEL_ID { return error_of<leiosnotify.Message>(raw) }
+    error_of<leiosfetch.Message>(raw)
+}
+
+/// Reasons for which this port refuses bytes Rust Pallas accepts. The node refuses them too: its
+/// decoders check the declared array length together with the label, and tag 24.
+/// `Fault.UnexpectedEof` is an array that declares more items than there are bytes left, and
+/// `unexpected break` a break where minicbor skips an item: neither is well-formed CBOR, so the
+/// transport refuses both before a decoder sees them.
+priv const STRICTER: [str; 16] = [
+    "unknown handshake message", "version data has 2, 4 or 5 items", "versions out of order"
+    "unknown keep-alive message", "unknown chain-sync message", "unknown block-fetch message"
+    "unknown tx-submission message", "a header is an array of 2 items", "a tip is an array of 2 items"
+    "a Byron header is [[kind, size], bytes]", "a transaction id is [era, id]"
+    "a transaction is [era, bytes]", "expected [id, size]", "expected tag 24", "Fault.UnexpectedEof"
+    "unexpected break"
+]
+
+priv fn sets_versions_aside(m: AnyMessage) -> bool {
+    match m {
+        .Handshake(.Propose(t)) => t.undecoded().len() > 0
+        .Handshake(.QueryReply(t)) => t.undecoded().len() > 0
+        _ => false
+    }
+}
+
+test "damaged messages: agree with Rust, except where the node sides with us" {
+    provide { std.sys.Host } {
+        let agreed: u64 = 0
+        let stricter: u64 = 0
+        let looser: u64 = 0
+        let reread: u64 = 0
+        for line in vector_lines("mutations.txt")? {
+            let f = line.split(" ")
+            let channel = std.num.parse_u64(f[0])?.to_u16()
+            let raw = unhex(f[1])?
+            let rest = raw.clone()
+            let m = AnyMessage.from_payload(channel, mut rest)
+            match m {
+                .Some(x) if f[2] == "ok" => {
+                    let want = if f[3] == "=" { raw.clone() } else { unhex(f[3])? }
+                    if x.payload() == want && raw.len() - rest.len() == std.num.parse_u64(f[4])? {
+                        agreed += 1
+                    } else {
+                        // Rust ignores the array length of version data, so it reads an empty
+                        // array as holding the items after it.
+                        assert sets_versions_aside(x)
+                        reread += 1
+                    }
+                }
+                .Some(x) => {
+                    // Rust fails a whole version table over one entry it cannot read.
+                    assert sets_versions_aside(x) || x.payload().len() < raw.len()
+                    assert x is .Handshake(.Propose(_) | .QueryReply(_))
+                    looser += 1
+                }
+                .None => {
+                    assert rest == raw
+                    if f[2] == "ok" {
+                        let why = decode_error(channel, raw)
+                        let known = false
+                        for s in STRICTER { if s == why { known = true } }
+                        if !known { std.sys.Stdio.eprintln("$line: $why") }
+                        assert known
+                        stricter += 1
+                    } else {
+                        agreed += 1
+                    }
+                }
+            }
+        }
+        assert agreed + stricter + looser + reread == 14_660
+        assert (stricter, looser, reread) == (445, 271, 4)
+    }
+}
+
+test "a message cut at any byte is not a message, and nothing is consumed" {
+    provide { std.sys.Host } {
+        for line in vector_lines("messages.txt")? {
+            let f = line.split(" ")
+            let channel = std.num.parse_u64(f[0])?.to_u16()
+            let raw = unhex(f[1])?
+            for cut in 0..raw.len() {
+                let part = std.slice.to_vec(raw[..cut])
+                assert AnyMessage.from_payload(channel, mut part) is .None
+                assert part.len() == cut
+            }
+        }
+    }
+}
+
+test "bytes after a message are left alone" {
+    let raw: Vec<u8> = b"\x82\x00\x07\x81\x02\xff"
+    assert AnyMessage.from_payload(8, mut raw) == Option.Some(AnyMessage.KeepAlive(.KeepAlive(7)))
+    assert raw == b"\x81\x02\xff"
+    assert AnyMessage.from_payload(8, mut raw) == Option.Some(AnyMessage.KeepAlive(.Done))
+    assert AnyMessage.from_payload(8, mut raw) is .None && raw == b"\xff"
+    assert AnyMessage.from_payload(999, mut raw) is .None && raw.is_empty()
+}
+
+test "headers that claim huge lengths fail at every place a length is read" {
+    // Each line is a channel and the bytes before the claimed length; `5b`, `7b`, `9b` and `bb`
+    // open strings, text, lists and maps of 2^64 - 1 items.
+    let cases: Vec<(u16, Vec<u8>)> = [
+        (0, b"\x82\x00\xbb"), (0, b"\x82\x03\xbb"), (0, b"\x82\x02\x82\x00\x9b"), (0, b"\x82\x02\x83\x01\x0e\x7b"), (0, b"\x9b")
+        (2, b"\x82\x04\x9b"), (2, b"\x83\x02\x82\x06\xd8\x18\x5b"), (2, b"\x83\x03\x82\x01\x5b"), (2, b"\x83\x05\x9b")
+        (3, b"\x82\x04\xd8\x18\x5b"), (3, b"\x83\x00\x82\x01\x5b")
+        (4, b"\x82\x01\x9b"), (4, b"\x82\x02\x9b"), (4, b"\x82\x03\x9b"), (4, b"\x82\x02\x9f\x82\x06\x5b"), (4, b"\x82\x03\x9f\x82\x06\xd8\x18\x5b")
+        (8, b"\x9b"), (10, b"\x82\x01\x9b"), (10, b"\x82\x01\x9f\x9b")
+        (18, b"\x82\x04\x5b"), (18, b"\x82\x04\x9b"), (18, b"\x82\x04\xbb"), (18, b"\x82\x07\x9b"), (18, b"\x83\x05\x82\x01\x5b")
+        (19, b"\x82\x02\xbb"), (19, b"\x83\x03\x80\xbb"), (19, b"\x82\x04\x9b"), (19, b"\x82\x04\x81\xd8\x18\x5b")
+    ]
+    for (channel, start) in cases {
+        for claim in [0xffff_ffff_ffff_ffffu64, 0x7fff_ffff_ffff_ffff, 0x1_0000_0000] {
+            let raw = start.clone()
+            raw.push_u64_be(claim)
+            for _ in 0..40 { raw.push(0) }
+            let len = raw.len()
+            assert AnyMessage.from_payload(channel, mut raw) is .None
+            assert raw.len() == len
+        }
+    }
+}
+
+test "deep nesting fails or is skipped, and never overflows the stack" {
+    // Places that keep raw CBOR, and places that expect something else.
+    let starts: Vec<(u16, Vec<u8>)> = [
+        (18, b"\x82\x04"), (18, b"\x82\x07\x81"), (19, b"\x82\x02"), (0, b"\x82\x00\xa1\x0e"), (0, b"\x82\x00"), (2, b"\x83\x02"), (2, b"\x82\x04")
+        (3, b"\x83\x00"), (4, b"\x82\x01"), (8, b""), (10, b"\x82\x01"), (19, b"\x83\x03\x80"), (19, b"\x82\x04")
+    ]
+    for (channel, start) in starts {
+        for (byte, close) in [(0x81u8, 0u8), (0x9f, 1), (0xc1, 0), (0xbf, 2)] {
+            let raw = start.clone()
+            for _ in 0..200_000 {
+                raw.push(byte)
+                if close == 2 { raw.push(0) }
+            }
+            let part = raw.clone()
+            assert AnyMessage.from_payload(channel, mut part) is .None
+            raw.push(0)
+            if close > 0 { for _ in 0..200_000 { raw.push(0xff) } }
+            let m = AnyMessage.from_payload(channel, mut raw)
+            // Only a version entry with nonsense for data can be passed over.
+            if m is .Some(x) { assert sets_versions_aside(x) }
+        }
+    }
+}
+
+test "limits match the network specification" {
+    let want: Vec<(u16, u64)> = [(0, 5_760), (2, 65_535), (3, 2_500_000), (4, 2_500_000), (8, 65_535), (10, 5_752), (18, 65_535), (19, 16_777_216)]
+    for (channel, limit) in want { assert size_limit(channel) == Option.Some(limit) }
+    assert size_limit(999) is .None
+}

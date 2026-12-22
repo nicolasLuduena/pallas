@@ -1,0 +1,47 @@
+namespace pallas.network2.chainsync
+
+test "header content of both kinds" {
+    let byron: Vec<u8> = b"\x82\x00\x82\x82\x01\x19\x02\x00\xd8\x18\x42\x81\x00"
+    let h = pallas.codec.decode<HeaderContent>(byron)?
+    assert h == HeaderContent.Byron { kind: 1, size: 512, cbor: b"\x81\x00" }
+    assert h.variant() == 0 && h.cbor() == b"\x81\x00" && pallas.codec.to_vec(h) == byron
+    let later: Vec<u8> = b"\x82\x06\xd8\x18\x41\x80"
+    let h = pallas.codec.decode<HeaderContent>(later)?
+    assert h.variant() == 6 && h.cbor() == b"\x80" && pallas.codec.to_vec(h) == later
+    let bad: Vec<Vec<u8>> = [
+        b"\x81\x06", b"\x82\x06\x41\x80", b"\x82\x06\xd8\x19\x41\x80", b"\x82\x06\xd8\x18\x80", b"\x82\x19\x01\x00\xd8\x18\x41\x80"
+        b"\x82\x00\xd8\x18\x41\x80", b"\x82\x00\x82\x01\xd8\x18\x41\x80", b"\x82\x00\x82\x82\x19\x01\x00\x01\xd8\x18\x41\x80"
+        b"\x82\x06\xd8\x18\x5b\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+    ]
+    for b in bad { assert (try pallas.codec.decode<HeaderContent>(b)).is_err() }
+}
+
+test "block content is a wrapped byte string" {
+    let raw: Vec<u8> = b"\xd8\x18\x43\x82\x01\x02"
+    let b = pallas.codec.decode<BlockContent>(raw)?
+    assert b.bytes == b"\x82\x01\x02" && pallas.codec.to_vec(b) == raw
+    for bad in [b"\x43\x82\x01\x02".to_vec(), b"\xd8\x18\x82\x01\x02".to_vec(), b"\xd8\x18\x43\x82\x01".to_vec()] {
+        assert (try pallas.codec.decode<BlockContent>(bad)).is_err()
+    }
+}
+
+test "skipped content steps over one item and writes null" {
+    let m = pallas.codec.decode<Message<SkippedContent>>(b"\x83\x02\x83\x01\x82\x02\x03\x41\x00\x82\x80\x07")?
+    assert m == Message<SkippedContent>.RollForward(SkippedContent {}, Tip { point: .Origin, block_no: 7 })
+    assert pallas.codec.to_vec(m) == b"\x83\x02\xf6\x82\x80\x07"
+    assert (try pallas.codec.decode<SkippedContent>(b"\xff")).is_err()
+    assert (try pallas.codec.decode<SkippedContent>(b"\x83\x01")).is_err()
+}
+
+test "tips and points of wrong shapes" {
+    assert pallas.codec.decode<Tip>(b"\x82\x82\x05\x41\xaa\x09")? == Tip { point: .Specific(5, [0xaa]), block_no: 9 }
+    for bad in [b"\x81\x80".to_vec(), b"\x83\x80\x01\x02".to_vec(), b"\x82\x80\x20".to_vec(), b"\x82\x81\x05\x01".to_vec(), b"\x82\x83\x05\x41\xaa\x01\x01".to_vec(), b"\x82\x82\x05\x05\x01".to_vec(), b"\x82\x9f\xff\x01".to_vec()] {
+        assert (try pallas.codec.decode<Tip>(bad)).is_err()
+    }
+}
+
+test "a list of points with a huge length fails without reserving memory" {
+    assert (try pallas.codec.decode<Message<u64>>(b"\x82\x04\x9b\xff\xff\xff\xff\xff\xff\xff\xff\x80")).is_err()
+    assert (try pallas.codec.decode<Message<u64>>(b"\x82\x04\x9a\x7f\xff\xff\xff\x80\x80")).is_err()
+    assert pallas.codec.decode<Message<u64>>(b"\x82\x04\x9f\x80\xff")? == Message<u64>.FindIntersect([.Origin])
+}

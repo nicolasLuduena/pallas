@@ -1,0 +1,41 @@
+namespace pallas.network2.peersharing
+
+test "an IPv4 address is one little-endian word" {
+    // `network` keeps 10.0.0.1 as the four bytes 0a 00 00 01 read by a little-endian machine:
+    // 0x0100000a. `encodeRemoteAddress` in ouroboros-network writes that number.
+    let a = PeerAddress.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 3001)
+    let raw: Vec<u8> = b"\x83\x00\x1a\x01\x00\x00\x0a\x19\x0b\xb9"
+    assert pallas.codec.to_vec(a) == raw
+    assert pallas.codec.decode<PeerAddress>(raw)? == a
+    assert a.peer_id().text() == "10.0.0.1:3001"
+}
+
+test "an IPv6 address is four big-endian words" {
+    let a = PeerAddress.V6(std.sys.Ipv6Addr.parse("2001:db8:1:2:3:4:5:6")?, 443)
+    let raw: Vec<u8> = b"\x86\x01\x1a\x20\x01\x0d\xb8\x1a\x00\x01\x00\x02\x1a\x00\x03\x00\x04\x1a\x00\x05\x00\x06\x19\x01\xbb"
+    assert pallas.codec.to_vec(a) == raw
+    assert pallas.codec.decode<PeerAddress>(raw)? == a
+    assert a.peer_id().text() == "[2001:db8:1:2:3:4:5:6]:443"
+}
+
+test "both list lengths and both address lengths are read" {
+    let v6 = PeerAddress.V6(std.sys.Ipv6Addr.LOCALHOST, 3001)
+    let v4 = PeerAddress.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 3001)
+    let want = Message.SharePeers([v6, v4])
+    // 0x88: the count released Pallas encoders declare for the six items of an IPv6 address.
+    assert pallas.codec.decode<Message>(b"\x82\x01\x9f\x88\x01\x00\x00\x00\x01\x19\x0b\xb9\x83\x00\x1a\x01\x00\x00\x0a\x19\x0b\xb9\xff")? == want
+    assert pallas.codec.decode<Message>(b"\x82\x01\x82\x86\x01\x00\x00\x00\x01\x19\x0b\xb9\x83\x00\x1a\x01\x00\x00\x0a\x19\x0b\xb9")? == want
+}
+
+test "wrong shapes are refused" {
+    let addresses: Vec<Vec<u8>> = [
+        b"\x83\x02\x01\x01", b"\x82\x00\x01", b"\x83\x00\x1b\x00\x00\x00\x01\x00\x00\x00\x00\x01", b"\x83\x00\x01\x1a\x00\x01\x00\x00"
+        b"\x83\x00\x41\x01\x01", b"\x86\x01\x00\x00\x00\x01", b"\x86\x01\x00\x00\x00\x20\x01", b"\x00", b"\x80"
+    ]
+    for b in addresses { assert (try pallas.codec.decode<PeerAddress>(b)).is_err() }
+    let messages: Vec<Vec<u8>> = [
+        b"\x82\x00\x19\x01\x00", b"\x82\x00\x20", b"\x82\x01\x00", b"\x81\x03", b"\x82\x01\x9b\xff\xff\xff\xff\xff\xff\xff\xff\x83\x00\x01\x01"
+        b"\x82\x01\x9f\x83\x00\x01\x01", b"\xa1\x00\x01"
+    ]
+    for b in messages { assert (try pallas.codec.decode<Message>(b)).is_err() }
+}

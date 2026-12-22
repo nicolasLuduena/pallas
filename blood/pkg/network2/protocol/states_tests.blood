@@ -1,0 +1,208 @@
+/// State machines against the network specification: every message in every state.
+namespace pallas.network2
+
+priv fn pt(slot: u64) -> Point { .Specific(slot, [0xABu8; 32].to_vec()) }
+
+/// Letter for a refused message.
+priv fn refused(e: Error) -> str {
+    match e {
+        .InvalidOutbound => "o"
+        .InvalidInbound => "i"
+        _ => "?"
+    }
+}
+
+test "block-fetch: every message in every state" {
+    let range = BlockRange { from: .Origin, to: pt(9) }
+    let messages: Vec<blockfetch.Message> = [.RequestRange(range.clone()), .ClientDone, .StartBatch, .NoBlocks, .Block([1, 2]), .BatchDone]
+    let table: Vec<(blockfetch.State, str)> = [
+        (.Idle, "BDoooo")
+        (.Busy(range.clone()), "iiSIii")
+        (.Streaming(.None), "iiiiSI")
+        (.Streaming(.Some([7])), "iiiiSI")
+        (.Done, "oooooo")
+    ]
+    for (state, want) in table {
+        let got = ""
+        for m in messages {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.Idle) => "I"
+                .Ok(.Busy(r)) => if r == range { "B" } else { "?" }
+                .Ok(.Streaming(_)) => "S"
+                .Ok(.Done) => "D"
+                .Err(e) => refused(e)
+            })
+        }
+        assert got == want
+    }
+}
+
+test "block-fetch: a block is handed out once" {
+    let s = blockfetch.State.Streaming(.None).apply(.Block([1, 2]))?
+    assert s.drain_block() == Option.Some([1, 2])
+    assert s == blockfetch.State.Streaming(.None)
+    assert s.drain_block() is .None
+    let idle = blockfetch.State.new()
+    assert idle.drain_block() is .None && idle == blockfetch.State.Idle
+}
+
+test "chain-sync: every message in every state" {
+    let tip = chainsync.Tip { point: pt(5), block_no: 3 }
+    let messages: Vec<chainsync.Message<u64>> = [
+        .RequestNext
+        .AwaitReply
+        .RollForward(77, tip.clone())
+        .RollBackward(pt(4), tip.clone())
+        .FindIntersect([pt(1)])
+        .IntersectFound(pt(1), tip.clone())
+        .IntersectNotFound(tip.clone())
+        .Done
+    ]
+    let table: Vec<(chainsync.State<u64>, str)> = [
+        (.Idle(.New), "CiiiFiiD")
+        (.Idle(.Drained), "CiiiFiiD")
+        (.CanAwait, "iMcriiii")
+        (.MustReply, "iicriiii")
+        (.Intersect([pt(1)]), "iiiiifni")
+        (.Done, "iiiiiiii")
+    ]
+    for (state, want) in table {
+        let got = ""
+        for m in messages {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.CanAwait) => "C"
+                .Ok(.MustReply) => "M"
+                .Ok(.Intersect(points)) => if points == [pt(1)] { "F" } else { "?" }
+                .Ok(.Done) => "D"
+                .Ok(.Idle(.Content(c, t))) => if c == 77 && t == tip { "c" } else { "?" }
+                .Ok(.Idle(.Rollback(p, t))) => if p == pt(4) && t == tip { "r" } else { "?" }
+                .Ok(.Idle(.Intersection(p, t))) => if p == pt(1) && t == tip { "f" } else { "?" }
+                .Ok(.Idle(.NoIntersection(t))) => if t == tip { "n" } else { "?" }
+                .Ok(.Idle(_)) => "?"
+                .Err(e) => refused(e)
+            })
+        }
+        assert got == want
+    }
+}
+
+test "chain-sync: idle data is drained once" {
+    let s: chainsync.State<u64> = chainsync.State.new()
+    assert s.is_new() && s.is_idle() && !s.is_drained()
+    assert s.drain() == Option.Some(chainsync.Data<u64>.New)
+    assert s.is_drained() && !s.is_new()
+    let busy: chainsync.State<u64> = .CanAwait
+    assert busy.drain() is .None && busy == chainsync.State<u64>.CanAwait
+}
+
+test "tx-submission: every message in every state" {
+    let id = txsubmission.EraTxId { era: 6, id: [1, 2] }
+    let sized = txsubmission.TxIdAndSize { id: id.clone(), size: 9 }
+    let body = txsubmission.EraTxBody { era: 6, body: [0x80] }
+    let messages: Vec<txsubmission.Message> = [
+        .Init
+        .RequestTxIds { blocking: true, ack: 0, req: 2 }
+        .RequestTxIds { blocking: false, ack: 0, req: 2 }
+        .ReplyTxIds([])
+        .ReplyTxIds([sized.clone(), sized.clone()])
+        .ReplyTxIds([sized.clone(), sized.clone(), sized.clone()])
+        .RequestTxs([id.clone()])
+        .ReplyTxs([])
+        .ReplyTxs([body.clone()])
+        .ReplyTxs([body.clone(), body.clone()])
+        .Done
+    ]
+    let table: Vec<(txsubmission.State, str)> = [
+        (.Init, "Iiiiiiiiiii")
+        (.Idle(.Empty), "ibniiiTiiii")
+        (.TxIdsBlocking(2), "iiiiSiiiiiD")
+        (.TxIdsNonBlocking(2), "iiiSSiiiiii")
+        (.Txs(1), "iiiiiiixxii")
+        (.Done, "iiiiiiiiiii")
+    ]
+    for (state, want) in table {
+        let got = ""
+        for m in messages {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.Idle(.Empty)) => "I"
+                .Ok(.Idle(.TxIds(_))) => "S"
+                .Ok(.Idle(.Txs(_))) => "x"
+                .Ok(.TxIdsBlocking(2)) => "b"
+                .Ok(.TxIdsNonBlocking(2)) => "n"
+                .Ok(.Txs(1)) => "T"
+                .Ok(.Done) => "D"
+                .Ok(_) => "?"
+                .Err(e) => refused(e)
+            })
+        }
+        assert got == want
+    }
+    let s = txsubmission.State.Txs(1).apply(.ReplyTxs([body.clone()]))?
+    assert s.drain() == txsubmission.Reply.Txs([body])
+    assert s.drain() is .Empty && s == txsubmission.State.Idle(.Empty)
+}
+
+test "peer-sharing: every message in every state" {
+    let peers: Vec<peersharing.PeerAddress> = [.V4(std.sys.Ipv4Addr.LOCALHOST, 1)]
+    let messages: Vec<peersharing.Message> = [.ShareRequest(3), .SharePeers(peers.clone()), .Done]
+    let table: Vec<(peersharing.State, str)> = [
+        (.Idle(.Empty), "BoD")
+        (.Idle(.Response(peers.clone())), "BoD")
+        (.Busy(3), "iRi")
+        (.Done, "ooo")
+    ]
+    for (state, want) in table {
+        let got = ""
+        for m in messages {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.Busy(3)) => "B"
+                .Ok(.Idle(.Response(p))) => if p == peers { "R" } else { "?" }
+                .Ok(.Done) => "D"
+                .Ok(_) => "?"
+                .Err(e) => refused(e)
+            })
+        }
+        assert got == want
+    }
+}
+
+test "handshake: every message in every state" {
+    let table = handshake.n2n.v11_and_above(MAINNET_MAGIC)
+    let data = handshake.n2n.VersionData.new(MAINNET_MAGIC, false, .Some(1), .Some(false))
+    let reason = handshake.RefuseReason.Refused(14, "no")
+    let messages: Vec<handshake.Message<handshake.n2n.VersionData>> = [
+        .Propose(table.clone())
+        .Accept(14, data)
+        .Accept(99, data)
+        .Refuse(reason.clone())
+        .QueryReply(table.clone())
+    ]
+    let states: Vec<(handshake.State<handshake.n2n.VersionData>, str)> = [
+        (.Propose, "Coooo")
+        (.Confirm(table.clone()), "iAiRQ")
+        (.Done(.Rejected(reason.clone())), "iiiii")
+    ]
+    for (state, want) in states {
+        let got = ""
+        for m in messages {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.Propose) => "P"
+                .Ok(.Confirm(t)) => if t == table { "C" } else { "?" }
+                .Ok(.Done(.Accepted(14, d))) => if d == data { "A" } else { "?" }
+                .Ok(.Done(.Rejected(r))) => if r == reason { "R" } else { "?" }
+                .Ok(.Done(.QueryReply(t))) => if t == table { "Q" } else { "?" }
+                .Ok(_) => "?"
+                .Err(e) => refused(e)
+            })
+        }
+        assert got == want
+    }
+    let done = states[1].0.apply(messages[1])?
+    assert done.accepted_version() == Option.Some(14)
+    assert states[0].0.accepted_version() is .None
+}

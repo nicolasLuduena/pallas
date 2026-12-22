@@ -17,7 +17,7 @@ pub struct VersionEntry<D> {
 @derive(Eq)
 pub struct VersionTable<D> {
     priv entries: Vec<VersionEntry<D>>
-    /// Versions received with data this port cannot read, in ascending order.
+    /// Versions received with data this port cannot read, in the order they came.
     priv undecoded: Vec<u64>
 }
 
@@ -127,23 +127,27 @@ priv fn encode_table<D: pallas.codec.Cbor>(x: VersionTable<D>, mut e: cbor.Encod
     }
 }
 
-/// Like the node: only definite-length maps, versions in ascending order. A version whose data
-/// does not decode is set aside rather than failing the table, so peers can offer versions this
-/// port does not know.
+/// Like the node (`decodeVersions` in ouroboros-network): only definite-length maps; the versions
+/// it understands must be in ascending order; the ones it does not are passed over, so peers can
+/// offer versions this port does not know.
 priv fn decode_table<D: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> VersionTable<D> fails { pallas.codec.Error } {
     let out: VersionTable<D> = VersionTable.new()
     let start = d
     let n = d.map(data)? ?? { fail start.error("a version table has a definite length") }
-    let last: Option<u64> = .None
     for _ in 0..n {
         let at_key = d
+        if !(d.peek(data)? is cbor.Kind.Unsigned) {
+            let _ = pallas.network2.wire.take_raw(mut d, data)?
+            let _ = pallas.network2.wire.take_raw(mut d, data)?
+            continue
+        }
         let version = d.u64(data)?
-        if last is .Some(before) && before >= version { fail at_key.error("versions out of order") }
-        last = .Some(version)
         let own = d
         let _ = pallas.network2.wire.take_raw(mut d, data)?
         let read = try D.decode(mut own, data)
         if own.at() == d.at() && read is .Ok(v) {
+            let known = out.entries.len()
+            if known > 0 && out.entries[known - 1].version >= version { fail at_key.error("versions out of order") }
             out.entries.push(VersionEntry { version, data: v })
         } else {
             out.undecoded.push(version)

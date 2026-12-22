@@ -1,0 +1,107 @@
+namespace pallas.network2.leiosnotify
+
+priv fn point() -> pallas.network2.Point { .Specific(42, [0xABu8; 32].to_vec()) }
+
+priv fn captured_point() -> pallas.network2.Point fails { std.Malformed } {
+    .Specific(353, std.enc.hex_decode_vec("a085f5ee18bce08a1a9393a54c8bcb6e237ab5d1270681cd4b36648b1d099b8b")?)
+}
+
+priv fn every_message() -> Vec<Message> {
+    [
+        .Done
+        .Quit
+        .Canceled
+        .RequestNext
+        .BlockAnnouncement(b"\x83\x01\x02\x03".to_vec())
+        .BlockOffer(point(), 12345)
+        .BlockTxsOffer(point())
+        .Votes([b"\x84\x09\x08\x07\x06".to_vec(), b"\x84\x05\x04\x03\x02".to_vec()])
+    ]
+}
+
+test "message roundtrips" {
+    for m in every_message() { assert pallas.codec.decode<Message>(pallas.codec.to_vec(m))? == m }
+}
+
+test "captured messages decode by their numbers" {
+    provide { std.sys.Host } {
+        let raw: Vec<Vec<u8>> = []
+        let msgs: Vec<Message> = []
+        for name in ["request-next", "announcement", "offer", "txs-offer", "votes"] {
+            let bytes = std.sys.Fs.read("../test_data/leios-rc-2026w42/notify-$name.cbor")?
+            let m = pallas.codec.decode<Message>(bytes)?
+            assert pallas.codec.to_vec(m) == bytes
+            raw.push(bytes)
+            msgs.push(m)
+        }
+        assert msgs[0] == Message.RequestNext
+        assert msgs[1] == Message.BlockAnnouncement(std.slice.to_vec(raw[1][2..]))
+        assert msgs[2] == Message.BlockOffer(captured_point()?, 3665)
+        assert msgs[3] == Message.BlockTxsOffer(captured_point()?)
+        assert msgs[4] is .Votes(votes) && votes.len() == 1
+    }
+}
+
+test "state transitions and drain" {
+    let s = State.new()
+    assert s == State.Idle(.None)
+    s = s.apply(.RequestNext)?
+    assert s == State.Busy
+    s = s.apply(.BlockTxsOffer(point()))?
+    assert s == State.Idle(.Some(.BlockTxsOffer(point())))
+    assert s.drain() == Option.Some(Notification.BlockTxsOffer(point()))
+    assert s == State.Idle(.None)
+    assert s.drain() is .None
+    s = s.apply(.Quit)?
+    assert s == State.Quit
+    assert s.drain() is .None
+    assert s.apply(.Done)? == State.Done
+}
+
+test "each notification reaches the idle state" {
+    let want: Vec<Notification> = [
+        .BlockAnnouncement(b"\x83\x01\x02\x03".to_vec())
+        .BlockOffer(point(), 12345)
+        .BlockTxsOffer(point())
+        .Votes([b"\x84\x09\x08\x07\x06".to_vec(), b"\x84\x05\x04\x03\x02".to_vec()])
+    ]
+    let msgs = every_message()
+    for i in 0..4 { assert State.Busy.apply(msgs[4 + i])? == State.Idle(.Some(want[i].clone())) }
+}
+
+test "termination messages take their numbers and states" {
+    assert pallas.codec.to_vec(Message.Done) == b"\x81\x00"
+    assert pallas.codec.to_vec(Message.Quit) == b"\x81\x01"
+    assert pallas.codec.to_vec(Message.Canceled) == b"\x81\x02"
+    let pending = State.Idle(.Some(.BlockTxsOffer(point())))
+    assert pending.apply(.Quit)? == State.Quit
+    assert State.Busy.apply(.Canceled)? == State.Idle(.None)
+}
+
+test "every message out of its state is refused" {
+    // One letter per message of `every_message`: what the state becomes, or o/i for
+    // InvalidOutbound/InvalidInbound.
+    let table: Vec<(State, str)> = [
+        (.Idle(.None), "oQoBoooo")
+        (.Idle(.Some(.BlockTxsOffer(point()))), "oQoBoooo")
+        (.Busy, "iiIiIIII")
+        (.Quit, "Diiiiiii")
+        (.Done, "oooooooo")
+    ]
+    for (state, want) in table {
+        let got = ""
+        for m in every_message() {
+            let next = try state.apply(m)
+            got.push(match next {
+                .Ok(.Idle(_)) => "I"
+                .Ok(.Busy) => "B"
+                .Ok(.Quit) => "Q"
+                .Ok(.Done) => "D"
+                .Err(.InvalidOutbound) => "o"
+                .Err(.InvalidInbound) => "i"
+                .Err(_) => "?"
+            })
+        }
+        assert got == want
+    }
+}

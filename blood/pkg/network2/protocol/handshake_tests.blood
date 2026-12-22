@@ -1,0 +1,127 @@
+namespace pallas.network2.handshake
+
+priv fn vector(file: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    for line in std.sys.Fs.read_text("pkg/network2/vectors/$file")?.lines() {
+        let f = line.split(" ")
+        if f[0] == name { return std.enc.hex_decode_vec(f[1])? }
+    }
+    fail std.NotFound {}
+}
+
+test "blueprint messages roundtrip" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/network2/vectors/blueprint_handshake.txt")?.lines() {
+            if line.is_empty() { continue }
+            let raw = std.enc.hex_decode_vec(line)?
+            assert pallas.codec.to_vec(pallas.codec.decode<Message<pallas.codec.AnyCbor>>(raw)?) == raw
+            let typed = pallas.codec.decode<Message<n2n.VersionData>>(raw)?
+            assert pallas.codec.to_vec(typed) == raw
+            if typed is .Propose(t) { assert t.undecoded().len() == 0 }
+            seen += 1
+        }
+        assert seen == 5
+    }
+}
+
+test "version tables are the ones Rust builds" {
+    provide { std.sys.Host } {
+        let m = pallas.network2.MAINNET_MAGIC
+        assert pallas.codec.to_vec(Message.Propose(n2c.v1_and_above(m))) == vector("version_tables.txt", "v1")?
+        assert pallas.codec.to_vec(Message.Propose(n2c.v10_and_above(2))) == vector("version_tables.txt", "v10")?
+        assert pallas.codec.to_vec(Message.Propose(n2c.only_v10(1))) == vector("version_tables.txt", "only10")?
+        assert pallas.codec.to_vec(Message.Propose(n2c.v15_with_query(1))) == vector("version_tables.txt", "query15")?
+        assert pallas.codec.to_vec(Message.Propose(n2n.v7_to_v10(2))) == vector("version_tables.txt", "n7to10")?
+        assert pallas.codec.to_vec(Message.Propose(n2n.v7_and_above(2))) == vector("version_tables.txt", "n7")?
+        assert pallas.codec.to_vec(Message.Propose(n2n.v11_and_above_with_query(2, true))) == vector("version_tables.txt", "n11q")?
+        assert n2n.v4_and_above(2) == n2n.v7_and_above(2) && n2n.v6_and_above(2) == n2n.v7_and_above(2)
+        assert n2n.v11_and_above(2) == n2n.v11_and_above_with_query(2, false)
+        for name in ["v1", "v10", "only10", "query15"] {
+            let raw = vector("version_tables.txt", name)?
+            assert pallas.codec.to_vec(pallas.codec.decode<Message<n2c.VersionData>>(raw)?) == raw
+        }
+    }
+}
+
+test "a table is sorted, and inserting twice replaces" {
+    let t: VersionTable<n2c.VersionData> = VersionTable.new()
+    assert t.is_empty()
+    for v in [9u64, 3, 7, 3] { t.insert(v, n2c.VersionData { network_magic: v, query: .None }) }
+    t.insert(7, n2c.VersionData { network_magic: 70, query: .Some(true) })
+    assert t.versions() == [3, 7, 9]
+    assert t.get(7) is .Some(d) && d.network_magic == 70
+    assert t.get(8) is .None && !t.is_empty()
+}
+
+test "a proposal with version 17 data is read whole" {
+    // The table a node built from ouroboros-network main proposes (node-to-node-version-data-v17.cddl).
+    let raw: Vec<u8> = b"\x82\x00\xa2\x0e\x84\x02\xf4\x01\xf4\x11\x85\x02\xf4\x01\xf4\xf5"
+    let m = pallas.codec.decode<Message<n2n.VersionData>>(raw)?
+    assert pallas.codec.to_vec(m) == raw
+    assert m is .Propose(_)
+    if m is .Propose(t) {
+        assert t.versions() == [14, 17] && t.undecoded().len() == 0
+        assert t.get(17) is .Some(d) && d.extra == n2n.Extra.Peras { peer_sharing: 1, query: false, peras_support: true }
+    }
+}
+
+test "versions this port cannot read are set aside" {
+    // 14 as usual; 20 with six fields; a text key; 21 with a map.
+    let raw: Vec<u8> = b"\x82\x00\xa4\x0e\x84\x02\xf4\x01\xf4\x14\x86\x02\xf4\x01\xf4\xf5\x00\x61\x78\x01\x15\xa1\x00\x01"
+    let m = pallas.codec.decode<Message<n2n.VersionData>>(raw)?
+    assert m is .Propose(_)
+    if m is .Propose(t) {
+        assert t.versions() == [14]
+        assert t.undecoded() == [20, 21]
+    }
+}
+
+test "version tables the node refuses" {
+    let bad: Vec<Vec<u8>> = [
+        b"\x82\x00\xa2\x0e\x84\x02\xf4\x01\xf4\x0d\x84\x02\xf4\x01\xf4" // descending
+        b"\x82\x00\xa2\x0e\x84\x02\xf4\x01\xf4\x0e\x84\x02\xf4\x01\xf4" // twice
+        b"\x82\x00\xbf\x0e\x84\x02\xf4\x01\xf4\xff" // indefinite length
+        b"\x82\x00\xa2\x0e\x84\x02\xf4\x01\xf4" // an entry short
+        b"\x82\x00\xbb\xff\xff\xff\xff\xff\xff\xff\xff\x0e\x84\x02\xf4\x01\xf4"
+        b"\x82\x00\x80"
+        b"\x82\x04\xa0"
+        b"\x83\x00\xa0\x00"
+    ]
+    for b in bad { assert (try pallas.codec.decode<Message<n2n.VersionData>>(b)).is_err() }
+}
+
+test "version data wrong shapes" {
+    let n2n_bad: Vec<Vec<u8>> = [
+        b"\x80", b"\x81\x02", b"\x83\x02\xf4\x01", b"\x86\x02\xf4\x01\xf4\xf4\xf4", b"\x9f\x02\xf4\xff"
+        b"\x82\xf4\xf4", b"\x82\x02\x01", b"\x84\x02\xf4\xf4\xf4", b"\x84\x02\xf4\x19\x01\x00\xf4", b"\x85\x02\xf4\x01\xf4\x01", b"\x02"
+    ]
+    for b in n2n_bad { assert (try pallas.codec.decode<n2n.VersionData>(b)).is_err() }
+    let n2c_bad: Vec<Vec<u8>> = [b"\x80", b"\x81\x02", b"\x83\x02\xf4\xf4", b"\x82\x02\x01", b"\x82\xf4\x02", b"\x20", b"\xf4", b"\x61\x31"]
+    for b in n2c_bad { assert (try pallas.codec.decode<n2c.VersionData>(b)).is_err() }
+}
+
+test "refuse reasons wrong shapes" {
+    let bad: Vec<Vec<u8>> = [
+        b"\x82\x00\x01", b"\x82\x00\x81\xf4", b"\x83\x01\x0e\x43abc", b"\x83\x02\xf4\x61\x61", b"\x82\x03\x00", b"\x82\x02\x0e"
+        b"\x82\x00\x9b\xff\xff\xff\xff\xff\xff\xff\xff\x01", b"\x83\x02\x0e\x7b\xff\xff\xff\xff\xff\xff\xff\xff\x61"
+    ]
+    for b in bad { assert (try pallas.codec.decode<RefuseReason>(b)).is_err() }
+    assert pallas.codec.decode<RefuseReason>(b"\x82\x00\x80")? == RefuseReason.VersionMismatch([])
+}
+
+test "agreement follows the node's acceptableVersion" {
+    let full = n2n.VersionData.new(1, false, .Some(1), .Some(false))
+    let quiet = n2n.VersionData.new(1, true, .Some(0), .Some(false))
+    let asking = n2n.VersionData.new(1, false, .Some(1), .Some(true))
+    assert full.agree(full) == Option.Some(full)
+    assert full.agree(quiet) == Option.Some(quiet) && quiet.agree(full) == Option.Some(quiet)
+    assert full.agree(asking) == Option.Some(asking)
+    assert full.agree(n2n.VersionData.new(2, false, .Some(1), .Some(false))) is .None
+    let peras = n2n.VersionData { network_magic: 1, initiator_only_diffusion_mode: false, extra: .Peras { peer_sharing: 1, query: false, peras_support: true } }
+    let no_peras = n2n.VersionData { extra: .Peras { peer_sharing: 1, query: false, peras_support: false }, ..peras }
+    assert peras.agree(peras) == Option.Some(peras)
+    assert peras.agree(no_peras) == Option.Some(no_peras) && no_peras.agree(peras) == Option.Some(no_peras)
+    let old = n2n.VersionData.new(1, false, .None, .None)
+    assert old.agree(old) == Option.Some(old)
+    assert old.peer_sharing() is .None && old.query() is .None && asking.query() == Option.Some(true)
+}
