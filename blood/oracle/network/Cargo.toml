@@ -1,0 +1,13 @@
+# See run.sh. Set CARGO_TARGET_DIR to a folder outside the repository.
+[package]
+name = "network-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pallas-network = { path = "../../../pallas-network" }
+pallas-codec = { path = "../../../pallas-codec" }
+hex = "0.4"
+
+[workspace]

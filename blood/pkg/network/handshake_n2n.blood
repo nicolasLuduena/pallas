@@ -56,6 +56,7 @@ impl pallas.codec.Cbor for VersionData {
 }
 
 impl pallas.network.handshake.VersionData for VersionData {
+    fn knows(version: u64) -> bool { version >= OLDEST && version <= NEWEST }
     fn read(version: u64, item: [u8]) -> Option<Self> fails { pallas.codec.Error } {
         if version < OLDEST || version > NEWEST { return .None }
         let d = pallas.codec.Decoder.new(item)?

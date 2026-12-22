@@ -1,0 +1,121 @@
+/// Every message against Rust Pallas and against `oracle/network/model.py`, a separate reading of
+/// the reference codecs: 24,000 mutations of what Rust encodes, among them every truncation.
+namespace pallas.network
+
+/// The re-encoding of `bytes` if they are a message `M` and nothing else.
+priv fn again<M: pallas.codec.Cbor>(bytes: [u8]) -> Option<Vec<u8>> {
+    let r = try pallas.codec.decode_full<M>(bytes)
+    match r {
+        .Ok(m) => .Some(pallas.codec.to_vec(m))
+        .Err(_) => .None
+    }
+}
+
+/// The same for a handshake message, whose versions must also ascend.
+priv fn handshake_again<D: pallas.network.handshake.VersionData>(bytes: [u8]) -> Option<Vec<u8>> {
+    let r = try pallas.codec.decode_full<pallas.network.handshake.Message>(bytes)
+    let .Ok(m) = r else { return .None }
+    let order = try {
+        match m {
+            .Propose(t) => pallas.network.handshake.check_order<D>(t)?
+            .QueryReply(t) => pallas.network.handshake.check_order<D>(t)?
+            _ => {}
+        }
+    }
+    if order.is_err() { .None } else { .Some(pallas.codec.to_vec(m)) }
+}
+
+priv fn reencode(protocol: str, bytes: [u8]) -> Option<Vec<u8>> fails { std.NotFound } {
+    match protocol {
+        "handshake-n2n" => handshake_again<pallas.network.handshake.n2n.VersionData>(bytes)
+        "handshake-n2c" => handshake_again<pallas.network.handshake.n2c.VersionData>(bytes)
+        "chainsync-n2n" => again<pallas.network.chainsync.Message<pallas.network.chainsync.HeaderContent>>(bytes)
+        "chainsync-n2c" => again<pallas.network.chainsync.Message<pallas.network.chainsync.BlockContent>>(bytes)
+        "blockfetch" => again<pallas.network.blockfetch.Message>(bytes)
+        "keepalive" => again<pallas.network.keepalive.Message>(bytes)
+        "peersharing" => again<pallas.network.peersharing.Message>(bytes)
+        "txsubmission" => again<pallas.network.txsubmission.Message<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>>(bytes)
+        "txmonitor" => again<pallas.network.txmonitor.Message>(bytes)
+        "localstate" => again<pallas.network.localstate.Message>(bytes)
+        "localtxsubmission" => again<pallas.network.localtxsubmission.Message<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>>(bytes)
+        "localmsgsubmission" => again<pallas.network.localtxsubmission.Message<pallas.network.localmsgsubmission.DmqMsg, pallas.network.localmsgsubmission.DmqMsgRejectReason>>(bytes)
+        "localmsgnotification" => again<pallas.network.localmsgnotification.Message>(bytes)
+        _ => fail std.NotFound {}
+    }
+}
+
+/// Applies a mutation as `oracle/network/src/main.rs` writes them.
+priv fn mutate(sample: Vec<u8>, op: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let kind = op.byte(0)
+    if kind == 'K' { return sample.clone() }
+    let digits: str = op[1..].clone()
+    let args = digits.split(":")
+    let i = std.num.parse_u64(args[0])?
+    if kind == 'T' { return sample.view_of()[..i].to_vec() }
+    let out = sample.view_of()[..i].to_vec()
+    if kind == 'S' || kind == 'I' { out.push(std.num.parse_u64(args[1])?.to_u8()) }
+    let rest = if kind == 'I' { i } else { i + 1 }
+    for k in rest..sample.len() { out.push(sample[k]) }
+    out
+}
+
+test "messages are read and written as the reference and Rust Pallas do" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("pkg/network/vectors/messages.txt")?
+        let protocol = ""
+        let sample: Vec<u8> = []
+        let cases: u64 = 0
+        let accepted: u64 = 0
+        let bad: Vec<str> = []
+        for line in text.lines() {
+            let f = line.split(" ")
+            if f[0] == ">" {
+                protocol = f[1].clone()
+                sample = std.enc.hex_decode_vec(f[2])?
+                continue
+            }
+            cases += 1
+            let input = mutate(sample, f[0])?
+            let ours = reencode(protocol, input)?
+            if ours.is_some() != (f[3] == "ok") {
+                bad.push("$protocol ${std.enc.hex_str(input)}: ours ${ours.is_some()}, reference ${f[3]}")
+            }
+            if ours is .Some(bytes) {
+                accepted += 1
+                // Rust writes what it accepts back, and so must we.
+                let rust = if f[2] == "=" { input.clone() } else if f[2] == "-" { [] } else { std.enc.hex_decode_vec(f[2])? }
+                if f[1] == "A" && rust != bytes && rust != as_rust_writes(protocol, bytes)? {
+                    bad.push("$protocol ${std.enc.hex_str(input)}: wrote ${std.enc.hex_str(bytes)}, Rust ${std.enc.hex_str(rust)}")
+                }
+            }
+        }
+        assert cases > 24_000
+        assert accepted > 1_000
+        for b in bad { std.sys.Stdio.eprintln(b) }
+        assert bad.is_empty()
+    }
+}
+
+/// Rust writes an empty list of peers with indefinite length, the reference with definite. And it
+/// keeps version tables in a hash map, which it writes sorted, with the last of any duplicates.
+priv fn as_rust_writes(protocol: str, bytes: Vec<u8>) -> Vec<u8> fails { pallas.codec.Error } {
+    if protocol == "peersharing" && bytes == b"\x82\x01\x80" { return b"\x82\x01\x9f\xff" }
+    if !protocol.starts_with("handshake") { return bytes.clone() }
+    let m: pallas.network.handshake.Message = pallas.codec.decode(bytes)?
+    match m {
+        .Propose(t) => pallas.codec.to_vec(pallas.network.handshake.Message.Propose(sorted(t)))
+        .QueryReply(t) => pallas.codec.to_vec(pallas.network.handshake.Message.QueryReply(sorted(t)))
+        _ => bytes.clone()
+    }
+}
+
+priv fn sorted(t: pallas.network.handshake.VersionTable<pallas.codec.AnyCbor>) -> pallas.network.handshake.VersionTable<pallas.codec.AnyCbor> {
+    let values: Vec<(u64, pallas.codec.AnyCbor)> = []
+    for i in 0..t.values.len() {
+        let last = true
+        for k in i + 1..t.values.len() { if t.values[k].0 == t.values[i].0 { last = false } }
+        if last { values.push(t.values[i].clone()) }
+    }
+    values.sort_by { a, b => a.0.cmp(b.0) }
+    pallas.network.handshake.VersionTable { values }
+}

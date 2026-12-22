@@ -43,7 +43,7 @@ impl pallas.codec.Cbor for DmqMsgPayload {
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 3)?
-        let msg_body = d.bytes(data)?
+        let msg_body = pallas.network.wire.bytes(mut d, data)?
         let kes_period = d.u64(data)?
         DmqMsgPayload { msg_body, kes_period, expires_at: d.u32(data)? }
     }
@@ -107,7 +107,7 @@ impl pallas.codec.Cbor for DmqMsg {
 
 priv fn sized_bytes(mut d: pallas.codec.Decoder, data: [u8], size: u64) -> Vec<u8> fails { pallas.codec.Error } {
     let at = d
-    let b = d.bytes(data)?
+    let b = pallas.network.wire.bytes(mut d, data)?
     if b.len() != size { fail at.error("expected $size bytes, found ${b.len()}") }
     b
 }
@@ -149,10 +149,10 @@ impl pallas.codec.Cbor for DmqMsgRejectReason {
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let at = d
         match pallas.network.wire.open_message(mut d, data)? {
-            (2, 0) => .Invalid(d.text(data)?)
+            (2, 0) => .Invalid(pallas.network.wire.text(mut d, data)?)
             (1, 1) => .AlreadyReceived
             (1, 2) => .Expired
-            (2, 3) => .Other(d.text(data)?)
+            (2, 3) => .Other(pallas.network.wire.text(mut d, data)?)
             _ => fail at.error("unknown reject reason")
         }
     }

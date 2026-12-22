@@ -154,7 +154,7 @@ impl<C: pallas.codec.Cbor> pallas.codec.Cbor for Message<C> {
 @derive(Eq, Show)
 pub enum HeaderContent {
     /// Era 0. The prefix is the kind of block, epoch boundary (0) or main (1), and its size.
-    Byron { prefix: (u8, u64), cbor: Vec<u8> }
+    Byron { prefix: (u8, u32), cbor: Vec<u8> }
     /// Era 1, Shelley, and up.
     Later { variant: u8, cbor: Vec<u8> }
 }
@@ -167,7 +167,7 @@ pub fn HeaderContent.variant(h: HeaderContent) -> u8 {
     }
 }
 
-pub fn HeaderContent.byron_prefix(h: HeaderContent) -> Option<(u8, u64)> {
+pub fn HeaderContent.byron_prefix(h: HeaderContent) -> Option<(u8, u32)> {
     match h {
         .Byron { prefix, .. } => .Some(prefix)
         .Later { .. } => .None
@@ -189,7 +189,7 @@ impl pallas.codec.Cbor for HeaderContent {
             e.array(2)
             e.array(2)
             e.u64(prefix.0.to_u64())
-            e.u64(prefix.1)
+            e.u64(prefix.1.to_u64())
         }
         pallas.network.wire.encode_wrapped(mut e, x.cbor())
     }
@@ -201,8 +201,10 @@ impl pallas.codec.Cbor for HeaderContent {
         }
         pallas.network.wire.array_of(mut d, data, 2)?
         pallas.network.wire.array_of(mut d, data, 2)?
+        let at = d
         let kind = d.u8(data)?
-        let size = d.u64(data)?
+        if kind > 1 { fail at.error("unknown kind of Byron header") }
+        let size = d.u32(data)?
         .Byron { prefix: (kind, size), cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
     }
 }
@@ -227,7 +229,7 @@ pub struct SkippedContent {}
 impl pallas.codec.Cbor for SkippedContent {
     fn encode(_x: Self, mut e: cbor.Encoder) { e.null() }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
-        d.skip(data)?
+        pallas.network.wire.skip_item(mut d, data)?
         SkippedContent {}
     }
 }

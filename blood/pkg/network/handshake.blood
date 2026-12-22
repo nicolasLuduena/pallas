@@ -19,6 +19,8 @@ pub const MAX_NETWORK_MAGIC: u64 = 0xffff_ffff
 
 /// The parameters of a version, node-to-node or node-to-client.
 pub trait VersionData {
+    /// Whether we know the parameters of `version`.
+    fn knows(version: u64) -> bool;
     /// Reads the parameters of `version` from `item`, one whole CBOR item, or `.None` when the
     /// version is not one we know.
     fn read(version: u64, item: [u8]) -> Option<Self> fails { pallas.codec.Error };
@@ -54,8 +56,19 @@ pub fn VersionTable.to_wire<D: pallas.codec.Cbor>(t: VersionTable<D>) -> Version
     VersionTable { values: [(v.0, pallas.codec.AnyCbor.of(v.1)) for v in t.values] }
 }
 
+/// Fails unless the versions of `t` that we know ascend.
+pub fn check_order<D: VersionData>(t: VersionTable<pallas.codec.AnyCbor>) fails { pallas.codec.Error } {
+    let last: Option<u64> = .None
+    for v in t.values {
+        if !D.knows(v.0) { continue }
+        if last is .Some(l) && v.0 <= l { fail pallas.codec.Error { at: 0, msg: "unordered version ${v.0}" } }
+        last = .Some(v.0)
+    }
+}
+
 /// Reads the versions we know from a table off the wire, and drops the rest.
 pub fn VersionTable.from_wire<D: VersionData>(t: VersionTable<pallas.codec.AnyCbor>) -> VersionTable<D> fails { pallas.codec.Error } {
+    check_order<D>(t)?
     let values: Vec<(u64, D)> = []
     for v in t.values {
         if D.read(v.0, v.1.raw)? is .Some(d) { values.push((v.0, move d)) }
@@ -64,7 +77,7 @@ pub fn VersionTable.from_wire<D: VersionData>(t: VersionTable<pallas.codec.AnyCb
 }
 
 /// Reads a definite-length map. Versions that aren't numbers are skipped: the peer may know a
-/// scheme we don't. Those that are must ascend.
+/// scheme we don't. [[check_order]] is for whoever knows which numbers mean something.
 impl pallas.codec.Cbor for VersionTable<pallas.codec.AnyCbor> {
     fn encode(x: Self, mut e: cbor.Encoder) {
         e.map(x.values.len())
@@ -77,14 +90,12 @@ impl pallas.codec.Cbor for VersionTable<pallas.codec.AnyCbor> {
         let .Some(len) = d.map(data)? else { fail d.error("expected a definite-length version table") }
         let values: Vec<(u64, pallas.codec.AnyCbor)> = []
         for _ in 0..len {
-            let at = d
             if !(d.peek(data)? is cbor.Kind.Unsigned) {
-                d.skip(data)?
-                d.skip(data)?
+                pallas.network.wire.skip_item(mut d, data)?
+                pallas.network.wire.skip_item(mut d, data)?
                 continue
             }
             let version = d.u64(data)?
-            if values.len() > 0 && values[values.len() - 1].0 >= version { fail at.error("unordered version") }
             let params: pallas.codec.AnyCbor = pallas.codec.Cbor.decode(mut d, data)?
             values.push((version, move params))
         }
@@ -131,11 +142,11 @@ impl pallas.codec.Cbor for RefuseReason {
             }
             (3, 1) => {
                 let version = d.u64(data)?
-                .HandshakeDecodeError { version, message: d.text(data)? }
+                .HandshakeDecodeError { version, message: pallas.network.wire.text(mut d, data)? }
             }
             (3, 2) => {
                 let version = d.u64(data)?
-                .Refused { version, message: d.text(data)? }
+                .Refused { version, message: pallas.network.wire.text(mut d, data)? }
             }
             _ => fail at.error("unknown variant for refusereason")
         }
@@ -288,7 +299,10 @@ pub fn Client.recv_while_confirm<D: VersionData + std.Clone>(mut c: Client<D>, m
             let known: VersionTable<D> = VersionTable.from_wire(table) catch { e => fail .InvalidCbor(e) }
             .QueryReply(move known)
         }
-        .Propose(table) => confirm(choose(c.proposed, table))
+        .Propose(table) => {
+            check_order<D>(table) catch { e => fail .InvalidCbor(e) }
+            confirm(choose(c.proposed, table))
+        }
     }
 }
 
@@ -334,10 +348,11 @@ pub fn Server.has_agency<D>(s: Server<D>) -> bool { s.session.has_agency() }
 pub fn Server.disable_size_limits<D>(mut s: Server<D>) { s.session.set_size_limit(std.u64.MAX) }
 
 /// The versions the client proposes, their parameters still encoded.
-pub fn Server.receive_proposed_versions<D>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer) -> VersionTable<pallas.codec.AnyCbor>
+pub fn Server.receive_proposed_versions<D: VersionData>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer) -> VersionTable<pallas.codec.AnyCbor>
     needs { pallas.network.Io } fails { pallas.network.Error } {
     let m: Message = s.session.recv(mut p)?
     let .Propose(table) = m else { fail .InvalidInbound }
+    check_order<D>(table) catch { e => fail .InvalidCbor(e) }
     table.clone()
 }
 

@@ -70,14 +70,12 @@ pub struct Tx {
 
 impl pallas.codec.Cbor for Tx {
     fn encode(x: Self, mut e: cbor.Encoder) {
-        e.array(2)
-        e.u64(x.era.to_u64())
-        pallas.network.wire.encode_wrapped(mut e, x.cbor)
+        pallas.network.wire.encode_era_tx(mut e, x.era.to_u64(), x.cbor)
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 2)?
         let era = d.u8(data)?
-        Tx { era, cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
+        Tx { era, cbor: pallas.network.wire.era_tx(mut d, data, era.to_u64())? }
     }
 }
 
@@ -195,7 +193,7 @@ impl pallas.codec.Cbor for Message {
                 let .Some(len) = d.map(data)? else { fail d.error("expected a definite-length map") }
                 let measures: Vec<Measure> = []
                 for _ in 0..len {
-                    let name = d.text(data)?
+                    let name = pallas.network.wire.text(mut d, data)?
                     pallas.network.wire.array_of(mut d, data, 2)?
                     let size = d.int(data)?
                     measures.push(Measure { name, size, capacity: d.int(data)? })

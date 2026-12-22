@@ -33,6 +33,10 @@ pub enum State {
 @derive(Eq, Ord, Show)
 pub struct EraTxId {
     pub era: u16
+    /// In Byron (era 0) the mempool holds more than transactions, and the id says which kind it
+    /// names: 0 is a transaction, 1 a delegation certificate, 2 an update proposal and 3 a vote.
+    /// Ignored in later eras.
+    pub byron_kind: u8 = 0
     pub id: Vec<u8>
 }
 
@@ -40,12 +44,18 @@ impl pallas.codec.Cbor for EraTxId {
     fn encode(x: Self, mut e: cbor.Encoder) {
         e.array(2)
         e.u64(x.era.to_u64())
+        if x.era == 0 { pallas.network.wire.open_label(mut e, 2, x.byron_kind.to_u64()) }
         e.bytes(x.id)
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 2)?
         let era = d.u16(data)?
-        EraTxId { era, id: d.bytes(data)? }
+        if era > 0 { return EraTxId { era, id: pallas.network.wire.bytes(mut d, data)? } }
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let at = d
+        let byron_kind = d.u8(data)?
+        if byron_kind > 3 { fail at.error("unknown kind of Byron id") }
+        EraTxId { era, byron_kind, id: pallas.network.wire.bytes(mut d, data)? }
     }
 }
 
@@ -58,14 +68,12 @@ pub struct EraTxBody {
 
 impl pallas.codec.Cbor for EraTxBody {
     fn encode(x: Self, mut e: cbor.Encoder) {
-        e.array(2)
-        e.u64(x.era.to_u64())
-        pallas.network.wire.encode_wrapped(mut e, x.cbor)
+        pallas.network.wire.encode_era_tx(mut e, x.era.to_u64(), x.cbor)
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 2)?
         let era = d.u16(data)?
-        EraTxBody { era, cbor: pallas.network.wire.wrapped_cbor(mut d, data)? }
+        EraTxBody { era, cbor: pallas.network.wire.era_tx(mut d, data, era.to_u64())? }
     }
 }
 

@@ -51,6 +51,7 @@ priv fn has_query(version: u64) -> Option<bool> {
 }
 
 impl pallas.network.handshake.VersionData for VersionData {
+    fn knows(version: u64) -> bool { has_query(version).is_some() }
     fn read(version: u64, item: [u8]) -> Option<Self> fails { pallas.codec.Error } {
         let .Some(flagged) = has_query(version) else { return .None }
         let d = pallas.codec.Decoder.new(item)?
