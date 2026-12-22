@@ -1,0 +1,377 @@
+//! Writes the vectors `blood/pkg/primitives` is tested against, from Rust Pallas and the ledger's
+//! own golden files. Run from this folder:
+//! `cargo run -- <cardano-ledger checkout> ../../pkg/primitives/vectors`
+use pallas_codec::minicbor::{self, Decode, Encode, Encoder};
+use pallas_crypto::hash::Hasher;
+use pallas_primitives::{Metadatum, PlutusData, RationalNumber, alonzo::NativeScript, byron};
+use std::{cmp::Ordering, fmt::Write as _, fs, path::Path};
+
+/// xorshift64*, so a run is repeatable without a dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+    fn bytes(&mut self, len: u64) -> Vec<u8> {
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+}
+
+/// A header of major type `major`, sometimes wider than it needs to be.
+fn head(r: &mut Rng, out: &mut Vec<u8>, major: u8, n: u64) {
+    let least = match n {
+        0..=23 => 0,
+        24..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xffff_ffff => 3,
+        _ => 4,
+    };
+    let width = if r.one_in(12) { least + r.below(5 - least) } else { least };
+    match width {
+        0 => out.push(major << 5 | n as u8),
+        1 => out.extend([major << 5 | 24, n as u8]),
+        2 => {
+            out.push(major << 5 | 25);
+            out.extend((n as u16).to_be_bytes());
+        }
+        3 => {
+            out.push(major << 5 | 26);
+            out.extend((n as u32).to_be_bytes());
+        }
+        _ => {
+            out.push(major << 5 | 27);
+            out.extend(n.to_be_bytes());
+        }
+    }
+}
+
+fn number(r: &mut Rng) -> u64 {
+    let n = r.next();
+    n >> r.below(64)
+}
+
+fn string(r: &mut Rng, out: &mut Vec<u8>, major: u8) {
+    let chunk = |r: &mut Rng, out: &mut Vec<u8>, max: u64| {
+        let len = r.below(max);
+        head(r, out, major, len);
+        let body = r.bytes(len);
+        out.extend(body.iter().map(|b| if major == 3 { b & 0x7f } else { *b }));
+    };
+    if r.one_in(3) {
+        out.push(major << 5 | 31);
+        for _ in 0..r.below(4) {
+            chunk(r, out, 65);
+        }
+        out.push(0xff);
+    } else {
+        chunk(r, out, 65);
+    }
+}
+
+fn list(r: &mut Rng, out: &mut Vec<u8>, major: u8, len: u64, mut item: impl FnMut(&mut Rng, &mut Vec<u8>)) {
+    let indefinite = r.one_in(2);
+    if indefinite {
+        out.push(major << 5 | 31);
+    } else {
+        head(r, out, major, len);
+    }
+    for _ in 0..len * if major == 5 { 2 } else { 1 } {
+        item(r, out);
+    }
+    if indefinite {
+        out.push(0xff);
+    }
+}
+
+fn plutus(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
+    match r.below(if depth == 0 { 3 } else { 7 }) {
+        0 => {
+            let (major, n) = (r.below(2) as u8, number(r));
+            head(r, out, major, n);
+        }
+        1 => {
+            out.push(0xc2 + r.below(2) as u8);
+            string(r, out, 2);
+        }
+        2 => string(r, out, 2),
+        3 => {
+            let len = r.below(4);
+            list(r, out, 4, len, |r, out| plutus(r, out, depth - 1));
+        }
+        4 => {
+            let len = r.below(3);
+            list(r, out, 5, len, |r, out| plutus(r, out, depth - 1));
+        }
+        5 => {
+            let tag = if r.one_in(2) { 121 + r.below(7) } else { 1280 + r.below(121) };
+            head(r, out, 6, tag);
+            let len = r.below(4);
+            list(r, out, 4, len, |r, out| plutus(r, out, depth - 1));
+        }
+        _ => {
+            head(r, out, 6, 102);
+            let indefinite = r.one_in(2);
+            out.push(if indefinite { 0x9f } else { 0x82 });
+            let n = number(r);
+            head(r, out, 0, n);
+            let len = r.below(4);
+            list(r, out, 4, len, |r, out| plutus(r, out, depth - 1));
+            if indefinite {
+                out.push(0xff);
+            }
+        }
+    }
+}
+
+fn metadatum(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
+    match r.below(if depth == 0 { 3 } else { 5 }) {
+        0 => {
+            let (major, n) = (r.below(2) as u8, number(r));
+            head(r, out, major, n);
+        }
+        1 => string(r, out, 2),
+        2 => string(r, out, 3),
+        3 => {
+            let len = r.below(4);
+            list(r, out, 4, len, |r, out| metadatum(r, out, depth - 1));
+        }
+        _ => {
+            let len = r.below(3);
+            list(r, out, 5, len, |r, out| metadatum(r, out, depth - 1));
+        }
+    }
+}
+
+fn script(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
+    let variant = if depth == 0 { [0, 4, 5][r.below(3) as usize] } else { r.below(6) };
+    let indefinite = r.one_in(2);
+    out.push(if indefinite { 0x9f } else if variant == 3 { 0x83 } else { 0x82 });
+    head(r, out, 0, variant);
+    match variant {
+        0 => {
+            out.extend([0x58, 28]);
+            let hash = r.bytes(28);
+            out.extend(hash);
+        }
+        1 | 2 | 3 => {
+            if variant == 3 {
+                let (major, n) = (r.below(2) as u8, number(r) >> 1);
+                head(r, out, major, n);
+            }
+            let len = r.below(4);
+            list(r, out, 4, len, |r, out| script(r, out, depth - 1));
+        }
+        _ => {
+            let n = number(r);
+            head(r, out, 0, n);
+        }
+    }
+    if indefinite {
+        out.push(0xff);
+    }
+}
+
+/// `<input> <re-encoding>` when Pallas reads all of the input, `<input> !` when it does not.
+fn codec_line<T: for<'b> Decode<'b, ()> + Encode<()>>(input: &[u8]) -> String {
+    let mut d = minicbor::Decoder::new(input);
+    let result = match d.decode::<T>() {
+        Ok(value) if d.position() == input.len() => hex::encode(minicbor::to_vec(&value).unwrap()),
+        _ => "!".to_string(),
+    };
+    format!("{} {result}\n", hex::encode(input))
+}
+
+fn codec_file<T: for<'b> Decode<'b, ()> + Encode<()>>(
+    seed: u64,
+    count: usize,
+    make: impl Fn(&mut Rng, &mut Vec<u8>),
+) -> (String, Vec<Vec<u8>>) {
+    let mut r = Rng(seed);
+    let (mut text, mut accepted) = (String::new(), Vec::new());
+    for i in 0..count {
+        let mut bytes = Vec::new();
+        make(&mut r, &mut bytes);
+        // Every third input is damaged in one byte or cut short.
+        if i % 3 == 2 {
+            let at = r.below(bytes.len() as u64) as usize;
+            if r.one_in(3) {
+                bytes.truncate(at);
+            } else {
+                bytes[at] = r.next() as u8;
+            }
+        }
+        let line = codec_line::<T>(&bytes);
+        if !line.ends_with("!\n") {
+            accepted.push(bytes);
+        }
+        text.push_str(&line);
+    }
+    (text, accepted)
+}
+
+fn order_file<T: for<'b> Decode<'b, ()> + Ord>(inputs: &[Vec<u8>]) -> String {
+    let values: Vec<T> = inputs.iter().map(|x| minicbor::decode(x).unwrap()).collect();
+    let mut text = String::new();
+    for (i, left) in values.iter().enumerate() {
+        for (j, right) in values.iter().enumerate().skip(i) {
+            let sign = match left.cmp(right) {
+                Ordering::Less => '<',
+                Ordering::Equal => '=',
+                Ordering::Greater => '>',
+            };
+            // Neighbours and a sparse spread of the rest keep the file small.
+            if j < i + 3 || (i * 31 + j) % 41 == 0 {
+                writeln!(text, "{} {sign} {}", hex::encode(&inputs[i]), hex::encode(&inputs[j])).unwrap();
+            }
+        }
+    }
+    text
+}
+
+/// Block hash, then for a main block each transaction's id, as Pallas computes them.
+fn byron_hashes(test_data: &Path) -> String {
+    let mut text = String::new();
+    let read = |name: &str| hex::decode(fs::read_to_string(test_data.join(name)).unwrap().trim()).unwrap();
+    let prefixed = |kind: u8, raw: &[u8]| {
+        let mut e = Encoder::new(Vec::new());
+        e.array(2).unwrap().u8(kind).unwrap();
+        let mut bytes = e.into_writer();
+        bytes.extend_from_slice(raw);
+        Hasher::<256>::hash(&bytes)
+    };
+    let bytes = read("genesis.block");
+    let (_, block): (u16, byron::EbBlock) = minicbor::decode(&bytes).unwrap();
+    writeln!(text, "genesis.block {}", prefixed(0, block.header.raw_cbor())).unwrap();
+    for i in 1..=8 {
+        let name = format!("byron{i}.block");
+        let bytes = read(&name);
+        let (_, block): (u16, byron::Block) = minicbor::decode(&bytes).unwrap();
+        write!(text, "{name} {}", prefixed(1, block.header.raw_cbor())).unwrap();
+        for tx in block.body.tx_payload.iter() {
+            write!(text, " {}", Hasher::<256>::hash(tx.transaction.raw_cbor())).unwrap();
+        }
+        text.push('\n');
+    }
+    for name in ["byron1.tx", "byron2.tx"] {
+        let bytes = read(name);
+        let tx: byron::TxPayload = minicbor::decode(&bytes).unwrap();
+        writeln!(text, "{name} {}", Hasher::<256>::hash(tx.transaction.raw_cbor())).unwrap();
+    }
+    text
+}
+
+/// The ledger's Byron golden files as `<name> <hex>`; they are hex dumps with an offset per line.
+fn byron_golden(ledger: &Path) -> String {
+    let root = ledger.join("eras/byron/ledger/impl/golden/cbor");
+    let mut lines = Vec::new();
+    for dir in ["block", "common", "delegation", "ssc", "update", "utxo"] {
+        for entry in fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            let text = fs::read_to_string(&path).unwrap();
+            let hex: String = text
+                .lines()
+                .map(|line| line.split_once(": ").map_or(line, |(_, hex)| hex).trim())
+                .collect();
+            // The StaticConfig files are JSON.
+            if hex::decode(&hex).is_err() {
+                continue;
+            }
+            lines.push(format!("{dir}/{} {hex}\n", path.file_name().unwrap().to_str().unwrap()));
+        }
+    }
+    lines.sort();
+    lines.concat()
+}
+
+/// Whether Pallas's Byron types read each golden file, and the re-encoding if it differs.
+fn report_golden(golden: &str) {
+    fn check<T: for<'b> Decode<'b, ()> + Encode<()>>(name: &str, bytes: &[u8]) {
+        let line = codec_line::<T>(bytes);
+        let (input, output) = line.trim().split_once(' ').unwrap();
+        eprintln!("{name}: {}", if output == "!" { "refused" } else if input == output { "same" } else { "differs" });
+    }
+    for line in golden.lines() {
+        let (name, hex) = line.split_once(' ').unwrap();
+        let bytes = hex::decode(hex).unwrap();
+        match name {
+            n if n.starts_with("ssc/SscPayload") => check::<byron::Ssc>(n, &bytes),
+            n if n.starts_with("ssc/SscProof") => check::<byron::SscProof>(n, &bytes),
+            "ssc/VssCertificate" => check::<byron::SscCert>(name, &bytes),
+            "update/Payload" => check::<byron::Up>(name, &bytes),
+            "update/Vote" => check::<byron::UpVote>(name, &bytes),
+            "utxo/Tx" => check::<byron::Tx>(name, &bytes),
+            "block/Header" => check::<byron::BlockHead>(name, &bytes),
+            "block/BoundaryBlockHeader" => check::<byron::EbbHead>(name, &bytes),
+            "common/TxFeePolicy_Linear" => check::<byron::TxFeePol>(name, &bytes),
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let ledger = args.next().expect("cardano-ledger checkout");
+    let out = args.next().expect("output folder");
+    let out = Path::new(&out);
+    fs::create_dir_all(out).unwrap();
+    let save = |name: &str, text: &str| fs::write(out.join(name), text).unwrap();
+
+    let (text, plutus_inputs) = codec_file::<PlutusData>(0xB100D, 600, |r, out| plutus(r, out, 3));
+    save("plutus_data.txt", &text);
+    save("plutus_data_order.txt", &order_file::<PlutusData>(&plutus_inputs[..120]));
+    let (text, metadatum_inputs) = codec_file::<Metadatum>(0xB100E, 400, |r, out| metadatum(r, out, 3));
+    save("metadatum.txt", &text);
+    save("metadatum_order.txt", &order_file::<Metadatum>(&metadatum_inputs[..90]));
+    let (text, _) = codec_file::<NativeScript>(0xB100F, 400, |r, out| script(r, out, 3));
+    save("native_script.txt", &text);
+    let (text, _) = codec_file::<RationalNumber>(0xB1010, 300, |r, out| {
+        out.extend([0xd8, 0x1e]);
+        let indefinite = r.one_in(3);
+        out.push(if indefinite { 0x9f } else { 0x82 });
+        // A shared factor makes some pairs reduce into range.
+        let factor = r.bytes(9);
+        for _ in 0..2 {
+            match r.below(4) {
+                0 | 1 => {
+                    let (major, n) = (r.one_in(6) as u8, number(r));
+                    head(r, out, major, n);
+                }
+                2 => {
+                    out.push(0xc2 + r.one_in(4) as u8);
+                    string(r, out, 2);
+                }
+                _ => {
+                    out.push(0xc2);
+                    let times = 1 + r.below(200) as u16;
+                    let (mut product, mut carry) = (vec![0u8; 11], 0u16);
+                    for i in (0..11).rev() {
+                        let digit = if i >= 2 { factor[i - 2] as u16 } else { 0 };
+                        let n = digit * times + carry;
+                        product[i] = n as u8;
+                        carry = n >> 8;
+                    }
+                    head(r, out, 2, 11);
+                    out.extend(product);
+                }
+            }
+        }
+        if indefinite {
+            out.push(0xff);
+        }
+    });
+    save("rational.txt", &text);
+    save("byron_hashes.txt", &byron_hashes(Path::new("../../../test_data")));
+    let golden = byron_golden(Path::new(&ledger));
+    save("byron_golden.txt", &golden);
+    report_golden(&golden);
+}

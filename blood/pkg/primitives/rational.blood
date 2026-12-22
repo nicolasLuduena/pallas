@@ -1,0 +1,115 @@
+namespace pallas.primitives
+
+/// An on-chain rational: CBOR tag 30 over `[numerator, denominator]`.
+///
+/// Reads what the ledger's `decodeRationalWithTag` and `BoundedRatio` read: an array of either
+/// length form holding exactly two integers of any size, tags 2 and 3 included, with a non-zero
+/// denominator. A pair that already fits `u64` is kept as written; any other must fit once reduced.
+///
+/// Rust's `UnitInterval` and `PositiveInterval` are this type; it checks neither range.
+@derive(Copy, Eq, Show)
+pub struct RationalNumber {
+    pub numerator: u64
+    pub denominator: u64
+}
+
+impl pallas.codec.Cbor for RationalNumber {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.tag(30)
+        e.array(2)
+        e.u64(x.numerator)
+        e.u64(x.denominator)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        if d.tag(data)? != 30 { fail start.error("expected tag 30 for a rational") }
+        let at = d
+        let len = d.array(data)?
+        if !(len is .None | .Some(2)) { fail at.error("expected two integers in a rational") }
+        let numerator = wide_int(mut d, data)?
+        let denominator = wide_int(mut d, data)?
+        if len is .None {
+            if !(d.peek(data)? is cbor.Kind.Break) {
+                fail d.error("expected two integers in a rational")
+            }
+            d.skip(data)?
+        }
+        if denominator.is_zero() { fail at.error("zero denominator in a rational") }
+        if fits_u64(numerator) && fits_u64(denominator) {
+            return RationalNumber {
+                numerator: numerator.to_u64_wrapping()
+                denominator: denominator.to_u64_wrapping()
+            }
+        }
+        match reduce(numerator, denominator) {
+            .Some(r) => r
+            .None => fail at.error("rational out of the range of u64")
+        }
+    }
+}
+
+/// An integer of any size: major types 0 and 1, or a big integer under tag 2 or 3.
+priv fn wide_int(
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> std.bigint.BigInt fails { pallas.codec.Error } {
+    if !(d.peek(data)? is cbor.Kind.Tag) {
+        let i = d.int(data)?
+        let n = std.bigint.BigInt.from_u64(i.n)
+        return if i.negative { minus_one_minus(n) } else { n }
+    }
+    let start = d
+    let tag = d.tag(data)?
+    if tag != 2 && tag != 3 { fail start.error("expected an integer") }
+    let bytes = d.bytes(data)?
+    let magnitude = if bytes.is_empty() {
+        std.bigint.BigInt.zero()
+    } else {
+        std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes), 16) catch {
+            std.Malformed { .. } => fail start.error("expected an integer")
+        }
+    }
+    if tag == 3 { minus_one_minus(magnitude) } else { magnitude }
+}
+
+priv fn minus_one_minus(n: std.bigint.BigInt) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_i64(-1).sub(n)
+}
+
+priv fn fits_u64(n: std.bigint.BigInt) -> bool { !n.is_neg() && n.bit_len() <= 64 }
+
+/// The most division steps Euclid's algorithm is given. A fraction whose lowest terms fit `u64`
+/// never needs more than 93, the count for the largest consecutive Fibonacci numbers below 2^64.
+priv const MAX_REDUCE_STEPS: u64 = 128
+
+/// The fraction in lowest terms with a positive denominator, or `.None` once those terms are known
+/// not to fit `u64`.
+///
+/// Every quotient in Euclid's algorithm is at most the larger of the two reduced terms, so a wider
+/// quotient ends the work early and keeps it linear in the input.
+priv fn reduce(
+    numerator: std.bigint.BigInt,
+    denominator: std.bigint.BigInt,
+) -> Option<RationalNumber> {
+    let a = numerator.abs()
+    let b = denominator.abs()
+    let steps: u64 = 0
+    while !b.is_zero() {
+        if steps == MAX_REDUCE_STEPS || a.bit_len() > b.bit_len() + 65 { return .None }
+        steps += 1
+        let r = a.rem(b) catch { std.DivByZero => return .None }
+        a = b
+        b = r
+    }
+    let n = numerator.div(a) catch { std.DivByZero => return .None }
+    let m = denominator.div(a) catch { std.DivByZero => return .None }
+    if m.is_neg() {
+        n = n.neg()
+        m = m.neg()
+    }
+    if !fits_u64(n) || !fits_u64(m) { return .None }
+    .Some(RationalNumber {
+        numerator: n.to_u64_wrapping()
+        denominator: m.to_u64_wrapping()
+    })
+}

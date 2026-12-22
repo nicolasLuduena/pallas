@@ -1,0 +1,9 @@
+Package {
+    name: "pallas_primitives"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cbor", source: .Blood }
+        Dep { name: "pallas_codec" }
+        Dep { name: "pallas_crypto" }
+    ]
+}

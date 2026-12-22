@@ -1,0 +1,123 @@
+namespace pallas.primitives
+
+priv fn rational(hex: str) -> RationalNumber fails { pallas.codec.Error } {
+    pallas.codec.decode<RationalNumber>(from_hex(hex))?
+}
+
+priv fn refuses_rational(hex: str) -> bool {
+    (try rational(hex)).is_err()
+}
+
+test "a rational reads as the ledger reads it" {
+    let zeros = "0000000000000000"
+    let cases: Vec<(str, u64, u64)> = [
+        ("820102", 1, 2)
+        ("9f0102ff", 1, 2)
+        // Kept as written when both fit.
+        ("820204", 2, 4)
+        ("9f0204ff", 2, 4)
+        ("82c2410102", 1, 2)
+        // Negative, or too large, then reduced.
+        ("822021", 1, 2)
+        ("9f2021ff", 1, 2)
+        ("82c3410021", 1, 2)
+        ("82c24940${zeros}c24980${zeros}", 1, 2)
+        ("9fc24940${zeros}c24980${zeros}ff", 1, 2)
+        ("82c24940${zeros}c24901${zeros}", 64, 1)
+    ]
+    for c in cases {
+        assert rational("d81e${c.0}")? == RationalNumber { numerator: c.1, denominator: c.2 }
+    }
+}
+
+test "a rational refuses what the ledger refuses" {
+    let zeros = "0000000000000000"
+    // Out of range once reduced, or negative.
+    assert refuses_rational("d81e8201c24940${zeros}")
+    assert refuses_rational("d81e822002")
+    // A zero denominator, reduced or not.
+    assert refuses_rational("d81e822000")
+    assert refuses_rational("d81e820500")
+    // Not exactly two integers, or not closed.
+    assert refuses_rational("d81e9f01ff")
+    assert refuses_rational("d81e9f0102")
+    assert refuses_rational("d81e9f010203ff")
+    assert refuses_rational("d81e83010203")
+    assert refuses_rational("d81e810102")
+    assert refuses_rational("d81e82c4410102")
+    // Another tag.
+    assert refuses_rational("d81f820102")
+}
+
+test "a rational encodes the value kept as a definite pair" {
+    assert pallas.codec.to_vec(rational("d81e9f2021ff")?) == from_hex("d81e820102")
+}
+
+/// `d81e82` over two positive big integers.
+priv fn big_rational(numerator: std.bigint.BigInt, denominator: std.bigint.BigInt) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.tag(30)
+    e.array(2)
+    e.tag(2)
+    e.bytes(big_bytes(numerator))
+    e.tag(2)
+    e.bytes(big_bytes(denominator))
+    e.finish()
+}
+
+priv fn big_bytes(n: std.bigint.BigInt) -> Vec<u8> {
+    let hex = n.to_str_radix(16)
+    from_hex(if hex.len() % 2 == 1 { "0$hex" } else { hex })
+}
+
+test "large rationals reduce in bounded work" {
+    let one = std.bigint.BigInt.one()
+    // The two largest consecutive Fibonacci numbers below 2^64 take the most steps.
+    let a: u64 = 12_200_160_415_121_876_738
+    let b: u64 = 7_540_113_804_746_346_429
+    let factor = one.shl(20_000).add(std.bigint.BigInt.from_u64(12_345))
+    let pairs: Vec<(u64, u64)> = [(a, b), (b, a), (0, b), (std.u64.MAX, 1), (1, std.u64.MAX)]
+    for p in pairs {
+        let cbor = big_rational(
+            factor.mul(std.bigint.BigInt.from_u64(p.0)),
+            factor.mul(std.bigint.BigInt.from_u64(p.1)),
+        )
+        let expected: (u64, u64) = if p.0 == 0 { (0, 1) } else { (p.0, p.1) }
+        let r = pallas.codec.decode<RationalNumber>(cbor)?
+        assert (r.numerator, r.denominator) == expected
+    }
+
+    // Consecutive Fibonacci numbers far past 2^64, a quotient too wide, and one that only shows up
+    // after the first step.
+    let x = std.bigint.BigInt.one()
+    let y = std.bigint.BigInt.one()
+    while y.bit_len() < 20_000 {
+        let z = x.add(y)
+        x = y
+        y = z
+    }
+    let wide = one.shl(20_000)
+    assert (try pallas.codec.decode<RationalNumber>(big_rational(x, y))).is_err()
+    assert (try pallas.codec.decode<RationalNumber>(big_rational(y, x))).is_err()
+    assert (try pallas.codec.decode<RationalNumber>(big_rational(wide, one.shl(100)))).is_err()
+    assert (try pallas.codec.decode<RationalNumber>(big_rational(wide.add(one), wide))).is_err()
+}
+
+test "rationals agree with Rust Pallas" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for line in vector_lines("rational.txt")? {
+            let (input, expected) = split_once(line, " ")
+            let got = reencode<RationalNumber>(from_hex(input)) ?? "!"
+            // Pallas also takes any tag, a zero denominator that fits, and extra integers.
+            if got != expected { assert got == "!" && strict_only(input, expected) }
+            seen += 1
+        }
+        assert seen == 300
+    }
+}
+
+priv fn strict_only(input: str, expected: str) -> bool {
+    !input.starts_with("d81e") || !input.starts_with("d81e82") && !input.starts_with("d81e9f")
+        || expected.ends_with("00")
+}

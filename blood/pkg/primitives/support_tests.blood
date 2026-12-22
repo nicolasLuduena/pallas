@@ -1,0 +1,36 @@
+/// Helpers shared by this package's tests.
+namespace pallas.primitives
+
+/// Traps on bad hex: only literals and vector files reach it.
+priv fn from_hex(hex: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex.trim()) catch {
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+/// The non-empty lines of a file in this package's `vectors` folder.
+priv fn vector_lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("pkg/primitives/vectors/$name")?
+    text.lines().filter { line => !line.is_empty() }
+}
+
+priv fn split_once(line: str, sep: str) -> (str, str) {
+    let at: u64 = line.find(sep) catch {
+        NotFound => {
+            assert false
+            0
+        }
+    }
+    (line[0..at], line[at + sep.len()..])
+}
+
+/// The value read from the whole of `input`, encoded again as hex.
+priv fn reencode<T: pallas.codec.Cbor>(input: [u8]) -> str fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(input)?
+    let x = T.decode(mut d, input)?
+    if d.at() != input.len() { fail d.error("trailing bytes") }
+    std.enc.hex_str(pallas.codec.to_vec(x))
+}
