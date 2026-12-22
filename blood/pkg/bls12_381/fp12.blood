@@ -1,0 +1,190 @@
+/// The tower over `Fp2` the pairing takes its values in: `Fp6 = Fp2[v] / (v^3 - (1 + u))` and
+/// `Fp12 = Fp6[w] / (w^2 - v)`.
+namespace pallas.bls12_381
+
+@derive(Copy, Eq)
+priv struct Fp6 {
+    c0: Fp2
+    c1: Fp2
+    c2: Fp2
+}
+
+@derive(Copy, Eq)
+priv struct Fp12 {
+    c0: Fp6
+    c1: Fp6
+}
+
+priv const FP6_ZERO: Fp6 = Fp6 { c0: FP2_ZERO, c1: FP2_ZERO, c2: FP2_ZERO }
+priv const FP12_ONE: Fp12 = Fp12 { c0: Fp6 { c0: FP2_ONE, c1: FP2_ZERO, c2: FP2_ZERO }, c1: FP6_ZERO }
+
+/// `(1 + u)^(i (p - 1) / 6)` for `i` from 1 to 5: what the Frobenius map multiplies `w^i` by.
+priv const FROBENIUS: [Fp2; 5] = [
+    Fp2 {
+        c0: fp_lit(0x1904_d3bf_02bb_0667, 0xc231_beb4_202c_0d1f, 0x0fd6_03fd_3cbd_5f4f, 0x7b24_43d7_84ba_b9c4, 0xf67e_a53d_63e7_813d, 0x8d07_75ed_9223_5fb8)
+        c1: fp_lit(0x00fc_3e2b_36c4_e032, 0x88e9_e902_231f_9fb8, 0x54a1_4787_b6c7_b36f, 0xec0c_8ec9_71f6_3c5f, 0x282d_5ac1_4d6c_7ec2, 0x2cf7_8a12_6ddc_4af3)
+    }
+    Fp2 {
+        c0: fp_lit(0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000)
+        c1: fp_lit(0x1a01_11ea_397f_e699, 0xec02_4086_63d4_de85, 0xaa0d_857d_8975_9ad4, 0x897d_2965_0fb8_5f9b, 0x4094_27eb_4f49_fffd, 0x8bfd_0000_0000_aaac)
+    }
+    Fp2 {
+        c0: fp_lit(0x06af_0e04_37ff_400b, 0x6831_e36d_6bd1_7ffe, 0x4839_5dab_c2d3_435e, 0x77f7_6e17_0092_41c5, 0xee67_992f_72ec_05f4, 0xc810_84fb_ede3_cc09)
+        c1: fp_lit(0x06af_0e04_37ff_400b, 0x6831_e36d_6bd1_7ffe, 0x4839_5dab_c2d3_435e, 0x77f7_6e17_0092_41c5, 0xee67_992f_72ec_05f4, 0xc810_84fb_ede3_cc09)
+    }
+    Fp2 {
+        c0: fp_lit(0x1a01_11ea_397f_e699, 0xec02_4086_63d4_de85, 0xaa0d_857d_8975_9ad4, 0x897d_2965_0fb8_5f9b, 0x4094_27eb_4f49_fffd, 0x8bfd_0000_0000_aaad)
+        c1: fp_lit(0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000)
+    }
+    Fp2 {
+        c0: fp_lit(0x05b2_cfd9_013a_5fd8, 0xdf47_fa6b_48b1_e045, 0xf398_1624_0c0b_8fee, 0x8bea_df4d_8e9c_0566, 0xc63a_3e6e_257f_8732, 0x9b18_fae9_8007_8116)
+        c1: fp_lit(0x144e_4211_3845_86c1, 0x6bd3_ad4a_fa99_cc91, 0x70df_3560_e779_82d0, 0xdb45_f353_6814_f0bd, 0x5871_c190_8bd4_78cd, 0x1ee6_0516_7ff8_2995)
+    }
+]
+
+priv fn fp6_add(a: Fp6, b: Fp6) -> Fp6 {
+    Fp6 { c0: fp2_add(a.c0, b.c0), c1: fp2_add(a.c1, b.c1), c2: fp2_add(a.c2, b.c2) }
+}
+
+priv fn fp6_sub(a: Fp6, b: Fp6) -> Fp6 {
+    Fp6 { c0: fp2_sub(a.c0, b.c0), c1: fp2_sub(a.c1, b.c1), c2: fp2_sub(a.c2, b.c2) }
+}
+
+priv fn fp6_neg(a: Fp6) -> Fp6 { Fp6 { c0: fp2_neg(a.c0), c1: fp2_neg(a.c1), c2: fp2_neg(a.c2) } }
+
+/// `a * v`.
+@inline
+priv fn fp6_mul_v(a: Fp6) -> Fp6 { Fp6 { c0: fp2_mul_xi(a.c2), c1: a.c0, c2: a.c1 } }
+
+/// Karatsuba over the three coefficients: six `Fp2` multiplications.
+priv fn fp6_mul(a: Fp6, b: Fp6) -> Fp6 {
+    let t0 = fp2_mul(a.c0, b.c0)
+    let t1 = fp2_mul(a.c1, b.c1)
+    let t2 = fp2_mul(a.c2, b.c2)
+    let m12 = fp2_sub(fp2_mul(fp2_add(a.c1, a.c2), fp2_add(b.c1, b.c2)), fp2_add(t1, t2))
+    let m01 = fp2_sub(fp2_mul(fp2_add(a.c0, a.c1), fp2_add(b.c0, b.c1)), fp2_add(t0, t1))
+    let m02 = fp2_sub(fp2_mul(fp2_add(a.c0, a.c2), fp2_add(b.c0, b.c2)), fp2_add(t0, t2))
+    Fp6 {
+        c0: fp2_add(t0, fp2_mul_xi(m12))
+        c1: fp2_add(m01, fp2_mul_xi(t2))
+        c2: fp2_add(m02, t1)
+    }
+}
+
+/// `a * (b0 + b1 v)`.
+priv fn fp6_mul_sparse(a: Fp6, b0: Fp2, b1: Fp2) -> Fp6 {
+    let t0 = fp2_mul(a.c0, b0)
+    let t1 = fp2_mul(a.c1, b1)
+    let m01 = fp2_mul(fp2_add(a.c0, a.c1), fp2_add(b0, b1))
+    Fp6 {
+        c0: fp2_add(t0, fp2_mul_xi(fp2_mul(a.c2, b1)))
+        c1: fp2_sub(m01, fp2_add(t0, t1))
+        c2: fp2_add(fp2_mul(a.c2, b0), t1)
+    }
+}
+
+/// `1 / a`, or zero for zero.
+priv fn fp6_inverse(a: Fp6) -> Fp6 {
+    let t0 = fp2_sub(fp2_square(a.c0), fp2_mul_xi(fp2_mul(a.c1, a.c2)))
+    let t1 = fp2_sub(fp2_mul_xi(fp2_square(a.c2)), fp2_mul(a.c0, a.c1))
+    let t2 = fp2_sub(fp2_square(a.c1), fp2_mul(a.c0, a.c2))
+    let norm = fp2_add(
+        fp2_mul(a.c0, t0),
+        fp2_mul_xi(fp2_add(fp2_mul(a.c2, t1), fp2_mul(a.c1, t2))),
+    )
+    let k = fp2_inverse(norm)
+    Fp6 { c0: fp2_mul(t0, k), c1: fp2_mul(t1, k), c2: fp2_mul(t2, k) }
+}
+
+priv fn fp12_mul(a: Fp12, b: Fp12) -> Fp12 {
+    let t0 = fp6_mul(a.c0, b.c0)
+    let t1 = fp6_mul(a.c1, b.c1)
+    let m = fp6_mul(fp6_add(a.c0, a.c1), fp6_add(b.c0, b.c1))
+    Fp12 { c0: fp6_add(t0, fp6_mul_v(t1)), c1: fp6_sub(m, fp6_add(t0, t1)) }
+}
+
+priv fn fp12_square(a: Fp12) -> Fp12 {
+    let t = fp6_mul(a.c0, a.c1)
+    let m = fp6_mul(fp6_add(a.c0, a.c1), fp6_add(a.c0, fp6_mul_v(a.c1)))
+    Fp12 { c0: fp6_sub(m, fp6_add(t, fp6_mul_v(t))), c1: fp6_add(t, t) }
+}
+
+/// `a * (l0 + l1 v + l2 v w)`, the shape of a line through two points of the twist.
+priv fn fp12_mul_line(a: Fp12, l0: Fp2, l1: Fp2, l2: Fp2) -> Fp12 {
+    let t0 = fp6_mul_sparse(a.c0, l0, l1)
+    let t1 = Fp6 { c0: fp2_mul_xi(fp2_mul(a.c1.c2, l2)), c1: fp2_mul(a.c1.c0, l2), c2: fp2_mul(a.c1.c1, l2) }
+    let m = fp6_mul_sparse(fp6_add(a.c0, a.c1), l0, fp2_add(l1, l2))
+    Fp12 { c0: fp6_add(t0, fp6_mul_v(t1)), c1: fp6_sub(m, fp6_add(t0, t1)) }
+}
+
+/// `a^(p^6)`, which is also `1 / a` for an `a` of the cyclotomic subgroup.
+priv fn fp12_conjugate(a: Fp12) -> Fp12 { Fp12 { c0: a.c0, c1: fp6_neg(a.c1) } }
+
+/// `1 / a`, or zero for zero.
+priv fn fp12_inverse(a: Fp12) -> Fp12 {
+    let k = fp6_inverse(fp6_sub(fp6_mul(a.c0, a.c0), fp6_mul_v(fp6_mul(a.c1, a.c1))))
+    Fp12 { c0: fp6_mul(a.c0, k), c1: fp6_neg(fp6_mul(a.c1, k)) }
+}
+
+/// `a^p`.
+priv fn fp12_frobenius(a: Fp12) -> Fp12 {
+    Fp12 {
+        c0: Fp6 {
+            c0: fp2_conjugate(a.c0.c0)
+            c1: fp2_mul(fp2_conjugate(a.c0.c1), FROBENIUS[1])
+            c2: fp2_mul(fp2_conjugate(a.c0.c2), FROBENIUS[3])
+        }
+        c1: Fp6 {
+            c0: fp2_mul(fp2_conjugate(a.c1.c0), FROBENIUS[0])
+            c1: fp2_mul(fp2_conjugate(a.c1.c1), FROBENIUS[2])
+            c2: fp2_mul(fp2_conjugate(a.c1.c2), FROBENIUS[4])
+        }
+    }
+}
+
+/// `(a + b t)^2` in `Fp2[t] / (t^2 - (1 + u))`.
+priv fn fp4_square(a: Fp2, b: Fp2) -> (Fp2, Fp2) {
+    let t0 = fp2_square(a)
+    let t1 = fp2_square(b)
+    let m = fp2_square(fp2_add(a, b));
+    (fp2_add(fp2_mul_xi(t1), t0), fp2_sub(m, fp2_add(t0, t1)))
+}
+
+/// `3 t - 2 a`.
+@inline
+priv fn cyclotomic_minus(t: Fp2, a: Fp2) -> Fp2 { fp2_add(fp2_double(fp2_sub(t, a)), t) }
+
+/// `3 t + 2 a`.
+@inline
+priv fn cyclotomic_plus(t: Fp2, a: Fp2) -> Fp2 { fp2_add(fp2_double(fp2_add(t, a)), t) }
+
+/// `a^2` for `a` in the cyclotomic subgroup only (Granger and Scott, eprint 2009/565).
+priv fn fp12_cyclotomic_square(a: Fp12) -> Fp12 {
+    let (r0, r1) = fp4_square(a.c0.c0, a.c1.c1)
+    let (s0, s1) = fp4_square(a.c1.c0, a.c0.c2)
+    let (t0, t1) = fp4_square(a.c0.c1, a.c1.c2)
+    Fp12 {
+        c0: Fp6 {
+            c0: cyclotomic_minus(r0, a.c0.c0)
+            c1: cyclotomic_minus(s0, a.c0.c1)
+            c2: cyclotomic_minus(t0, a.c0.c2)
+        }
+        c1: Fp6 {
+            c0: cyclotomic_plus(fp2_mul_xi(t1), a.c1.c0)
+            c1: cyclotomic_plus(r1, a.c1.c1)
+            c2: cyclotomic_plus(s1, a.c1.c2)
+        }
+    }
+}
+
+/// `a^x` for the (negative) curve parameter and `a` in the cyclotomic subgroup.
+priv fn fp12_pow_x(a: Fp12) -> Fp12 {
+    let acc = a
+    let bit: u64 = 63
+    while bit > 0 {
+        bit -= 1
+        acc = fp12_cyclotomic_square(acc)
+        if (X_ABS >> bit) & 1 == 1 { acc = fp12_mul(acc, a) }
+    }
+    fp12_conjugate(acc)
+}

@@ -1,0 +1,191 @@
+namespace pallas.bls12_381
+
+priv fn fp_big(a: Fp) -> std.bigint.BigInt fails { Malformed } { std.bigint.BigInt.parse_radix(fp_hex(a), 16)? }
+
+/// Zero, one, two, the values around `p / 2`, and `p - 1`, `p - 2`, then random ones.
+priv fn sample_fps(label: str) -> Vec<Fp> {
+    let half = FP_HALF
+    let out: Vec<Fp> = [
+        FP_ZERO, FP_ONE, fp_from_u64(2), half, fp_sub(half, FP_ONE), fp_neg(FP_ONE), fp_neg(fp_from_u64(2))
+    ]
+    for i in 0..13 { out.push(random_fp(label, i)) }
+    out
+}
+
+test "field: arithmetic agrees with BigInt modulo p" {
+    let p = big_p()?
+    for a in sample_fps("a") {
+        let x = fp_big(a)?
+        assert x < p
+        assert fp_big(fp_neg(a))? == p.sub(x).rem(p)?
+        assert fp_big(fp_double(a))? == x.add(x).rem(p)?
+        assert fp_big(fp_square(a))? == x.mul(x).rem(p)?
+        assert fp_is_zero(a) == x.is_zero()
+        assert fp_sgn0(a) == (x.to_u64_wrapping() & 1 == 1)
+        assert fp_is_larger_half(a) == (x > p.sub(x)) && (!x.is_zero() || !fp_is_larger_half(a))
+        for b in sample_fps("b") {
+            let y = fp_big(b)?
+            assert fp_big(fp_add(a, b))? == x.add(y).rem(p)?
+            assert fp_big(fp_sub(a, b))? == x.add(p).sub(y).rem(p)?
+            assert fp_big(fp_mul(a, b))? == x.mul(y).rem(p)?
+            assert fp_big(fp_mul2(a, b, b, b))? == x.mul(y).add(y.mul(y)).rem(p)?
+            assert (a == b) == (x == y)
+        }
+    }
+}
+
+test "field: the unreduced operands fp_mul allows" {
+    let p = big_p()?
+    let max = Fp { l0: std.u64.MAX, l1: std.u64.MAX, l2: std.u64.MAX, l3: std.u64.MAX, l4: std.u64.MAX, l5: std.u64.MAX }
+    let two_384 = std.bigint.BigInt.one().shl(384)
+    // fp_mul(x, R2) is x in Montgomery form, so it reads as x mod p.
+    assert fp_big(fp_mul(max, R2))? == two_384.sub(std.bigint.BigInt.one()).rem(p)?
+    assert fp_big(fp_mul(P, R2))?.is_zero()
+}
+
+test "field: 64 bytes reduce modulo p" {
+    let p = big_p()?
+    for i in 0..20 {
+        let b = random_bytes("wide", i)
+        if i == 0 { b = [0xff; 64] }
+        assert fp_big(fp_from_be_wide(b, 0))? == std.bigint.BigInt.parse_radix(std.enc.hex_str(b), 16)?.rem(p)?
+    }
+}
+
+test "field: constants are what their comments say" {
+    let p = big_p()?
+    let one = std.bigint.BigInt.one()
+    let two = std.bigint.BigInt.from_u64(2)
+    assert P.l0.wrapping_mul(P_INV) == std.u64.MAX
+    assert fp_big(FP_ONE)? == one
+    assert fp_double(FP_HALF) == FP_ONE
+    // R2 as plain limbs is 2^768 mod p: taking it out of Montgomery form leaves 2^384.
+    assert fp_big(R2)? == one.shl(384).rem(p)?
+    let exponents: [([u64; 6], std.bigint.BigInt); 2] = [
+        (P_MINUS_2, p.sub(two)), (P_MINUS_3_OVER_4, p.sub(two).sub(one).shr(2))
+    ]
+    for e in exponents {
+        for i in 0..6 { assert e.0[i] == e.1.shr(64 * i).to_u64_wrapping() }
+    }
+    let r = big_r()?
+    for i in 0..4 { assert ORDER[i] == r.shr(64 * i).to_u64_wrapping() }
+    // The order is x^4 - x^2 + 1.
+    let x2 = std.bigint.BigInt.from_u64(X_ABS).pow(2)
+    assert x2.mul(x2).sub(x2).add(one) == r
+    assert fp_mul(fp_square(BETA), BETA) == FP_ONE && BETA != FP_ONE
+}
+
+test "field: inverses and square roots" {
+    assert fp_inverse(FP_ZERO) == FP_ZERO
+    let squares: u64 = 0
+    for a in sample_fps("root") {
+        if !fp_is_zero(a) { assert fp_mul(a, fp_inverse(a)) == FP_ONE }
+        let .Some(r) = fp_sqrt(fp_square(a)) else { assert false; return }
+        assert r == a || r == fp_neg(a)
+        if fp_is_zero(a) { continue }
+        // -1 is not a square, so exactly one of a and -a is.
+        assert fp_sqrt(a).is_some() != fp_sqrt(fp_neg(a)).is_some()
+        if fp_sqrt(a) is .Some(s) {
+            squares += 1
+            assert fp_square(s) == a
+        }
+    }
+    assert squares > 0
+}
+
+test "field: Fp2 multiplies as polynomials modulo u^2 + 1" {
+    for a in sample_fps("c0") {
+        let x = Fp2 { c0: a, c1: random_fp("c1", a.l0) }
+        let y = Fp2 { c0: random_fp("d0", a.l0), c1: a }
+        let want = Fp2 {
+            c0: fp_sub(fp_mul(x.c0, y.c0), fp_mul(x.c1, y.c1))
+            c1: fp_add(fp_mul(x.c0, y.c1), fp_mul(x.c1, y.c0))
+        }
+        assert fp2_mul(x, y) == want
+        assert fp2_square(x) == fp2_mul(x, x)
+        assert fp2_square(y) == fp2_mul(y, y)
+        assert fp2_mul_xi(x) == fp2_mul(x, Fp2 { c0: FP_ONE, c1: FP_ONE })
+        assert fp2_mul(x, fp2_inverse(x)) == FP2_ONE
+        assert fp2_scale(x, a) == fp2_mul(x, Fp2 { c0: a, c1: FP_ZERO })
+    }
+    assert fp2_inverse(FP2_ZERO) == FP2_ZERO
+}
+
+test "field: Fp2 square roots, on the axes too" {
+    let roots: u64 = 0
+    for a in sample_fps("s0") {
+        for b in sample_fps("s1") {
+            let x = Fp2 { c0: a, c1: b }
+            let .Some(r) = fp2_sqrt(fp2_square(x)) else { assert false; return }
+            assert r == x || r == fp2_neg(x)
+            // 1 + u is not a square, so for x != 0 exactly one of x and (1 + u) x is.
+            if fp2_is_zero(x) { continue }
+            let other = fp2_mul_xi(x)
+            assert fp2_sqrt(x).is_some() != fp2_sqrt(other).is_some()
+            if fp2_sqrt(x) is .Some(s) {
+                roots += 1
+                assert fp2_square(s) == x
+            }
+        }
+    }
+    assert roots > 100
+}
+
+test "field: sgn0 and the larger half of Fp2" {
+    let one = FP_ONE
+    let two = fp_from_u64(2)
+    let big = fp_neg(one)
+    assert fp2_sgn0(Fp2 { c0: one, c1: two }) && !fp2_sgn0(Fp2 { c0: two, c1: one })
+    assert fp2_sgn0(Fp2 { c0: FP_ZERO, c1: one }) && !fp2_sgn0(Fp2 { c0: FP_ZERO, c1: two })
+    assert !fp2_sgn0(FP2_ZERO)
+    assert fp2_is_larger_half(Fp2 { c0: one, c1: big }) && !fp2_is_larger_half(Fp2 { c0: big, c1: one })
+    assert fp2_is_larger_half(Fp2 { c0: big, c1: FP_ZERO }) && !fp2_is_larger_half(Fp2 { c0: one, c1: FP_ZERO })
+    for i in 0..10 {
+        let x = random_fp2("half", i)
+        assert fp2_is_larger_half(x) != fp2_is_larger_half(fp2_neg(x))
+    }
+}
+
+/// `a b` in `Fp12`, one coefficient of `w` at a time, with `w^6 = 1 + u`.
+priv fn naive_mul12(a: Fp12, b: Fp12) -> Fp12 {
+    let x: [Fp2; 6] = [a.c0.c0, a.c1.c0, a.c0.c1, a.c1.c1, a.c0.c2, a.c1.c2]
+    let y: [Fp2; 6] = [b.c0.c0, b.c1.c0, b.c0.c1, b.c1.c1, b.c0.c2, b.c1.c2]
+    let z: [Fp2; 6] = [FP2_ZERO; 6]
+    for i in 0..6 {
+        for j in 0..6 {
+            let t = fp2_mul(x[i], y[j])
+            if i + j < 6 { z[i + j] = fp2_add(z[i + j], t) } else { z[i + j - 6] = fp2_add(z[i + j - 6], fp2_mul_xi(t)) }
+        }
+    }
+    Fp12 { c0: Fp6 { c0: z[0], c1: z[2], c2: z[4] }, c1: Fp6 { c0: z[1], c1: z[3], c2: z[5] } }
+}
+
+test "field: Fp12 fast paths agree with schoolbook multiplication" {
+    for i in 0..8 {
+        let a = random_fp12("a", i)
+        let b = random_fp12("b", i)
+        assert fp12_mul(a, b) == naive_mul12(a, b)
+        assert fp12_square(a) == naive_mul12(a, a)
+        assert naive_mul12(a, fp12_inverse(a)) == FP12_ONE
+        let line = Fp12 {
+            c0: Fp6 { c0: b.c0.c0, c1: b.c0.c1, c2: FP2_ZERO }
+            c1: Fp6 { c0: FP2_ZERO, c1: b.c1.c1, c2: FP2_ZERO }
+        }
+        assert fp12_mul_line(a, b.c0.c0, b.c0.c1, b.c1.c1) == naive_mul12(a, line)
+    }
+}
+
+test "field: Frobenius, conjugation and the cyclotomic subgroup" {
+    let p = big_p()?
+    let a = random_fp12("frobenius", 0)
+    assert fp12_frobenius(a) == naive_pow12(a, p)
+    let f = a
+    for _ in 0..6 { f = fp12_frobenius(f) }
+    assert f == fp12_conjugate(a)
+    // a^((p^6 - 1)(p^2 + 1)) is in the cyclotomic subgroup.
+    let g = fp12_mul(fp12_conjugate(a), fp12_inverse(a))
+    let m = fp12_mul(g, fp12_frobenius(fp12_frobenius(g)))
+    assert fp12_cyclotomic_square(m) == naive_mul12(m, m)
+    assert naive_mul12(m, fp12_conjugate(m)) == FP12_ONE
+    assert naive_mul12(fp12_pow_x(m), naive_pow12(m, std.bigint.BigInt.from_u64(X_ABS))) == FP12_ONE
+}

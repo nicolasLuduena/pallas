@@ -1,0 +1,61 @@
+/// `blood bench -k pallas.bls12_381`.
+namespace pallas.bls12_381
+
+pub fn bench_fp_mul(mut b: std.perf.Bencher) -> u64 {
+    let x = R2
+    while b.step() { x = fp_mul(x, R2) }
+    x.l0
+}
+
+pub fn bench_g1_scalar_mul(mut b: std.perf.Bencher) -> u64 {
+    let k = std.bigint.BigInt.one().shl(255).neg()
+    let p = G1.generator()
+    while b.step() { p = p.scalar_mul(k) ?? G1.zero() }
+    p.p.x.l0
+}
+
+pub fn bench_g2_scalar_mul(mut b: std.perf.Bencher) -> u64 {
+    let k = std.bigint.BigInt.one().shl(255).neg()
+    let p = G2.generator()
+    while b.step() { p = p.scalar_mul(k) ?? G2.zero() }
+    p.p.x.c0.l0
+}
+
+pub fn bench_g1_uncompress(mut b: std.perf.Bencher) -> u64 {
+    let bytes = G1.generator().compress()
+    let n: u64 = 0
+    while b.step() { n += (G1.uncompress(bytes) ?? G1.zero()).p.y.l0 & 1 }
+    n
+}
+
+pub fn bench_g2_uncompress(mut b: std.perf.Bencher) -> u64 {
+    let bytes = G2.generator().compress()
+    let n: u64 = 0
+    while b.step() { n += (G2.uncompress(bytes) ?? G2.zero()).p.y.c0.l0 & 1 }
+    n
+}
+
+pub fn bench_g1_hash_to_group(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n += (G1.hash_to_group([], []) ?? G1.zero()).p.x.l0 & 1 }
+    n
+}
+
+pub fn bench_g2_hash_to_group(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n += (G2.hash_to_group([], []) ?? G2.zero()).p.x.c0.l0 & 1 }
+    n
+}
+
+pub fn bench_miller_loop(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n += miller_loop(G1.generator(), G2.generator()).f.c0.c0.c0.l0 & 1 }
+    n
+}
+
+pub fn bench_final_verify(mut b: std.perf.Bencher) -> u64 {
+    let m = miller_loop(G1.generator(), G2.generator())
+    let n: u64 = 0
+    while b.step() { if final_verify(m, m) { n += 1 } }
+    n
+}

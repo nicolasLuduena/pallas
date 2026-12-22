@@ -1,0 +1,108 @@
+/// G2: the subgroup of prime order in `y^2 = x^3 + 4 (1 + u)` over `Fp2`.
+namespace pallas.bls12_381
+
+/// An element of G2. Every way to make one keeps it in the subgroup.
+pub struct G2 {
+    priv p: Point<Fp2>
+}
+
+/// The curve's `b`.
+priv const G2_B: Fp2 = Fp2 { c0: fp_from_u64(4), c1: fp_from_u64(4) }
+
+/// `1 / (1 + u)^((p - 1) / 3)` and `1 / (1 + u)^((p - 1) / 2)`, the constants of `g2_psi`.
+priv const PSI_X: Fp2 = Fp2 {
+    c0: fp_lit(0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000)
+    c1: fp_lit(0x1a01_11ea_397f_e699, 0xec02_4086_63d4_de85, 0xaa0d_857d_8975_9ad4, 0x897d_2965_0fb8_5f9b, 0x4094_27eb_4f49_fffd, 0x8bfd_0000_0000_aaad)
+}
+priv const PSI_Y: Fp2 = Fp2 {
+    c0: fp_lit(0x1352_03e6_0180_a68e, 0xe2e9_c448_d77a_2cd9, 0x1c3d_edd9_30b1_cf60, 0xef39_6489_f61e_b45e, 0x3044_66cf_3e67_fa0a, 0xf1ee_7b04_121b_dea2)
+    c1: fp_lit(0x06af_0e04_37ff_400b, 0x6831_e36d_6bd1_7ffe, 0x4839_5dab_c2d3_435e, 0x77f7_6e17_0092_41c5, 0xee67_992f_72ec_05f4, 0xc810_84fb_ede3_cc09)
+}
+
+pub fn G2.zero() -> G2 { G2 { p: point_infinity() } }
+
+pub fn G2.generator() -> G2 {
+    let x = Fp2 {
+        c0: fp_lit(0x024a_a2b2_f08f_0a91, 0x2608_0527_2dc5_1051, 0xc6e4_7ad4_fa40_3b02, 0xb451_0b64_7ae3_d177, 0x0bac_0326_a805_bbef, 0xd480_56c8_c121_bdb8)
+        c1: fp_lit(0x13e0_2b60_5271_9f60, 0x7dac_d3a0_8827_4f65, 0x596b_d0d0_9920_b61a, 0xb5da_61bb_dc7f_5049, 0x334c_f112_1394_5d57, 0xe5ac_7d05_5d04_2b7e)
+    }
+    let y = Fp2 {
+        c0: fp_lit(0x0ce5_d527_727d_6e11, 0x8cc9_cdc6_da2e_351a, 0xadfd_9baa_8cbd_d3a7, 0x6d42_9a69_5160_d12c, 0x923a_c9cc_3bac_a289, 0xe193_5486_08b8_2801)
+        c1: fp_lit(0x0606_c4a0_2ea7_34cc, 0x32ac_d2b0_2bc2_8b99, 0xcb3e_287e_85a7_63af, 0x2674_92ab_572e_99ab, 0x3f37_0d27_5cec_1da1, 0xaaa9_075f_f05f_79be)
+    }
+    G2 { p: point_from_affine(x, y) }
+}
+
+pub fn G2.is_zero(a: G2) -> bool { point_is_infinity(a.p) }
+
+pub fn G2.add(a: G2, b: G2) -> G2 { G2 { p: point_add(a.p, b.p) } }
+
+pub fn G2.neg(a: G2) -> G2 { G2 { p: point_neg(a.p) } }
+
+impl std.Eq for G2 {
+    fn eq(a: Self, b: Self) -> bool { point_eq(a.p, b.p) }
+}
+
+/// `k * a`, for any integer Plutus accepts as a scalar.
+pub fn G2.scalar_mul(a: G2, k: std.bigint.BigInt) -> G2 fails { Error } {
+    let ks: [[u64; 4]; 1] = [scalar_reduce(k)?]
+    let ps: [Point<Fp2>; 1] = [a.p]
+    G2 { p: point_multi_mul(ks, ps) }
+}
+
+/// The sum of `ks[i] * points[i]`. The longer list's extra entries do not count, though an extra
+/// scalar out of bounds still refuses.
+pub fn G2.multi_scalar_mul(ks: [std.bigint.BigInt], points: [G2]) -> G2 fails { Error } {
+    let reduced = scalars_reduce(ks)?
+    let ps: Vec<Point<Fp2>> = Vec.with_capacity(points.len())
+    for q in points { ps.push(q.p) }
+    G2 { p: point_multi_mul(reduced, ps) }
+}
+
+/// The 96-byte ZCash form: `x` as big-endian `c1` then `c0`, with flags in the top three bits.
+pub fn G2.compress(a: G2) -> [u8; 96] {
+    let out: [u8; 96] = [0; 96]
+    if a.is_zero() {
+        out[0] = COMPRESSED | INFINITY
+        return out
+    }
+    let (x, y) = point_to_affine(a.p)
+    fp_to_be(x.c1, mut out, 0)
+    fp_to_be(x.c0, mut out, 48)
+    out[0] |= COMPRESSED
+    if fp2_is_larger_half(y) { out[0] |= LARGER_Y }
+    out
+}
+
+/// Reads the 96-byte form, checking the flags, that both halves of `x` are canonical, that the
+/// point is on the curve and that it is in the subgroup.
+pub fn G2.uncompress(bytes: [u8]) -> G2 fails { Error } {
+    let p = g2_decode_on_curve(bytes)?
+    if !g2_in_subgroup(p) { fail .PointNotInGroup }
+    G2 { p }
+}
+
+/// `G2.uncompress` without the subgroup check.
+priv fn g2_decode_on_curve(bytes: [u8]) -> Point<Fp2> fails { Error } {
+    if decode_is_infinity(bytes, 96)? { return point_infinity() }
+    let .Some(c1) = fp_from_be(bytes, 0, FLAGS_MASK) else { fail .BadEncoding }
+    // Only the first half carries flags: high bits here make the number too large.
+    let .Some(c0) = fp_from_be(bytes, 48, std.u64.MAX) else { fail .BadEncoding }
+    let x = Fp2 { c0, c1 }
+    let .Some(y) = fp2_sqrt(fp2_add(fp2_mul(fp2_square(x), x), G2_B)) else { fail .PointNotOnCurve }
+    if fp2_is_larger_half(y) != (bytes[0] & LARGER_Y != 0) { y = fp2_neg(y) }
+    point_from_affine(x, y)
+}
+
+/// The untwist-Frobenius-twist endomorphism, which multiplies G2 by the curve parameter.
+priv fn g2_psi(p: Point<Fp2>) -> Point<Fp2> {
+    Point {
+        x: fp2_mul(fp2_conjugate(p.x), PSI_X)
+        y: fp2_mul(fp2_conjugate(p.y), PSI_Y)
+        z: fp2_conjugate(p.z)
+    }
+}
+
+/// Whether a point of the curve has order `r` (Scott, eprint 2021/1130): on the subgroup, and only
+/// there, `psi(p)` is `[x] p`.
+priv fn g2_in_subgroup(p: Point<Fp2>) -> bool { point_eq(g2_psi(p), point_mul_x(p)) }

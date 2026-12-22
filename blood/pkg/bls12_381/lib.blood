@@ -1,0 +1,71 @@
+/// BLS12-381 for Plutus: the groups G1 and G2 and their pairing, as CIP-0381 defines the builtins.
+///
+/// Verification only: no operation runs in constant time. See the package README.
+namespace pallas.bls12_381
+
+/// Why an operation refused its input. The builtins turn each of these into an evaluation failure.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The wrong length, a wrong flag bit, or a coordinate that is not below the field modulus.
+    BadEncoding
+    /// No point of the curve has this `x`.
+    PointNotOnCurve
+    /// The point is on the curve but outside the subgroup of prime order.
+    PointNotInGroup
+    /// A scalar outside `-2^4095 ..= 2^4095 - 1`, the range Plutus allows.
+    ScalarOutOfBounds
+    /// A domain separation tag of more than 255 bytes.
+    DstTooLong
+}
+
+/// The order of G1 and G2, least significant limb first.
+priv const ORDER: [u64; 4] = [
+    0xffff_ffff_0000_0001, 0x53bd_a402_fffe_5bfe, 0x3339_d808_09a1_d805, 0x73ed_a753_299d_7d48
+]
+
+priv const COMPRESSED: u8 = 0x80
+priv const INFINITY: u8 = 0x40
+priv const LARGER_Y: u8 = 0x20
+/// Clears the three flag bits of a coordinate's leading limb.
+priv const FLAGS_MASK: u64 = 0x1fff_ffff_ffff_ffff
+
+/// Whether Plutus accepts `k` as a scalar: a signed integer of at most 512 bytes.
+pub fn scalar_in_bounds(k: std.bigint.BigInt) -> bool {
+    if k.bit_len() <= 4095 { return true }
+    // -2^4095 is the one value in range whose magnitude takes 4096 bits.
+    k.is_neg() && k.add(std.bigint.BigInt.one()).bit_len() <= 4095
+}
+
+/// `k mod r`, in `0 ..< r` for negative `k` too, least significant limb first.
+priv fn scalar_reduce(k: std.bigint.BigInt) -> [u64; 4] fails { Error } {
+    if !scalar_in_bounds(k) { fail .ScalarOutOfBounds }
+    let order = std.bigint.BigInt.zero()
+    let i: u64 = 4
+    while i > 0 {
+        i -= 1
+        order = order.shl(64).add(std.bigint.BigInt.from_u64(ORDER[i]))
+    }
+    let m = k.rem(order) catch { std.DivByZero {} => std.bigint.BigInt.zero() }
+    if m.is_neg() { m = m.add(order) }
+    let out: [u64; 4] = [0; 4]
+    for j in 0..4 { out[j] = m.shr(64 * j).to_u64_wrapping() }
+    out
+}
+
+/// Every scalar reduced. One out of bounds refuses the list, even past the end of the points.
+priv fn scalars_reduce(ks: [std.bigint.BigInt]) -> Vec<[u64; 4]> fails { Error } {
+    let out: Vec<[u64; 4]> = Vec.with_capacity(ks.len())
+    for k in ks { out.push(scalar_reduce(k)?) }
+    out
+}
+
+/// Whether an encoding is the point at infinity, after the checks on length and flags that G1 and
+/// G2 share. Infinity is `c0` followed by zeros and nothing else.
+priv fn decode_is_infinity(bytes: [u8], len: u64) -> bool fails { Error } {
+    if bytes.len() != len { fail .BadEncoding }
+    if bytes[0] & COMPRESSED == 0 { fail .BadEncoding }
+    if bytes[0] & INFINITY == 0 { return false }
+    if bytes[0] != COMPRESSED | INFINITY { fail .BadEncoding }
+    for i in 1..len { if bytes[i] != 0 { fail .BadEncoding } }
+    true
+}

@@ -1,0 +1,105 @@
+namespace pallas.bls12_381
+
+priv fn embed(a: Fp2) -> Fp12 { Fp12 { c0: Fp6 { c0: a, c1: FP2_ZERO, c2: FP2_ZERO }, c1: FP6_ZERO } }
+
+/// A pairing from the definition: G2's point mapped to the curve over `Fp12`, a Miller loop of plain
+/// affine chords and tangents, and the final exponentiation as one long power. Vertical lines are
+/// left out, since their values lie in a subfield that the final power sends to one.
+priv fn naive_pairing(p: G1, q: G2) -> Fp12 fails { Malformed, std.DivByZero } {
+    let (px, py) = point_to_affine(p.p)
+    let (qx, qy) = point_to_affine(q.p)
+    let xp = embed(Fp2 { c0: px, c1: FP_ZERO })
+    let yp = embed(Fp2 { c0: py, c1: FP_ZERO })
+    // The twist sends (x, y) on E' to (x / w^2, y / w^3) on E.
+    let w = Fp12 { c0: FP6_ZERO, c1: Fp6 { c0: FP2_ONE, c1: FP2_ZERO, c2: FP2_ZERO } }
+    let w2 = naive_mul12(w, w)
+    let x = naive_mul12(embed(qx), fp12_inverse(w2))
+    let y = naive_mul12(embed(qy), fp12_inverse(naive_mul12(w2, w)))
+    let four = embed(Fp2 { c0: fp_from_u64(4), c1: FP_ZERO })
+    assert naive_mul12(y, y) == add12(naive_mul12(naive_mul12(x, x), x), four)
+    let tx = x
+    let ty = y
+    let f = FP12_ONE
+    let bit: u64 = 63
+    while bit > 0 {
+        bit -= 1
+        let xx = naive_mul12(tx, tx)
+        let slope = naive_mul12(add12(add12(xx, xx), xx), fp12_inverse(add12(ty, ty)))
+        f = naive_mul12(naive_mul12(f, f), line_value(slope, tx, ty, xp, yp))
+        let nx = sub12(naive_mul12(slope, slope), add12(tx, tx))
+        ty = sub12(naive_mul12(slope, sub12(tx, nx)), ty)
+        tx = nx
+        if (X_ABS >> bit) & 1 == 1 {
+            let slope = naive_mul12(sub12(y, ty), fp12_inverse(sub12(x, tx)))
+            f = naive_mul12(f, line_value(slope, tx, ty, xp, yp))
+            let nx = sub12(sub12(naive_mul12(slope, slope), tx), x)
+            ty = sub12(naive_mul12(slope, sub12(tx, nx)), ty)
+            tx = nx
+        }
+    }
+    // The curve parameter is negative.
+    let f = fp12_inverse(f)
+    naive_pow12(f, big_p()?.pow(12).sub(std.bigint.BigInt.one()).div(big_r()?)?)
+}
+
+priv fn add12(a: Fp12, b: Fp12) -> Fp12 { Fp12 { c0: fp6_add(a.c0, b.c0), c1: fp6_add(a.c1, b.c1) } }
+
+priv fn sub12(a: Fp12, b: Fp12) -> Fp12 { Fp12 { c0: fp6_sub(a.c0, b.c0), c1: fp6_sub(a.c1, b.c1) } }
+
+/// The line of `slope` through `(tx, ty)`, at `(xp, yp)`.
+priv fn line_value(slope: Fp12, tx: Fp12, ty: Fp12, xp: Fp12, yp: Fp12) -> Fp12 {
+    sub12(sub12(yp, ty), naive_mul12(slope, sub12(xp, tx)))
+}
+
+test "pairing: agrees with the pairing computed from its definition" {
+    for i in 0..2 {
+        let p = if i == 0 { G1.generator() } else { random_g1("naive", i)? }
+        let q = if i == 0 { G2.generator() } else { random_g2("naive", i)? }
+        let e = naive_pairing(p, q)?
+        assert e != FP12_ONE && naive_pow12(e, big_r()?) == FP12_ONE
+        // final_exponentiation raises to three times the usual power.
+        assert final_exponentiation(miller_loop(p, q).f) == naive_mul12(naive_mul12(e, e), e)
+    }
+}
+
+test "pairing: bilinear" {
+    for i in 0..3 {
+        let p = random_g1("p", i)?
+        let q = random_g2("q", i)?
+        let p2 = random_g1("p2", i)?
+        let q2 = random_g2("q2", i)?
+        let a = random_scalar("a", i)?
+        let b = random_scalar("b", i)?
+        let ap = p.scalar_mul(a)?
+        let bq = q.scalar_mul(b)?
+        // Simple, crossover, shift.
+        assert final_verify(miller_loop(ap, q), miller_loop(p, q.scalar_mul(a)?))
+        assert final_verify(miller_loop(ap, bq), miller_loop(p.scalar_mul(b)?, q.scalar_mul(a)?))
+        assert final_verify(miller_loop(ap, bq), miller_loop(p.scalar_mul(a.mul(b))?, q))
+        // Additive on either side.
+        assert final_verify(miller_loop(p.add(p2), q), miller_loop(p, q).mul(miller_loop(p2, q)))
+        assert final_verify(miller_loop(p, q.add(q2)), miller_loop(p, q).mul(miller_loop(p, q2)))
+        // Against infinity, with opposites cancelling.
+        assert final_verify(miller_loop(p, q).mul(miller_loop(p.neg(), q)), miller_loop(G1.zero(), q))
+        assert final_verify(miller_loop(p, q).mul(miller_loop(p, q.neg())), miller_loop(p, G2.zero()))
+        // Three and four pairings, as cardano-base has them: e(aP, Q) e(bP, Q) e(-(a+b)P, Q) = 1.
+        let m = miller_loop(ap, q).mul(miller_loop(p.scalar_mul(b)?, q))
+        assert final_verify(m, miller_loop(p.scalar_mul(a.add(b))?, q))
+        assert final_verify(m.mul(miller_loop(p2, bq)), miller_loop(p.scalar_mul(a.add(b))?, q).mul(miller_loop(p2.scalar_mul(b)?, q)))
+        // And unequal ones differ.
+        assert !final_verify(miller_loop(p, q), miller_loop(p2, q))
+        assert !final_verify(miller_loop(p, q), miller_loop(p, q2))
+        assert !final_verify(miller_loop(p, q), miller_loop(p.neg(), q))
+        assert !final_verify(miller_loop(p, q), miller_loop(G1.zero(), q))
+        assert final_verify(miller_loop(p, q), miller_loop(p, q))
+    }
+}
+
+test "pairing: not degenerate, and one at infinity" {
+    let one = miller_loop(G1.zero(), G2.zero())
+    assert one.f == FP12_ONE
+    assert miller_loop(G1.generator(), G2.zero()).f == FP12_ONE
+    assert miller_loop(G1.zero(), G2.generator()).f == FP12_ONE
+    assert !final_verify(miller_loop(G1.generator(), G2.generator()), one)
+    assert final_verify(one, one)
+}

@@ -1,0 +1,263 @@
+/// The BLS12-381 part of Plutus' conformance suite, run by an evaluator for the sliver of Untyped
+/// Plutus Core those programs use: constants, builtins and application, with no variables.
+namespace pallas.bls12_381
+
+priv enum Value {
+    Int { n: std.bigint.BigInt }
+    Bytes { bytes: Vec<u8> }
+    Bool { b: bool }
+    G1 { p: G1 }
+    G2 { p: G2 }
+    Ml { m: MlResult }
+    List { items: Vec<Value> }
+    Fn { name: str, args: Vec<Value> }
+}
+
+/// The program is not in the sliver, or is ill-typed. No test expects this one.
+priv struct Unsupported {
+    what: str
+}
+
+/// Words, brackets and commas, without `--` comments.
+priv fn tokenize(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in source.lines() {
+        let code = line.split("--")[0].clone()
+        for b in ["(", ")", "[", "]", ","] { code = code.replace(b, " $b ") }
+        for word in code.split(" ") { if word.trim() != "" { out.push(word.trim().clone()) } }
+    }
+    out
+}
+
+priv fn expect(ts: Vec<str>, mut at: u64, want: str) fails { Unsupported } {
+    if at >= ts.len() || ts[at] != want { fail Unsupported { what: "expected $want" } }
+    at += 1
+}
+
+priv fn next(ts: Vec<str>, mut at: u64) -> str fails { Unsupported } {
+    if at >= ts.len() { fail Unsupported { what: "end of program" } }
+    at += 1
+    ts[at - 1].clone()
+}
+
+priv fn constant(ts: Vec<str>, mut at: u64) -> Value fails { Unsupported, Malformed } {
+    let kind = next(ts, mut at)?
+    if kind == "(" {
+        expect(ts, mut at, "list")?
+        let _ = next(ts, mut at)?
+        expect(ts, mut at, ")")?
+        expect(ts, mut at, "[")?
+        let items: Vec<Value> = []
+        while ts[at] != "]" {
+            items.push(.Int(big(next(ts, mut at)?)?))
+            if ts[at] == "," { at += 1 }
+        }
+        at += 1
+        return .List(items)
+    }
+    let word = next(ts, mut at)?
+    match kind {
+        "integer" => .Int(big(word)?)
+        "bytestring" => .Bytes(std.enc.hex_decode_vec(word.replace("#", ""))?)
+        "bool" => .Bool(word == "True")
+        _ => fail Unsupported { what: kind }
+    }
+}
+
+priv fn term(ts: Vec<str>, mut at: u64) -> Value fails { Unsupported, Malformed, Error } {
+    if next(ts, mut at)? == "[" {
+        let f = term(ts, mut at)?
+        while ts[at] != "]" { f = apply(move f, term(ts, mut at)?)? }
+        at += 1
+        return f
+    }
+    let word = next(ts, mut at)?
+    let v: Value = match word {
+        "program" => {
+            let _ = next(ts, mut at)?
+            term(ts, mut at)?
+        }
+        "force" => term(ts, mut at)?
+        "builtin" => .Fn { name: next(ts, mut at)?, args: [] }
+        "con" => constant(ts, mut at)?
+        _ => fail Unsupported { what: word }
+    }
+    expect(ts, mut at, ")")?
+    v
+}
+
+/// Every builtin the programs call takes two arguments, but for these.
+priv fn arity(name: str) -> u64 {
+    if name.ends_with("_neg") || name.ends_with("compress") || name == "sha2_256" { 1 } else { 2 }
+}
+
+priv fn apply(move f: Value, move x: Value) -> Value fails { Unsupported, Error } {
+    match f {
+        .Fn { name, args } => {
+            let all: Vec<Value> = args.clone()
+            all.push(x)
+            if all.len() < arity(name) { return .Fn { name: name.clone(), args: all } }
+            if all.len() == 1 { unary(name, all[0])? } else { binary(name, all[0], all[1])? }
+        }
+        _ => fail Unsupported { what: "applying a constant" }
+    }
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b { out.push(x) }
+    out
+}
+
+priv fn unary(name: str, x: Value) -> Value fails { Unsupported, Error } {
+    match x {
+        .G1(p) => match name {
+            "bls12_381_G1_neg" => .G1(p.neg())
+            "bls12_381_G1_compress" => .Bytes(owned(p.compress()))
+            _ => fail Unsupported { what: name.clone() }
+        }
+        .G2(p) => match name {
+            "bls12_381_G2_neg" => .G2(p.neg())
+            "bls12_381_G2_compress" => .Bytes(owned(p.compress()))
+            _ => fail Unsupported { what: name.clone() }
+        }
+        .Bytes(b) => match name {
+            "bls12_381_G1_uncompress" => .G1(G1.uncompress(b)?)
+            "bls12_381_G2_uncompress" => .G2(G2.uncompress(b)?)
+            "sha2_256" => .Bytes(owned(std.crypto.sha256(b)))
+            _ => fail Unsupported { what: name.clone() }
+        }
+        _ => fail Unsupported { what: name.clone() }
+    }
+}
+
+priv fn as_g1(v: Value) -> G1 fails { Unsupported } {
+    if v is .G1(p) { p.clone() } else { fail Unsupported { what: "not in G1" } }
+}
+
+priv fn as_g2(v: Value) -> G2 fails { Unsupported } {
+    if v is .G2(p) { p.clone() } else { fail Unsupported { what: "not in G2" } }
+}
+
+priv fn as_int(v: Value) -> std.bigint.BigInt fails { Unsupported } {
+    if v is .Int(n) { n.clone() } else { fail Unsupported { what: "not an integer" } }
+}
+
+priv fn as_bytes(v: Value) -> Vec<u8> fails { Unsupported } {
+    if v is .Bytes(b) { b.clone() } else { fail Unsupported { what: "not bytes" } }
+}
+
+priv fn as_ml(v: Value) -> MlResult fails { Unsupported } {
+    if v is .Ml(m) { m.clone() } else { fail Unsupported { what: "not a Miller loop result" } }
+}
+
+priv fn as_list(v: Value) -> Vec<Value> fails { Unsupported } {
+    if v is .List(items) { items.clone() } else { fail Unsupported { what: "not a list" } }
+}
+
+priv fn binary(name: str, x: Value, y: Value) -> Value fails { Unsupported, Error } {
+    match name {
+        "addInteger" => .Int(as_int(x)?.add(as_int(y)?))
+        "multiplyInteger" => .Int(as_int(x)?.mul(as_int(y)?))
+        "equalsByteString" => .Bool(as_bytes(x)? == as_bytes(y)?)
+        "appendByteString" => {
+            let out = as_bytes(x)?
+            out.append_copy(as_bytes(y)?)
+            .Bytes(out)
+        }
+        "mkCons" => {
+            let out: Vec<Value> = [x.clone()]
+            out.append_move(as_list(y)?)
+            .List(out)
+        }
+        "bls12_381_G1_add" => .G1(as_g1(x)?.add(as_g1(y)?))
+        "bls12_381_G1_equal" => .Bool(as_g1(x)? == as_g1(y)?)
+        "bls12_381_G1_scalarMul" => .G1(as_g1(y)?.scalar_mul(as_int(x)?)?)
+        "bls12_381_G1_hashToGroup" => .G1(G1.hash_to_group(as_bytes(x)?, as_bytes(y)?)?)
+        "bls12_381_G1_multiScalarMul" => {
+            let ps: Vec<G1> = []
+            for p in as_list(y)? { ps.push(as_g1(p)?) }
+            .G1(G1.multi_scalar_mul(ints(x)?, ps)?)
+        }
+        "bls12_381_G2_add" => .G2(as_g2(x)?.add(as_g2(y)?))
+        "bls12_381_G2_equal" => .Bool(as_g2(x)? == as_g2(y)?)
+        "bls12_381_G2_scalarMul" => .G2(as_g2(y)?.scalar_mul(as_int(x)?)?)
+        "bls12_381_G2_hashToGroup" => .G2(G2.hash_to_group(as_bytes(x)?, as_bytes(y)?)?)
+        "bls12_381_G2_multiScalarMul" => {
+            let ps: Vec<G2> = []
+            for p in as_list(y)? { ps.push(as_g2(p)?) }
+            .G2(G2.multi_scalar_mul(ints(x)?, ps)?)
+        }
+        "bls12_381_millerLoop" => .Ml(miller_loop(as_g1(x)?, as_g2(y)?))
+        "bls12_381_mulMlResult" => .Ml(as_ml(x)?.mul(as_ml(y)?))
+        "bls12_381_finalVerify" => .Bool(final_verify(as_ml(x)?, as_ml(y)?))
+        _ => fail Unsupported { what: name.clone() }
+    }
+}
+
+priv fn ints(v: Value) -> Vec<std.bigint.BigInt> fails { Unsupported } {
+    let out: Vec<std.bigint.BigInt> = []
+    for n in as_list(v)? { out.push(as_int(n)?) }
+    out
+}
+
+/// The result as the `.expected` files write it, spacing aside.
+priv fn evaluate(source: str) -> str fails { Unsupported, Malformed } {
+    let ts = tokenize(source)
+    let at: u64 = 0
+    let v = term(ts, mut at) catch {
+        Error.BadEncoding | Error.PointNotOnCurve | Error.PointNotInGroup => return "evaluation failure"
+        Error.ScalarOutOfBounds | Error.DstTooLong => return "evaluation failure"
+        _ => ?
+    }
+    if at != ts.len() { fail Unsupported { what: "trailing text" } }
+    match v {
+        .Bool(b) => if b { "bool True" } else { "bool False" }
+        .Bytes(b) => "bytestring #${std.enc.hex_str(b)}"
+        _ => fail Unsupported { what: "a result with no notation" }
+    }
+}
+
+priv fn expected(text: str) -> str fails { Unsupported, Malformed } {
+    if text.trim() == "evaluation failure" { return "evaluation failure" }
+    evaluate(text)?
+}
+
+/// Runs every third case, from the `part`-th: how many there were and how many had to fail.
+priv fn check_conformance(part: u64) -> (u64, u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Malformed, Unsupported }
+{
+    let text = std.sys.Fs.read_text("pkg/bls12_381/vectors/plutus_conformance.txt")?
+    let cases = text.split("=== ")
+    assert cases.len() == 154
+    let checked: u64 = 0
+    let failures: u64 = 0
+    for i in 1..cases.len() {
+        if i % 3 != part { continue }
+        let halves = cases[i].split("--- expected\n")
+        assert halves.len() == 2
+        // The case's name, then its program.
+        let eol = halves[0].find("\n") catch { NotFound {} => fail Unsupported { what: "no program" } }
+        let source = halves[0][eol..]
+        let want = expected(halves[1])?
+        let got = evaluate(source)?
+        if got != want { dbg(halves[0].clone()) }
+        assert got == want
+        checked += 1
+        if want == "evaluation failure" { failures += 1 }
+    };
+    (checked, failures)
+}
+
+test "Plutus conformance: every BLS12-381 case, last of each three" {
+    provide { std.sys.Host } { assert check_conformance(0)? == (51, 9) }
+}
+
+test "Plutus conformance: every BLS12-381 case, first of each three" {
+    provide { std.sys.Host } { assert check_conformance(1)? == (51, 11) }
+}
+
+test "Plutus conformance: every BLS12-381 case, second of each three" {
+    provide { std.sys.Host } { assert check_conformance(2)? == (51, 8) }
+}

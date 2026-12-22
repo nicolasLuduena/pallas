@@ -1,0 +1,105 @@
+/// The optimal ate pairing, split the way Plutus splits it: `miller_loop`, products of its results,
+/// and `final_verify`, which pays for one final exponentiation however many pairings went in.
+namespace pallas.bls12_381
+
+/// An unfinished pairing value. It is only good for multiplying with others and for
+/// `final_verify`: two equal pairings can have different `MlResult`s, so there is no `==`.
+pub struct MlResult {
+    priv f: Fp12
+}
+
+/// The value of a line at a point of G1, before the point's coordinates are multiplied in.
+@derive(Copy)
+priv struct Line {
+    l0: Fp2
+    l1: Fp2
+    l2: Fp2
+}
+
+/// Doubles `t` and gives the tangent there. EFD `dbl-2009-alnr`; the line formulas are those of
+/// eprint 2010/354, scaled as blst scales them so that `MlResult`s can be compared with blst's.
+priv fn line_double(t: Point<Fp2>) -> (Point<Fp2>, Line) {
+    let a = fp2_square(t.x)
+    let b = fp2_square(t.y)
+    let zz = fp2_square(t.z)
+    let c = fp2_square(b)
+    let d = fp2_double(fp2_sub(fp2_square(fp2_add(t.x, b)), fp2_add(a, c)))
+    let e = fp2_add(fp2_double(a), a)
+    let f = fp2_square(e)
+    let x = fp2_sub(f, fp2_double(d))
+    let z = fp2_sub(fp2_square(fp2_add(t.y, t.z)), fp2_add(b, zz))
+    let c8 = fp2_double(fp2_double(fp2_double(c)))
+    let y = fp2_sub(fp2_mul(e, fp2_sub(d, x)), c8)
+    let b4 = fp2_double(fp2_double(b))
+    let l0 = fp2_sub(fp2_square(fp2_add(e, t.x)), fp2_add(fp2_add(a, f), b4));
+    (Point { x, y, z }, Line { l0, l1: fp2_mul(e, zz), l2: fp2_mul(z, zz) })
+}
+
+/// Adds the affine `q` to `t` and gives the line through them. EFD `madd-2007-bl`. The Miller loop
+/// never reaches `t = q` or `t = -q` for a `q` of prime order.
+priv fn line_add(t: Point<Fp2>, qx: Fp2, qy: Fp2) -> (Point<Fp2>, Line) {
+    let z1z1 = fp2_square(t.z)
+    let u2 = fp2_mul(qx, z1z1)
+    let s2 = fp2_mul(fp2_mul(qy, t.z), z1z1)
+    let h = fp2_sub(u2, t.x)
+    let hh = fp2_square(h)
+    let i = fp2_double(fp2_double(hh))
+    let j = fp2_mul(h, i)
+    let r = fp2_double(fp2_sub(s2, t.y))
+    let v = fp2_mul(t.x, i)
+    let x = fp2_sub(fp2_sub(fp2_square(r), j), fp2_double(v))
+    let y = fp2_sub(fp2_mul(fp2_sub(v, x), r), fp2_double(fp2_mul(j, t.y)))
+    let z = fp2_sub(fp2_square(fp2_add(t.z, h)), fp2_add(z1z1, hh))
+    let l0 = fp2_double(fp2_sub(fp2_mul(r, qx), fp2_mul(qy, z)));
+    (Point { x, y, z }, Line { l0, l1: r, l2: z })
+}
+
+/// The Miller loop of `p` and `q`. With either at infinity the result is one, the identity.
+pub fn miller_loop(p: G1, q: G2) -> MlResult {
+    if point_is_infinity(p.p) || point_is_infinity(q.p) { return MlResult { f: FP12_ONE } }
+    let (px, py) = point_to_affine(p.p)
+    let (qx, qy) = point_to_affine(q.p)
+    let minus_2px = fp_neg(fp_double(px))
+    let two_py = fp_double(py)
+    let t = point_from_affine(qx, qy)
+    let f = FP12_ONE
+    let bit: u64 = 63
+    while bit > 0 {
+        bit -= 1
+        let (doubled, l) = line_double(t)
+        t = doubled
+        f = fp12_mul_line(fp12_square(f), l.l0, fp2_scale(l.l1, minus_2px), fp2_scale(l.l2, two_py))
+        if (X_ABS >> bit) & 1 == 1 {
+            let (added, l) = line_add(t, qx, qy)
+            t = added
+            f = fp12_mul_line(f, l.l0, fp2_scale(l.l1, minus_2px), fp2_scale(l.l2, two_py))
+        }
+    }
+    // The loop ran over |x|; x is negative.
+    MlResult { f: fp12_conjugate(f) }
+}
+
+/// The product, which stands for the product of the two pairings.
+pub fn MlResult.mul(a: MlResult, b: MlResult) -> MlResult { MlResult { f: fp12_mul(a.f, b.f) } }
+
+/// Whether `a` and `b` stand for the same pairing value.
+pub fn final_verify(a: MlResult, b: MlResult) -> bool {
+    final_exponentiation(fp12_mul(fp12_conjugate(a.f), b.f)) == FP12_ONE
+}
+
+/// `f^(3 (p^12 - 1) / r)`. The factor 3 is coprime to `r`, so the result is one exactly when the
+/// plain final exponentiation gives one. The hard part is the chain of eprint 2020/875.
+priv fn final_exponentiation(f: Fp12) -> Fp12 {
+    // The easy part, (p^6 - 1)(p^2 + 1), lands in the cyclotomic subgroup.
+    let g = fp12_mul(fp12_conjugate(f), fp12_inverse(f))
+    let m = fp12_mul(g, fp12_frobenius(fp12_frobenius(g)))
+    // The hard part, (x - 1)^2 (x + p)(x^2 + p^2 - 1) + 3.
+    let a = fp12_mul(fp12_pow_x(m), fp12_conjugate(m))
+    let b = fp12_mul(fp12_pow_x(a), fp12_conjugate(a))
+    let c = fp12_mul(fp12_pow_x(b), fp12_frobenius(b))
+    let d = fp12_mul(
+        fp12_mul(fp12_pow_x(fp12_pow_x(c)), fp12_frobenius(fp12_frobenius(c))),
+        fp12_conjugate(c),
+    )
+    fp12_mul(d, fp12_mul(fp12_cyclotomic_square(m), m))
+}

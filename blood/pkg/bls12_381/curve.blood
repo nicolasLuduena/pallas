@@ -1,0 +1,175 @@
+/// Points of `y^2 = x^3 + b`, over either coordinate field.
+namespace pallas.bls12_381
+
+/// What the curve and hashing code needs from `Fp` and `Fp2`.
+priv trait Field {
+    fn zero() -> Self from {}
+    fn one() -> Self from {}
+    fn is_zero(a: Self) -> bool
+    fn add(a: Self, b: Self) -> Self from {}
+    fn sub(a: Self, b: Self) -> Self from {}
+    fn neg(a: Self) -> Self from {}
+    fn mul(a: Self, b: Self) -> Self from {}
+    fn square(a: Self) -> Self from {}
+    fn inverse(a: Self) -> Self from {}
+    fn sqrt(a: Self) -> Option<Self> from {}
+    fn sgn0(a: Self) -> bool
+}
+
+priv impl Field for Fp {
+    fn zero() -> Self { FP_ZERO }
+    fn one() -> Self { FP_ONE }
+    fn is_zero(a: Self) -> bool { fp_is_zero(a) }
+    fn add(a: Self, b: Self) -> Self { fp_add(a, b) }
+    fn sub(a: Self, b: Self) -> Self { fp_sub(a, b) }
+    fn neg(a: Self) -> Self { fp_neg(a) }
+    fn mul(a: Self, b: Self) -> Self { fp_mul(a, b) }
+    fn square(a: Self) -> Self { fp_square(a) }
+    fn inverse(a: Self) -> Self { fp_inverse(a) }
+    fn sqrt(a: Self) -> Option<Self> { fp_sqrt(a) }
+    fn sgn0(a: Self) -> bool { fp_sgn0(a) }
+}
+
+priv impl Field for Fp2 {
+    fn zero() -> Self { FP2_ZERO }
+    fn one() -> Self { FP2_ONE }
+    fn is_zero(a: Self) -> bool { fp2_is_zero(a) }
+    fn add(a: Self, b: Self) -> Self { fp2_add(a, b) }
+    fn sub(a: Self, b: Self) -> Self { fp2_sub(a, b) }
+    fn neg(a: Self) -> Self { fp2_neg(a) }
+    fn mul(a: Self, b: Self) -> Self { fp2_mul(a, b) }
+    fn square(a: Self) -> Self { fp2_square(a) }
+    fn inverse(a: Self) -> Self { fp2_inverse(a) }
+    fn sqrt(a: Self) -> Option<Self> { fp2_sqrt(a) }
+    fn sgn0(a: Self) -> bool { fp2_sgn0(a) }
+}
+
+/// Jacobian coordinates: `(x / z^2, y / z^3)`, and the point at infinity when `z` is zero.
+@derive(Copy)
+priv struct Point<F> {
+    x: F
+    y: F
+    z: F
+}
+
+priv fn point_infinity<F: Field + std.Copy>() -> Point<F> {
+    Point { x: Field.one(), y: Field.one(), z: Field.zero() }
+}
+
+priv fn point_from_affine<F: Field + std.Copy>(x: F, y: F) -> Point<F> { Point { x, y, z: Field.one() } }
+
+@inline
+priv fn point_is_infinity<F: Field + std.Copy>(p: Point<F>) -> bool { p.z.is_zero() }
+
+/// The affine coordinates. The caller has ruled out infinity.
+priv fn point_to_affine<F: Field + std.Copy>(p: Point<F>) -> (F, F) {
+    let zi = p.z.inverse()
+    let zi2 = zi.square();
+    (p.x.mul(zi2), p.y.mul(zi2.mul(zi)))
+}
+
+priv fn point_neg<F: Field + std.Copy>(p: Point<F>) -> Point<F> { Point { x: p.x, y: p.y.neg(), z: p.z } }
+
+/// EFD `dbl-2009-l`. Infinity doubles to infinity, and no point of odd order has `y = 0`; one that
+/// did would double to infinity here too.
+priv fn point_double<F: Field + std.Copy>(p: Point<F>) -> Point<F> {
+    let a = p.x.square()
+    let b = p.y.square()
+    let c = b.square()
+    let d = p.x.add(b).square().sub(a).sub(c)
+    let d = d.add(d)
+    let e = a.add(a).add(a)
+    let x = e.square().sub(d.add(d))
+    let c2 = c.add(c)
+    let c4 = c2.add(c2)
+    let y = e.mul(d.sub(x)).sub(c4.add(c4))
+    let yz = p.y.mul(p.z)
+    Point { x, y, z: yz.add(yz) }
+}
+
+/// EFD `add-2007-bl`, with the cases it cannot handle (infinity, equal and opposite points) split
+/// off, so this is the full group law of the whole curve.
+priv fn point_add<F: Field + std.Copy>(p: Point<F>, q: Point<F>) -> Point<F> {
+    if point_is_infinity(p) { return q }
+    if point_is_infinity(q) { return p }
+    let z1z1 = p.z.square()
+    let z2z2 = q.z.square()
+    let u1 = p.x.mul(z2z2)
+    let u2 = q.x.mul(z1z1)
+    let s1 = p.y.mul(q.z).mul(z2z2)
+    let s2 = q.y.mul(p.z).mul(z1z1)
+    let h = u2.sub(u1)
+    let r = s2.sub(s1)
+    if h.is_zero() {
+        if r.is_zero() { return point_double(p) }
+        return point_infinity()
+    }
+    let r = r.add(r)
+    let h2 = h.add(h)
+    let i = h2.square()
+    let j = h.mul(i)
+    let v = u1.mul(i)
+    let x = r.square().sub(j).sub(v.add(v))
+    let s1j = s1.mul(j)
+    let y = r.mul(v.sub(x)).sub(s1j.add(s1j))
+    let z = p.z.mul(q.z).mul(h2)
+    Point { x, y, z }
+}
+
+priv fn point_eq<F: Field + std.Copy>(p: Point<F>, q: Point<F>) -> bool {
+    if point_is_infinity(p) || point_is_infinity(q) {
+        return point_is_infinity(p) && point_is_infinity(q)
+    }
+    let z1z1 = p.z.square()
+    let z2z2 = q.z.square()
+    if !p.x.mul(z2z2).sub(q.x.mul(z1z1)).is_zero() { return false }
+    p.y.mul(z2z2.mul(q.z)).sub(q.y.mul(z1z1.mul(p.z))).is_zero()
+}
+
+/// `|x|` for the curve parameter `x = -0xd201000000010000`.
+priv const X_ABS: u64 = 0xd201_0000_0001_0000
+
+/// `[x] p`, a multiplication by the (negative) curve parameter.
+priv fn point_mul_x<F: Field + std.Copy>(p: Point<F>) -> Point<F> {
+    let acc = p.clone()
+    let bit: u64 = 63
+    while bit > 0 {
+        bit -= 1
+        acc = point_double(acc)
+        if (X_ABS >> bit) & 1 == 1 { acc = point_add(acc, p) }
+    }
+    point_neg(acc)
+}
+
+/// The sum of `scalars[i] * points[i]` over the shorter of the two lists (Straus, four bits at a
+/// time). Scalars are 256-bit, least significant limb first. One entry is a plain multiplication.
+priv fn point_multi_mul<F: Field + std.Copy>(scalars: [[u64; 4]], points: [Point<F>]) -> Point<F> {
+    let n = std.num.min(scalars.len(), points.len())
+    // Fifteen multiples of each point: tables[15 i + k - 1] = k * points[i].
+    let tables: Vec<Point<F>> = Vec.with_capacity(n * 15)
+    for i in 0..n {
+        let acc = points[i].clone()
+        tables.push(acc.clone())
+        for _ in 1..15 {
+            acc = point_add(acc, points[i])
+            tables.push(acc.clone())
+        }
+    }
+    let acc: Point<F> = point_infinity()
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let shift: u64 = 64
+        while shift > 0 {
+            shift -= 4
+            if !point_is_infinity(acc) {
+                acc = point_double(point_double(point_double(point_double(acc))))
+            }
+            for i in 0..n {
+                let digit = (scalars[i][limb] >> shift) & 15
+                if digit != 0 { acc = point_add(acc, tables[15 * i + digit - 1]) }
+            }
+        }
+    }
+    acc
+}

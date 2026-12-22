@@ -1,0 +1,85 @@
+/// G1: the subgroup of prime order in `y^2 = x^3 + 4` over `Fp`.
+namespace pallas.bls12_381
+
+/// An element of G1. Every way to make one keeps it in the subgroup.
+pub struct G1 {
+    priv p: Point<Fp>
+}
+
+/// The curve's `b`.
+priv const G1_B: Fp = fp_from_u64(4)
+
+/// A cube root of unity: `(x, y) -> (BETA x, y)` multiplies G1 by `-x^2`.
+priv const BETA: Fp = fp_lit(0x0000_0000_0000_0000, 0x5f19_672f_df76_ce51, 0xba69_c607_6a0f_77ea, 0xddb3_a93b_e6f8_9688, 0xde17_d813_620a_0002, 0x2e01_ffff_fffe_fffe)
+
+pub fn G1.zero() -> G1 { G1 { p: point_infinity() } }
+
+pub fn G1.generator() -> G1 {
+    let x = fp_lit(0x17f1_d3a7_3197_d794, 0x2695_638c_4fa9_ac0f, 0xc368_8c4f_9774_b905, 0xa14e_3a3f_171b_ac58, 0x6c55_e83f_f97a_1aef, 0xfb3a_f00a_db22_c6bb)
+    let y = fp_lit(0x08b3_f481_e3aa_a0f1, 0xa09e_30ed_741d_8ae4, 0xfcf5_e095_d5d0_0af6, 0x00db_18cb_2c04_b3ed, 0xd03c_c744_a288_8ae4, 0x0caa_2329_46c5_e7e1)
+    G1 { p: point_from_affine(x, y) }
+}
+
+pub fn G1.is_zero(a: G1) -> bool { point_is_infinity(a.p) }
+
+pub fn G1.add(a: G1, b: G1) -> G1 { G1 { p: point_add(a.p, b.p) } }
+
+pub fn G1.neg(a: G1) -> G1 { G1 { p: point_neg(a.p) } }
+
+impl std.Eq for G1 {
+    fn eq(a: Self, b: Self) -> bool { point_eq(a.p, b.p) }
+}
+
+/// `k * a`, for any integer Plutus accepts as a scalar.
+pub fn G1.scalar_mul(a: G1, k: std.bigint.BigInt) -> G1 fails { Error } {
+    let ks: [[u64; 4]; 1] = [scalar_reduce(k)?]
+    let ps: [Point<Fp>; 1] = [a.p]
+    G1 { p: point_multi_mul(ks, ps) }
+}
+
+/// The sum of `ks[i] * points[i]`. The longer list's extra entries do not count, though an extra
+/// scalar out of bounds still refuses.
+pub fn G1.multi_scalar_mul(ks: [std.bigint.BigInt], points: [G1]) -> G1 fails { Error } {
+    let reduced = scalars_reduce(ks)?
+    let ps: Vec<Point<Fp>> = Vec.with_capacity(points.len())
+    for q in points { ps.push(q.p) }
+    G1 { p: point_multi_mul(reduced, ps) }
+}
+
+/// The 48-byte ZCash form: big-endian `x` with flags in the top three bits.
+pub fn G1.compress(a: G1) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    if a.is_zero() {
+        out[0] = COMPRESSED | INFINITY
+        return out
+    }
+    let (x, y) = point_to_affine(a.p)
+    fp_to_be(x, mut out, 0)
+    out[0] |= COMPRESSED
+    if fp_is_larger_half(y) { out[0] |= LARGER_Y }
+    out
+}
+
+/// Reads the 48-byte form, checking the flags, that `x` is canonical, that the point is on the
+/// curve and that it is in the subgroup.
+pub fn G1.uncompress(bytes: [u8]) -> G1 fails { Error } {
+    let p = g1_decode_on_curve(bytes)?
+    if !g1_in_subgroup(p) { fail .PointNotInGroup }
+    G1 { p }
+}
+
+/// `G1.uncompress` without the subgroup check.
+priv fn g1_decode_on_curve(bytes: [u8]) -> Point<Fp> fails { Error } {
+    if decode_is_infinity(bytes, 48)? { return point_infinity() }
+    let .Some(x) = fp_from_be(bytes, 0, FLAGS_MASK) else { fail .BadEncoding }
+    let .Some(y) = fp_sqrt(fp_add(fp_mul(fp_square(x), x), G1_B)) else { fail .PointNotOnCurve }
+    if fp_is_larger_half(y) != (bytes[0] & LARGER_Y != 0) { y = fp_neg(y) }
+    point_from_affine(x, y)
+}
+
+/// Whether a point of the curve has order `r` (Scott, eprint 2021/1130): on the subgroup, and only
+/// there, `(BETA x, y)` is `[-x^2] p`.
+priv fn g1_in_subgroup(p: Point<Fp>) -> bool {
+    let image = Point { x: fp_mul(p.x, BETA), y: p.y, z: p.z }
+    point_eq(image, point_neg(point_mul_x(point_mul_x(p))))
+}

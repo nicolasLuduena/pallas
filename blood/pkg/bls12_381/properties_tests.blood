@@ -1,0 +1,206 @@
+/// The properties cardano-base (`testlib/Test/Crypto/EllipticCurve.hs`) and Plutus
+/// (`Evaluation/Builtins/BLS12_381.hs`) check of their own bindings. `PORTING.md` maps them.
+namespace pallas.bls12_381
+
+test "G1: an abelian group the integers act on" {
+    let r = big_r()?
+    let one = std.bigint.BigInt.one()
+    let zero = std.bigint.BigInt.zero()
+    for i in 0..3 {
+        let a = random_g1("a", i)?
+        let b = random_g1("b", i)?
+        let c = random_g1("c", i)?
+        let m = random_scalar("m", i)?
+        let n = random_scalar("n", i)?
+        assert a == a && a != b && a != a.neg() && a.neg().neg() == a
+        assert a.add(b) == b.add(a) && a.add(b).add(c) == a.add(b.add(c))
+        assert a.add(G1.zero()) == a && G1.zero().add(a) == a && a.add(a.neg()) == G1.zero()
+        assert g1_in_subgroup(a.p) && g1_in_subgroup(a.neg().p) && g1_in_subgroup(a.add(b).p)
+        assert a.scalar_mul(zero)?.is_zero() && a.scalar_mul(one)? == a && a.scalar_mul(one.neg())? == a.neg()
+        assert a.scalar_mul(r)?.is_zero() && a.scalar_mul(r.add(one))? == a
+        assert a.scalar_mul(m)? == a.scalar_mul(m.add(n.mul(r)))?
+        assert a.scalar_mul(m)?.scalar_mul(n)? == a.scalar_mul(m.mul(n))?
+        assert a.scalar_mul(m)?.scalar_mul(n)? == a.scalar_mul(n)?.scalar_mul(m)?
+        assert a.scalar_mul(m)?.add(a.scalar_mul(n)?) == a.scalar_mul(m.add(n))?
+        assert a.add(b).scalar_mul(m)? == a.scalar_mul(m)?.add(b.scalar_mul(m)?)
+        let sum = G1.zero()
+        for k in 0..40 {
+            let times = std.bigint.BigInt.from_u64(k)
+            assert a.scalar_mul(times)? == sum && a.scalar_mul(times.neg())? == sum.neg()
+            sum = sum.add(a)
+        }
+    }
+    assert G1.zero().is_zero() && !G1.generator().is_zero()
+}
+
+test "G1: multi-scalar multiplication does not depend on the order" {
+    let ks: Vec<std.bigint.BigInt> = []
+    let ps: Vec<G1> = []
+    for i in 0..7 {
+        ks.push(random_scalar("order", i)?)
+        ps.push(random_g1("order", i)?)
+    }
+    let sum = G1.multi_scalar_mul(ks, ps)?
+    ks.reverse()
+    ps.reverse()
+    assert G1.multi_scalar_mul(ks, ps)? == sum
+    ks.reverse()
+    assert G1.multi_scalar_mul(ks, ps)? != sum
+    let no_points: Vec<G1> = []
+    assert G1.multi_scalar_mul(ks, no_points)?.is_zero() && G1.multi_scalar_mul([], ps)?.is_zero()
+}
+
+test "G1: the flag bits of an encoding" {
+    for i in 0..4 {
+        let a = random_g1("flags", i)?
+        let bytes = a.compress()
+        assert bytes[0] & 0xc0 == 0x80 && G1.uncompress(bytes)? == a
+        let flipped = bytes
+        flipped[0] ^= 0x20
+        assert G1.uncompress(flipped)? == a.neg() && a.neg().compress() == flipped
+        let clear = bytes
+        clear[0] &= 0x7f
+        assert (try G1.uncompress(clear)).err() == .Some(Error.BadEncoding)
+        let infinite = bytes
+        infinite[0] |= 0x40
+        assert (try G1.uncompress(infinite)).err() == .Some(Error.BadEncoding)
+    }
+    let zero: [u8; 48] = [0; 48]
+    zero[0] = 0xc0
+    assert G1.zero().compress() == zero && G1.uncompress(zero)?.is_zero()
+}
+
+test "G1: points off the subgroup stay off it, and are refused" {
+    let p = random_curve_g1("taint", 0)
+    let taint = naive_mul(p, big_r()?)
+    assert !point_is_infinity(taint)
+    for i in 0..4 {
+        // G1's own constructor is how a point off the subgroup gets to be compressed at all.
+        let off = G1 { p: point_add(random_g1("taint", i)?.p, taint) }
+        assert on_curve(off.p, G1_B) && !g1_in_subgroup(off.p)
+        assert !g1_in_subgroup(point_add(off.p, random_g1("more", i)?.p))
+        assert point_eq(g1_decode_on_curve(off.compress())?, off.p)
+        assert (try G1.uncompress(off.compress())).err() == .Some(Error.PointNotInGroup)
+    }
+}
+
+test "G1: hashes land in the subgroup and differ with the message and the tag" {
+    let seen: Vec<[u8; 48]> = []
+    for n in 0..12 {
+        let text = random_bytes("hash", n)
+        let a = G1.hash_to_group(text[..n], [])?
+        let b = G1.hash_to_group([], text[..n + 1])?
+        assert on_curve(a.p, G1_B) && g1_in_subgroup(a.p) && g1_in_subgroup(b.p)
+        for old in seen { assert old != a.compress() && old != b.compress() }
+        assert a != b
+        seen.push(a.compress())
+        seen.push(b.compress())
+    }
+}
+
+test "G2: an abelian group the integers act on" {
+    let r = big_r()?
+    let one = std.bigint.BigInt.one()
+    let zero = std.bigint.BigInt.zero()
+    for i in 0..3 {
+        let a = random_g2("a", i)?
+        let b = random_g2("b", i)?
+        let c = random_g2("c", i)?
+        let m = random_scalar("m", i)?
+        let n = random_scalar("n", i)?
+        assert a == a && a != b && a != a.neg() && a.neg().neg() == a
+        assert a.add(b) == b.add(a) && a.add(b).add(c) == a.add(b.add(c))
+        assert a.add(G2.zero()) == a && G2.zero().add(a) == a && a.add(a.neg()) == G2.zero()
+        assert g2_in_subgroup(a.p) && g2_in_subgroup(a.neg().p) && g2_in_subgroup(a.add(b).p)
+        assert a.scalar_mul(zero)?.is_zero() && a.scalar_mul(one)? == a && a.scalar_mul(one.neg())? == a.neg()
+        assert a.scalar_mul(r)?.is_zero() && a.scalar_mul(r.add(one))? == a
+        assert a.scalar_mul(m)? == a.scalar_mul(m.add(n.mul(r)))?
+        assert a.scalar_mul(m)?.scalar_mul(n)? == a.scalar_mul(m.mul(n))?
+        assert a.scalar_mul(m)?.scalar_mul(n)? == a.scalar_mul(n)?.scalar_mul(m)?
+        assert a.scalar_mul(m)?.add(a.scalar_mul(n)?) == a.scalar_mul(m.add(n))?
+        assert a.add(b).scalar_mul(m)? == a.scalar_mul(m)?.add(b.scalar_mul(m)?)
+        let sum = G2.zero()
+        for k in 0..40 {
+            let times = std.bigint.BigInt.from_u64(k)
+            assert a.scalar_mul(times)? == sum && a.scalar_mul(times.neg())? == sum.neg()
+            sum = sum.add(a)
+        }
+    }
+    assert G2.zero().is_zero() && !G2.generator().is_zero()
+}
+
+test "G2: multi-scalar multiplication does not depend on the order" {
+    let ks: Vec<std.bigint.BigInt> = []
+    let ps: Vec<G2> = []
+    for i in 0..7 {
+        ks.push(random_scalar("order", i)?)
+        ps.push(random_g2("order", i)?)
+    }
+    let sum = G2.multi_scalar_mul(ks, ps)?
+    ks.reverse()
+    ps.reverse()
+    assert G2.multi_scalar_mul(ks, ps)? == sum
+    ks.reverse()
+    assert G2.multi_scalar_mul(ks, ps)? != sum
+    let no_points: Vec<G2> = []
+    assert G2.multi_scalar_mul(ks, no_points)?.is_zero() && G2.multi_scalar_mul([], ps)?.is_zero()
+}
+
+test "G2: the flag bits of an encoding" {
+    for i in 0..4 {
+        let a = random_g2("flags", i)?
+        let bytes = a.compress()
+        assert bytes[0] & 0xc0 == 0x80 && G2.uncompress(bytes)? == a
+        let flipped = bytes
+        flipped[0] ^= 0x20
+        assert G2.uncompress(flipped)? == a.neg() && a.neg().compress() == flipped
+        let clear = bytes
+        clear[0] &= 0x7f
+        assert (try G2.uncompress(clear)).err() == .Some(Error.BadEncoding)
+        let infinite = bytes
+        infinite[0] |= 0x40
+        assert (try G2.uncompress(infinite)).err() == .Some(Error.BadEncoding)
+    }
+    let zero: [u8; 96] = [0; 96]
+    zero[0] = 0xc0
+    assert G2.zero().compress() == zero && G2.uncompress(zero)?.is_zero()
+}
+
+test "G2: points off the subgroup stay off it, and are refused" {
+    let p = random_curve_g2("taint", 0)
+    let taint = naive_mul(p, big_r()?)
+    assert !point_is_infinity(taint)
+    for i in 0..4 {
+        // G2's own constructor is how a point off the subgroup gets to be compressed at all.
+        let off = G2 { p: point_add(random_g2("taint", i)?.p, taint) }
+        assert on_curve(off.p, G2_B) && !g2_in_subgroup(off.p)
+        assert !g2_in_subgroup(point_add(off.p, random_g2("more", i)?.p))
+        assert point_eq(g2_decode_on_curve(off.compress())?, off.p)
+        assert (try G2.uncompress(off.compress())).err() == .Some(Error.PointNotInGroup)
+    }
+}
+
+test "G2: hashes land in the subgroup and differ with the message and the tag" {
+    let seen: Vec<[u8; 96]> = []
+    for n in 0..12 {
+        let text = random_bytes("hash", n)
+        let a = G2.hash_to_group(text[..n], [])?
+        let b = G2.hash_to_group([], text[..n + 1])?
+        assert on_curve(a.p, G2_B) && g2_in_subgroup(a.p) && g2_in_subgroup(b.p)
+        for old in seen { assert old != a.compress() && old != b.compress() }
+        assert a != b
+        seen.push(a.compress())
+        seen.push(b.compress())
+    }
+}
+
+test "Miller loop results: a commutative product that verifies against itself" {
+    let one = miller_loop(G1.zero(), G2.zero())
+    let ms: Vec<MlResult> = []
+    for i in 0..3 { ms.push(miller_loop(random_g1("ml", i)?, random_g2("ml", i)?)) }
+    assert ms[0].mul(ms[1]).f == ms[1].mul(ms[0]).f
+    assert ms[0].mul(ms[1]).mul(ms[2]).f == ms[0].mul(ms[1].mul(ms[2])).f
+    assert ms[0].mul(one).f == ms[0].f
+    assert final_verify(ms[0], ms[0]) && final_verify(ms[0].mul(ms[1]), ms[1].mul(ms[0]))
+    assert !final_verify(ms[0], ms[1]) && !final_verify(ms[1], ms[0]) && !final_verify(ms[0].mul(ms[1]), ms[0])
+}

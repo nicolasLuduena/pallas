@@ -1,0 +1,4 @@
+Package {
+    name: "pallas_bls12_381"
+    version: "0.1.0"
+}

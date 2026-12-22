@@ -1,0 +1,293 @@
+/// The base field of BLS12-381, integers modulo the 381-bit prime `p`, in Montgomery form.
+///
+/// A value `a` is stored as `a * 2^384 mod p`, always fully reduced, least significant limb first.
+/// Full reduction makes the limbs unique, so derived equality is field equality.
+///
+/// Nothing in this package runs in constant time: exponentiation, inversion, point arithmetic and
+/// decoding branch on their operands. It is built to verify public data. Never feed it a secret.
+namespace pallas.bls12_381
+
+@derive(Copy, Eq)
+priv struct Fp {
+    l0: u64
+    l1: u64
+    l2: u64
+    l3: u64
+    l4: u64
+    l5: u64
+}
+
+/// The modulus.
+priv const P: Fp = Fp {
+    l0: 0xb9fe_ffff_ffff_aaab
+    l1: 0x1eab_fffe_b153_ffff
+    l2: 0x6730_d2a0_f6b0_f624
+    l3: 0x6477_4b84_f385_12bf
+    l4: 0x4b1b_a7b6_434b_acd7
+    l5: 0x1a01_11ea_397f_e69a
+}
+
+/// `-p^-1 mod 2^64`.
+priv const P_INV: u64 = 0x89f3_fffc_fffc_fffd
+
+/// `2^768 mod p`, which takes a plain residue into Montgomery form.
+priv const R2: Fp = Fp {
+    l0: 0xf4df_1f34_1c34_1746
+    l1: 0x0a76_e6a6_09d1_04f1
+    l2: 0x8de5_476c_4c95_b6d5
+    l3: 0x67eb_88a9_939d_83c0
+    l4: 0x9a79_3e85_b519_952d
+    l5: 0x1198_8fe5_92ca_e3aa
+}
+
+priv const FP_ZERO: Fp = Fp { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 }
+priv const FP_ONE: Fp = fp_from_u64(1)
+
+/// `1 / 2`.
+priv const FP_HALF: Fp = fp_lit(0x0d00_88f5_1cbf_f34d, 0x258d_d3db_21a5_d66b, 0xb23b_a5c2_79c2_895f, 0xb398_6950_7b58_7b12, 0x0f55_ffff_58a9_ffff, 0xdcff_7fff_ffff_d556)
+
+/// Exponents, least significant limb first: `p - 2` inverts, `(p - 3) / 4` gives square roots.
+priv const P_MINUS_2: [u64; 6] = [
+    0xb9fe_ffff_ffff_aaa9, 0x1eab_fffe_b153_ffff, 0x6730_d2a0_f6b0_f624
+    0x6477_4b84_f385_12bf, 0x4b1b_a7b6_434b_acd7, 0x1a01_11ea_397f_e69a
+]
+priv const P_MINUS_3_OVER_4: [u64; 6] = [
+    0xee7f_bfff_ffff_eaaa, 0x07aa_ffff_ac54_ffff, 0xd9cc_34a8_3dac_3d89
+    0xd91d_d2e1_3ce1_44af, 0x92c6_e9ed_90d2_eb35, 0x0680_447a_8e5f_f9a6
+]
+
+/// Seven limbs: the running total of a Montgomery multiplication.
+@derive(Copy)
+priv struct Row {
+    t0: u64
+    t1: u64
+    t2: u64
+    t3: u64
+    t4: u64
+    t5: u64
+    t6: u64
+}
+
+/// `a * b + acc + carry` as `(low, high)`. It cannot exceed `2^128 - 1`.
+@inline(always)
+@overflow(wrap)
+priv fn mac(a: u64, b: u64, acc: u64, carry: u64) -> (u64, u64) {
+    let lo = a.wrapping_mul(b)
+    let hi = a.mul_hi(b)
+    let (s, c0) = std.u64.carrying_add(lo, acc, false)
+    let (h, _) = std.u64.carrying_add(hi, 0, c0)
+    let (r, c1) = std.u64.carrying_add(s, carry, false)
+    let (k, _) = std.u64.carrying_add(h, 0, c1);
+    (r, k)
+}
+
+/// `t + a * b`. The caller keeps the total under `2^448`.
+@inline(always)
+@overflow(wrap)
+priv fn row_mul_add(t: Row, a: u64, b: Fp) -> Row {
+    let (t0, c0) = mac(a, b.l0, t.t0, 0)
+    let (t1, c1) = mac(a, b.l1, t.t1, c0)
+    let (t2, c2) = mac(a, b.l2, t.t2, c1)
+    let (t3, c3) = mac(a, b.l3, t.t3, c2)
+    let (t4, c4) = mac(a, b.l4, t.t4, c3)
+    let (t5, c5) = mac(a, b.l5, t.t5, c4)
+    Row { t0, t1, t2, t3, t4, t5, t6: t.t6 + c5 }
+}
+
+/// `(t + m * p) / 2^64`, with `m` chosen so the division is exact.
+@inline(always)
+@overflow(wrap)
+priv fn row_reduce(t: Row) -> Row {
+    let m = t.t0.wrapping_mul(P_INV)
+    let (_, c0) = mac(m, P.l0, t.t0, 0)
+    let (t0, c1) = mac(m, P.l1, t.t1, c0)
+    let (t1, c2) = mac(m, P.l2, t.t2, c1)
+    let (t2, c3) = mac(m, P.l3, t.t3, c2)
+    let (t3, c4) = mac(m, P.l4, t.t4, c3)
+    let (t4, c5) = mac(m, P.l5, t.t5, c4)
+    let (t5, c6) = std.u64.carrying_add(t.t6, c5, false)
+    let (t6, _) = std.u64.carrying_add(0, 0, c6)
+    Row { t0, t1, t2, t3, t4, t5, t6 }
+}
+
+/// `x - p` when `x >= p`, else `x`, for `x < 2p`.
+@inline(always)
+priv fn fp_reduce_once(x: Fp) -> Fp {
+    let (d0, b0) = std.u64.borrowing_sub(x.l0, P.l0, false)
+    let (d1, b1) = std.u64.borrowing_sub(x.l1, P.l1, b0)
+    let (d2, b2) = std.u64.borrowing_sub(x.l2, P.l2, b1)
+    let (d3, b3) = std.u64.borrowing_sub(x.l3, P.l3, b2)
+    let (d4, b4) = std.u64.borrowing_sub(x.l4, P.l4, b3)
+    let (d5, b5) = std.u64.borrowing_sub(x.l5, P.l5, b4)
+    if b5 { x } else { Fp { l0: d0, l1: d1, l2: d2, l3: d3, l4: d4, l5: d5 } }
+}
+
+@inline(always)
+priv fn row_finish(t: Row) -> Fp {
+    fp_reduce_once(Fp { l0: t.t0, l1: t.t1, l2: t.t2, l3: t.t3, l4: t.t4, l5: t.t5 })
+}
+
+priv const ROW_ZERO: Row = Row { t0: 0, t1: 0, t2: 0, t3: 0, t4: 0, t5: 0, t6: 0 }
+
+/// `a * b`. Either operand may be unreduced as long as `a * b < p * 2^384`.
+priv fn fp_mul(a: Fp, b: Fp) -> Fp {
+    let t = row_reduce(row_mul_add(ROW_ZERO, a.l0, b))
+    let t = row_reduce(row_mul_add(t, a.l1, b))
+    let t = row_reduce(row_mul_add(t, a.l2, b))
+    let t = row_reduce(row_mul_add(t, a.l3, b))
+    let t = row_reduce(row_mul_add(t, a.l4, b))
+    let t = row_reduce(row_mul_add(t, a.l5, b))
+    row_finish(t)
+}
+
+/// `a * b + c * d` with a single reduction, under the bound `a * b + c * d < p * 2^384`.
+priv fn fp_mul2(a: Fp, b: Fp, c: Fp, d: Fp) -> Fp {
+    let t = row_reduce(row_mul_add(row_mul_add(ROW_ZERO, a.l0, b), c.l0, d))
+    let t = row_reduce(row_mul_add(row_mul_add(t, a.l1, b), c.l1, d))
+    let t = row_reduce(row_mul_add(row_mul_add(t, a.l2, b), c.l2, d))
+    let t = row_reduce(row_mul_add(row_mul_add(t, a.l3, b), c.l3, d))
+    let t = row_reduce(row_mul_add(row_mul_add(t, a.l4, b), c.l4, d))
+    let t = row_reduce(row_mul_add(row_mul_add(t, a.l5, b), c.l5, d))
+    row_finish(t)
+}
+
+/// `n` in Montgomery form.
+priv fn fp_from_u64(n: u64) -> Fp {
+    fp_mul(Fp { l0: n, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 }, R2)
+}
+
+/// The number whose hexadecimal digits are the arguments read left to right, taken modulo `p`.
+priv fn fp_lit(h5: u64, h4: u64, h3: u64, h2: u64, h1: u64, h0: u64) -> Fp {
+    fp_mul(Fp { l0: h0, l1: h1, l2: h2, l3: h3, l4: h4, l5: h5 }, R2)
+}
+
+/// Out of Montgomery form: the residue itself.
+priv fn fp_to_plain(a: Fp) -> Fp {
+    fp_mul(a, Fp { l0: 1, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 })
+}
+
+/// `a + b`. Two reduced values stay under `2^382`, so nothing carries out.
+@inline
+priv fn fp_add(a: Fp, b: Fp) -> Fp {
+    let (l0, c0) = std.u64.carrying_add(a.l0, b.l0, false)
+    let (l1, c1) = std.u64.carrying_add(a.l1, b.l1, c0)
+    let (l2, c2) = std.u64.carrying_add(a.l2, b.l2, c1)
+    let (l3, c3) = std.u64.carrying_add(a.l3, b.l3, c2)
+    let (l4, c4) = std.u64.carrying_add(a.l4, b.l4, c3)
+    let (l5, _) = std.u64.carrying_add(a.l5, b.l5, c4)
+    fp_reduce_once(Fp { l0, l1, l2, l3, l4, l5 })
+}
+
+@inline
+priv fn fp_sub(a: Fp, b: Fp) -> Fp {
+    let (d0, b0) = std.u64.borrowing_sub(a.l0, b.l0, false)
+    let (d1, b1) = std.u64.borrowing_sub(a.l1, b.l1, b0)
+    let (d2, b2) = std.u64.borrowing_sub(a.l2, b.l2, b1)
+    let (d3, b3) = std.u64.borrowing_sub(a.l3, b.l3, b2)
+    let (d4, b4) = std.u64.borrowing_sub(a.l4, b.l4, b3)
+    let (d5, b5) = std.u64.borrowing_sub(a.l5, b.l5, b4)
+    let m: u64 = if b5 { std.u64.MAX } else { 0 }
+    let (l0, c0) = std.u64.carrying_add(d0, P.l0 & m, false)
+    let (l1, c1) = std.u64.carrying_add(d1, P.l1 & m, c0)
+    let (l2, c2) = std.u64.carrying_add(d2, P.l2 & m, c1)
+    let (l3, c3) = std.u64.carrying_add(d3, P.l3 & m, c2)
+    let (l4, c4) = std.u64.carrying_add(d4, P.l4 & m, c3)
+    let (l5, _) = std.u64.carrying_add(d5, P.l5 & m, c4)
+    Fp { l0, l1, l2, l3, l4, l5 }
+}
+
+@inline
+priv fn fp_neg(a: Fp) -> Fp { fp_sub(FP_ZERO, a) }
+
+@inline
+priv fn fp_double(a: Fp) -> Fp { fp_add(a, a) }
+
+@inline
+priv fn fp_square(a: Fp) -> Fp { fp_mul(a, a) }
+
+@inline
+priv fn fp_is_zero(a: Fp) -> bool {
+    (a.l0 | a.l1 | a.l2 | a.l3 | a.l4 | a.l5) == 0
+}
+
+/// `a^e`, four bits at a time. The memory access pattern depends on `e`, which is always public.
+priv fn fp_pow(a: Fp, e: [u64; 6]) -> Fp {
+    let table: [Fp; 16] = [FP_ONE; 16]
+    for i in 1..16 { table[i] = fp_mul(table[i - 1], a) }
+    let acc = FP_ONE
+    let limb: u64 = 6
+    while limb > 0 {
+        limb -= 1
+        let shift: u64 = 64
+        while shift > 0 {
+            shift -= 4
+            acc = fp_square(fp_square(fp_square(fp_square(acc))))
+            acc = fp_mul(acc, table[(e[limb] >> shift) & 15])
+        }
+    }
+    acc
+}
+
+/// `1 / a`, or zero for zero.
+priv fn fp_inverse(a: Fp) -> Fp { fp_pow(a, P_MINUS_2) }
+
+/// A square root of `a`, if it has one. `p = 3 mod 4`, so `a^((p + 1) / 4)` is the candidate.
+priv fn fp_sqrt(a: Fp) -> Option<Fp> {
+    let root = fp_mul(fp_pow(a, P_MINUS_3_OVER_4), a)
+    if fp_square(root) == a { .Some(root) } else { .None }
+}
+
+/// RFC 9380's `sgn0`: the parity of the residue.
+priv fn fp_sgn0(a: Fp) -> bool { fp_to_plain(a).l0 & 1 == 1 }
+
+/// Whether the residue is above `(p - 1) / 2`, that is, larger than its negation.
+priv fn fp_is_larger_half(a: Fp) -> bool {
+    // 2a wraps past p exactly when a > (p - 1) / 2, and p is odd, so wrapping flips the parity.
+    fp_sgn0(fp_double(a))
+}
+
+/// Forty-eight big-endian bytes from `at`, with `top` masking the leading limb. `.None` when the
+/// number is `p` or more. The caller has checked the length.
+priv fn fp_from_be(bytes: [u8], at: u64, top: u64) -> Option<Fp> {
+    let x = fp_load_be(bytes, at)
+    x.l5 &= top
+    if fp_reduce_once(x) != x { return .None }
+    .Some(fp_mul(x, R2))
+}
+
+/// Forty-eight big-endian bytes from `at` as raw limbs.
+priv fn fp_load_be(bytes: [u8], at: u64) -> Fp {
+    Fp {
+        l0: std.bytes.load_u64_be(bytes, at + 40)
+        l1: std.bytes.load_u64_be(bytes, at + 32)
+        l2: std.bytes.load_u64_be(bytes, at + 24)
+        l3: std.bytes.load_u64_be(bytes, at + 16)
+        l4: std.bytes.load_u64_be(bytes, at + 8)
+        l5: std.bytes.load_u64_be(bytes, at)
+    }
+}
+
+/// Writes the residue as forty-eight big-endian bytes from `at`.
+priv fn fp_to_be(a: Fp, mut out: [u8], at: u64) {
+    let x = fp_to_plain(a)
+    std.bytes.store_u64_be_slice(mut out, at, x.l5)
+    std.bytes.store_u64_be_slice(mut out, at + 8, x.l4)
+    std.bytes.store_u64_be_slice(mut out, at + 16, x.l3)
+    std.bytes.store_u64_be_slice(mut out, at + 24, x.l2)
+    std.bytes.store_u64_be_slice(mut out, at + 32, x.l1)
+    std.bytes.store_u64_be_slice(mut out, at + 40, x.l0)
+}
+
+/// Sixty-four big-endian bytes from `at`, reduced modulo `p`: RFC 9380's `OS2IP(tv) mod p`.
+priv fn fp_from_be_wide(bytes: [u8], at: u64) -> Fp {
+    let high = Fp {
+        l0: std.bytes.load_u64_be(bytes, at + 8)
+        l1: std.bytes.load_u64_be(bytes, at)
+        l2: 0
+        l3: 0
+        l4: 0
+        l5: 0
+    }
+    // The low half may exceed p, which fp_mul allows against a reduced factor.
+    fp_add(fp_mul(fp_mul(high, R2), R2), fp_mul(fp_load_be(bytes, at + 16), R2))
+}

@@ -1,0 +1,153 @@
+namespace pallas.bls12_381
+
+test "curve: generators are the CIP's and have order r" {
+    let r = big_r()?
+    let g = G1.generator()
+    let h = G2.generator()
+    assert std.enc.hex_str(g.compress()) == "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+    assert std.enc.hex_str(h.compress()) == "93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
+    assert on_curve(g.p, G1_B) && on_curve(h.p, G2_B)
+    assert point_is_infinity(naive_mul(g.p, r)) && point_is_infinity(naive_mul(h.p, r))
+    assert G1.uncompress(g.compress())? == g && G2.uncompress(h.compress())? == h
+}
+
+/// The Jacobian formulas against the affine textbook ones, over random points of the whole curve.
+priv fn check_group_law<F: Field + std.Copy>(p: Point<F>, q: Point<F>, s: Point<F>, b: F) {
+    let o: Point<F> = point_infinity()
+    // The same point as p with a z that is not one.
+    let scaled = point_add(point_add(p, q), point_neg(q))
+    assert point_eq(scaled, p) && !scaled.z.sub(p.z).is_zero()
+    let pairs: [(Point<F>, Point<F>); 9] = [
+        (p, q), (q, p), (p, p), (scaled, p), (p, point_neg(p)), (scaled, point_neg(p)), (p, o), (o, q), (o, o)
+    ]
+    for pair in pairs {
+        let sum = point_add(pair.0, pair.1)
+        assert on_curve(sum, b)
+        assert point_eq(sum, naive_add(pair.0, pair.1))
+    }
+    assert point_eq(point_double(scaled), naive_add(p, p))
+    assert point_is_infinity(point_double(o))
+    assert point_eq(point_add(point_add(p, q), s), point_add(p, point_add(q, s)))
+    // Equality tells apart what differs in x, in y only, and by infinity.
+    assert !point_eq(p, q) && !point_eq(p, point_neg(p)) && !point_eq(p, o) && !point_eq(o, p) && point_eq(o, o)
+}
+
+test "curve: the group law of G1's curve, against the textbook" {
+    for i in 0..4 {
+        check_group_law(random_curve_g1("p", i), random_curve_g1("q", i), random_curve_g1("s", i), G1_B)
+    }
+}
+
+test "curve: the group law of G2's curve, against the textbook" {
+    for i in 0..4 {
+        check_group_law(random_curve_g2("p", i), random_curve_g2("q", i), random_curve_g2("s", i), G2_B)
+    }
+}
+
+test "curve: G1's endomorphism check agrees with multiplying by r" {
+    let r = big_r()?
+    let cofactor = std.bigint.BigInt.parse_radix("396c8c005555e1568c00aaab0000aaab", 16)?
+    for i in 0..12 {
+        let p = random_curve_g1("subgroup", i)
+        let member = naive_mul(p, cofactor)
+        let torsion = naive_mul(p, r)
+        for q in [p, member, torsion, point_add(member, torsion), point_infinity()] {
+            assert g1_in_subgroup(q) == point_is_infinity(naive_mul(q, r))
+        }
+        assert g1_in_subgroup(member) && !g1_in_subgroup(p) && !g1_in_subgroup(torsion)
+    }
+    // (0, 2) has order 3.
+    let small = point_from_affine(FP_ZERO, fp_from_u64(2))
+    assert on_curve(small, G1_B) && point_eq(point_double(small), point_neg(small))
+    assert !g1_in_subgroup(small)
+}
+
+test "curve: G2's endomorphism check agrees with multiplying by r" {
+    let r = big_r()?
+    let cofactor = std.bigint.BigInt.parse_radix("5d543a95414e7f1091d50792876a202cd91de4547085abaa68a205b2e5a7ddfa628f1cb4d9e82ef21537e293a6691ae1616ec6e786f0c70cf1c38e31c7238e5", 16)?
+    for i in 0..6 {
+        let p = random_curve_g2("subgroup", i)
+        let member = naive_mul(p, cofactor)
+        let torsion = naive_mul(p, r)
+        for q in [p, member, torsion, point_add(member, torsion), point_infinity()] {
+            assert g2_in_subgroup(q) == point_is_infinity(naive_mul(q, r))
+        }
+        assert g2_in_subgroup(member) && !g2_in_subgroup(p) && !g2_in_subgroup(torsion)
+        assert on_curve(g2_psi(p), G2_B)
+    }
+}
+
+test "curve: scalar multiplication agrees with one bit at a time" {
+    let r = big_r()?
+    let one = std.bigint.BigInt.one()
+    let ks: Vec<std.bigint.BigInt> = [r.clone(), r.sub(one), r.add(one), r.neg(), one.shl(256), one.shl(4095).neg()]
+    for i in 0..40 { ks.push(std.bigint.BigInt.from_u64(i).sub(std.bigint.BigInt.from_u64(20))) }
+    for i in 0..10 { ks.push(random_scalar("k", i)?) }
+    let p = random_g1("p", 0)?
+    let q = random_g2("q", 0)?
+    for k in ks {
+        // A negative k multiplies the opposite point.
+        let positive = k.abs()
+        let p1 = if k.is_neg() { p.neg() } else { p.clone() }
+        let q1 = if k.is_neg() { q.neg() } else { q.clone() }
+        assert p.scalar_mul(k)? == G1 { p: naive_mul(p1.p, positive) }
+        assert q.scalar_mul(k)? == G2 { p: naive_mul(q1.p, positive) }
+    }
+}
+
+test "curve: a multi-scalar multiplication in G1 is the sum of its products" {
+    for n in 0..9 {
+        let ks: Vec<std.bigint.BigInt> = []
+        let ps: Vec<G1> = []
+        let sum = G1.zero()
+        for i in 0..n {
+            ks.push(random_scalar("msm $n", i)?)
+            // Each point twice, so that equal ones meet.
+            ps.push(random_g1("msm $n", i / 2)?)
+            sum = sum.add(ps[i].scalar_mul(ks[i])?)
+        }
+        assert G1.multi_scalar_mul(ks, ps)? == sum
+        // Extra scalars or points past the shorter list do not count.
+        ks.push(random_scalar("extra", n)?)
+        assert G1.multi_scalar_mul(ks, ps)? == sum
+        if n > 0 {
+            ks.truncate(n - 1)
+            let last = ps[n - 1].scalar_mul(random_scalar("msm $n", n - 1)?)?
+            assert G1.multi_scalar_mul(ks, ps)?.add(last) == sum
+        }
+    }
+}
+
+test "curve: a multi-scalar multiplication in G2 is the sum of its products" {
+    for n in 0..9 {
+        let ks: Vec<std.bigint.BigInt> = []
+        let ps: Vec<G2> = []
+        let sum = G2.zero()
+        for i in 0..n {
+            ks.push(random_scalar("msm $n", i)?)
+            // Each point twice, so that equal ones meet.
+            ps.push(random_g2("msm $n", i / 2)?)
+            sum = sum.add(ps[i].scalar_mul(ks[i])?)
+        }
+        assert G2.multi_scalar_mul(ks, ps)? == sum
+        // Extra scalars or points past the shorter list do not count.
+        ks.push(random_scalar("extra", n)?)
+        assert G2.multi_scalar_mul(ks, ps)? == sum
+        if n > 0 {
+            ks.truncate(n - 1)
+            let last = ps[n - 1].scalar_mul(random_scalar("msm $n", n - 1)?)?
+            assert G2.multi_scalar_mul(ks, ps)?.add(last) == sum
+        }
+    }
+}
+
+test "curve: cofactor clearing is multiplication by RFC 9380's h_eff" {
+    let h1 = std.bigint.BigInt.parse_radix("d201000000010001", 16)?
+    let h2 = std.bigint.BigInt.parse_radix("bc69f08f2ee75b3584c6a0ea91b352888e2a8e9145ad7689986ff031508ffe1329c2f178731db956d82bf015d1212b02ec0ec69d7477c1ae954cbc06689f6a359894c0adebbf6b4e8020005aaa95551", 16)?
+    for i in 0..4 {
+        let p = random_curve_g1("clear", i)
+        assert point_eq(point_add(p, point_neg(point_mul_x(p))), naive_mul(p, h1))
+        let q = random_curve_g2("clear", i)
+        assert point_eq(g2_clear_cofactor(q), naive_mul(q, h2))
+    }
+}

@@ -1,0 +1,413 @@
+/// Published vectors, and the differential ones blst answered (`blood/oracle/bls12_381`).
+namespace pallas.bls12_381
+
+/// What `uncompress` says, in the words of the vector files.
+priv fn g1_verdict(bytes: [u8]) -> str {
+    let p = G1.uncompress(bytes) catch { e => return error_name(e) }
+    if p.is_zero() { "infinity" } else { g1_affine_hex(p.p) }
+}
+
+priv fn g2_verdict(bytes: [u8]) -> str {
+    let p = G2.uncompress(bytes) catch { e => return error_name(e) }
+    if p.is_zero() { "infinity" } else { g2_affine_hex(p.p) }
+}
+
+/// Every other G1 encoding, from the `part`-th: how many were checked and how many are accepted.
+priv fn check_g1_encodings(part: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, Malformed, Error } {
+    let checked: u64 = 0
+    let accepted: u64 = 0
+    let lines = read_vectors("uncompress_g1.txt")?
+    for i in 0..lines.len() {
+        if i % 2 != part { continue }
+        checked += 1
+        let f = lines[i].split(" ")
+        let bytes = unhex(f[1])?
+        let got = g1_verdict(bytes)
+        if got != f[2] { dbg(lines[i].clone()) }
+        assert got == f[2]
+        // An encoding is accepted only if it is the one compress writes.
+        if f[2] == "infinity" || f[2].len() == 192 {
+            accepted += 1
+            assert std.enc.hex_str(G1.uncompress(bytes)?.compress()) == f[1]
+        }
+    };
+    (checked, accepted)
+}
+
+test "blst: every G1 encoding gets blst's verdict, even lines" {
+    provide { std.sys.Host } { assert check_g1_encodings(0)? == (1224, 102) }
+}
+
+test "blst: every G1 encoding gets blst's verdict, odd lines" {
+    provide { std.sys.Host } { assert check_g1_encodings(1)? == (1224, 102) }
+}
+
+/// Every fourth G2 encoding, from the `part`-th: how many were checked and how many are accepted.
+priv fn check_g2_encodings(part: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, Malformed, Error } {
+    let checked: u64 = 0
+    let accepted: u64 = 0
+    let lines = read_vectors("uncompress_g2.txt")?
+    for i in 0..lines.len() {
+        if i % 4 != part { continue }
+        checked += 1
+        let f = lines[i].split(" ")
+        let bytes = unhex(f[1])?
+        let got = g2_verdict(bytes)
+        if got != f[2] { dbg(lines[i].clone()) }
+        assert got == f[2]
+        if f[2] == "infinity" || f[2].len() == 384 {
+            accepted += 1
+            assert std.enc.hex_str(G2.uncompress(bytes)?.compress()) == f[1]
+        }
+    };
+    (checked, accepted)
+}
+
+test "blst: every G2 encoding gets blst's verdict, first of each four" {
+    provide { std.sys.Host } { assert check_g2_encodings(0)? == (1209, 52) }
+}
+
+test "blst: every G2 encoding gets blst's verdict, second of each four" {
+    provide { std.sys.Host } { assert check_g2_encodings(1)? == (1209, 50) }
+}
+
+test "blst: every G2 encoding gets blst's verdict, third of each four" {
+    provide { std.sys.Host } { assert check_g2_encodings(2)? == (1209, 50) }
+}
+
+test "blst: every G2 encoding gets blst's verdict, last of each four" {
+    provide { std.sys.Host } { assert check_g2_encodings(3)? == (1209, 52) }
+}
+
+/// Replays every `parts`-th line for `op`, from the `part`-th. Split so that no test runs long in an
+/// unoptimized build. Answers how many lines it checked.
+priv fn check_g1_operations(op: str, part: u64, parts: u64) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Malformed, Error }
+{
+    let seen: u64 = 0
+    let checked: u64 = 0
+    for line in read_vectors("ops_g1.txt")? {
+        let f = line.split(" ")
+        if f[0] != op { continue }
+        seen += 1
+        if seen % parts != part { continue }
+        checked += 1
+        let got = match f[0] {
+            "add" => G1.uncompress(unhex(f[1])?)?.add(G1.uncompress(unhex(f[2])?)?)
+            "neg" => G1.uncompress(unhex(f[1])?)?.neg()
+            "mul" => G1.uncompress(unhex(f[2])?)?.scalar_mul(big(f[1])?)?
+            "hash" => G1.hash_to_group(unhex(f[1])?, unhex(f[2])?)?
+            "msm" => {
+                let ks: Vec<std.bigint.BigInt> = []
+                let ps: Vec<G1> = []
+                if f[1] != "-" { for k in f[1].split(",") { ks.push(big(k)?) } }
+                if f[2] != "-" { for p in f[2].split(",") { ps.push(G1.uncompress(unhex(p)?)?) } }
+                G1.multi_scalar_mul(ks, ps)?
+            }
+            _ => { assert false; G1.zero() }
+        }
+        assert std.enc.hex_str(got.compress()) == f[f.len() - 1]
+        assert got == G1.uncompress(unhex(f[f.len() - 1])?)?
+    }
+    checked
+}
+
+test "blst: G1 addition, with doublings, opposites and infinity" {
+    provide { std.sys.Host } { assert check_g1_operations("add", 0, 1)? == 60 }
+}
+
+test "blst: G1 negation" {
+    provide { std.sys.Host } { assert check_g1_operations("neg", 0, 1)? == 60 }
+}
+
+test "blst: G1 scalar multiplication over the whole range of scalars" {
+    provide { std.sys.Host } { assert check_g1_operations("mul", 0, 1)? == 144 }
+}
+
+test "blst: G1 hashing" {
+    provide { std.sys.Host } { assert check_g1_operations("hash", 0, 1)? == 150 }
+}
+
+test "blst: G1 multi-scalar multiplication, first third" {
+    provide { std.sys.Host } { assert check_g1_operations("msm", 0, 3)? == 15 }
+}
+
+test "blst: G1 multi-scalar multiplication, second third" {
+    provide { std.sys.Host } { assert check_g1_operations("msm", 1, 3)? == 15 }
+}
+
+test "blst: G1 multi-scalar multiplication, last third" {
+    provide { std.sys.Host } { assert check_g1_operations("msm", 2, 3)? == 15 }
+}
+
+/// Replays every `parts`-th line for `op`, from the `part`-th. Split so that no test runs long in an
+/// unoptimized build. Answers how many lines it checked.
+priv fn check_g2_operations(op: str, part: u64, parts: u64) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Malformed, Error }
+{
+    let seen: u64 = 0
+    let checked: u64 = 0
+    for line in read_vectors("ops_g2.txt")? {
+        let f = line.split(" ")
+        if f[0] != op { continue }
+        seen += 1
+        if seen % parts != part { continue }
+        checked += 1
+        let got = match f[0] {
+            "add" => G2.uncompress(unhex(f[1])?)?.add(G2.uncompress(unhex(f[2])?)?)
+            "neg" => G2.uncompress(unhex(f[1])?)?.neg()
+            "mul" => G2.uncompress(unhex(f[2])?)?.scalar_mul(big(f[1])?)?
+            "hash" => G2.hash_to_group(unhex(f[1])?, unhex(f[2])?)?
+            "msm" => {
+                let ks: Vec<std.bigint.BigInt> = []
+                let ps: Vec<G2> = []
+                if f[1] != "-" { for k in f[1].split(",") { ks.push(big(k)?) } }
+                if f[2] != "-" { for p in f[2].split(",") { ps.push(G2.uncompress(unhex(p)?)?) } }
+                G2.multi_scalar_mul(ks, ps)?
+            }
+            _ => { assert false; G2.zero() }
+        }
+        assert std.enc.hex_str(got.compress()) == f[f.len() - 1]
+        assert got == G2.uncompress(unhex(f[f.len() - 1])?)?
+    }
+    checked
+}
+
+test "blst: G2 addition, with doublings, opposites and infinity" {
+    provide { std.sys.Host } { assert check_g2_operations("add", 0, 1)? == 60 }
+}
+
+test "blst: G2 negation" {
+    provide { std.sys.Host } { assert check_g2_operations("neg", 0, 1)? == 60 }
+}
+
+test "blst: G2 scalar multiplication over the whole range of scalars" {
+    provide { std.sys.Host } { assert check_g2_operations("mul", 0, 1)? == 144 }
+}
+
+test "blst: G2 hashing" {
+    provide { std.sys.Host } { assert check_g2_operations("hash", 0, 1)? == 150 }
+}
+
+test "blst: G2 multi-scalar multiplication, first third" {
+    provide { std.sys.Host } { assert check_g2_operations("msm", 0, 3)? == 15 }
+}
+
+test "blst: G2 multi-scalar multiplication, second third" {
+    provide { std.sys.Host } { assert check_g2_operations("msm", 1, 3)? == 15 }
+}
+
+test "blst: G2 multi-scalar multiplication, last third" {
+    provide { std.sys.Host } { assert check_g2_operations("msm", 2, 3)? == 15 }
+}
+
+test "blst: Miller loops and final exponentiations, coefficient for coefficient" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for line in read_vectors("pairing.txt")? {
+            let f = line.split(" ")
+            if f[0] != "miller" { continue }
+            checked += 1
+            let ml = miller_loop(G1.uncompress(unhex(f[1])?)?, G2.uncompress(unhex(f[2])?)?)
+            assert fp12_hex(ml.f) == f[3]
+            assert fp12_hex(final_exponentiation(ml.f)) == f[4]
+        }
+        assert checked == 40
+    }
+}
+
+test "blst: products of Miller loops and final verdicts" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        let equal: u64 = 0
+        for line in read_vectors("pairing.txt")? {
+            let f = line.split(" ")
+            if f[0] != "verify" { continue }
+            checked += 1
+            let ml = miller_loop(G1.uncompress(unhex(f[1])?)?, G2.uncompress(unhex(f[2])?)?)
+            let other = miller_loop(G1.uncompress(unhex(f[3])?)?, G2.uncompress(unhex(f[4])?)?)
+            let shared = miller_loop(G1.uncompress(unhex(f[5])?)?, G2.uncompress(unhex(f[6])?)?)
+            assert fp12_hex(ml.mul(shared).f) == f[7]
+            assert final_verify(ml.mul(shared), other.mul(shared)) == (f[8] == "true")
+            if f[8] == "true" { equal += 1 }
+        }
+        assert checked == 40 && equal == 20
+    }
+}
+
+/// `0x..` or `0x..,0x..` as RFC 9380's vector files write field elements.
+priv fn rfc_fp2(s: str) -> Fp2 fails { Malformed } {
+    let parts = s.split(",")
+    let c1 = if parts.len() == 2 { rfc_fp(parts[1])? } else { FP_ZERO }
+    Fp2 { c0: rfc_fp(parts[0])?, c1 }
+}
+
+priv fn rfc_fp(s: str) -> Fp fails { Malformed } {
+    let bytes = std.enc.hex_decode_vec(s.replace("0x", ""))?
+    let .Some(x) = fp_from_be(bytes, 0, std.u64.MAX) else { fail Malformed { at: 0 } }
+    x
+}
+
+test "RFC 9380: BLS12381G1_XMD:SHA-256_SSWU_RO_, with every intermediate value" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("pkg/bls12_381/vectors/rfc9380_g1.json")?
+        let doc = std.json.Cursor.new(text)
+        let dst = std.bytes.of_str(doc.field("dst")?.as_str()?)
+        let count: u64 = 0
+        let vectors = doc.field("vectors")?
+        while vectors.next_elem()? is .Some(v) {
+            count += 1
+            let msg = std.bytes.of_str(v.field("msg")?.as_str()?)
+            let uniform: [u8; 128] = [0; 128]
+            expand_message_xmd(msg, dst, mut uniform)
+            for i in 0..2 {
+                let u = fp_from_be_wide(uniform, 64 * i)
+                assert u == rfc_fp(v.field("u")?.index(i)?.as_str()?)?
+                let (x, y) = point_to_affine(g1_map_to_curve(u))
+                let q = v.field("Q$i")?
+                assert x == rfc_fp(q.field("x")?.as_str()?)?
+                assert y == rfc_fp(q.field("y")?.as_str()?)?
+            }
+            let (x, y) = point_to_affine(G1.hash_to_group(msg, dst)?.p)
+            assert x == rfc_fp(v.field("P")?.field("x")?.as_str()?)?
+            assert y == rfc_fp(v.field("P")?.field("y")?.as_str()?)?
+        }
+        assert count == 5
+    }
+}
+
+test "RFC 9380: BLS12381G2_XMD:SHA-256_SSWU_RO_, with every intermediate value" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("pkg/bls12_381/vectors/rfc9380_g2.json")?
+        let doc = std.json.Cursor.new(text)
+        let dst = std.bytes.of_str(doc.field("dst")?.as_str()?)
+        let count: u64 = 0
+        let vectors = doc.field("vectors")?
+        while vectors.next_elem()? is .Some(v) {
+            count += 1
+            let msg = std.bytes.of_str(v.field("msg")?.as_str()?)
+            let uniform: [u8; 256] = [0; 256]
+            expand_message_xmd(msg, dst, mut uniform)
+            for i in 0..2 {
+                let u = Fp2 { c0: fp_from_be_wide(uniform, 128 * i), c1: fp_from_be_wide(uniform, 128 * i + 64) }
+                assert u == rfc_fp2(v.field("u")?.index(i)?.as_str()?)?
+                let (x, y) = point_to_affine(g2_map_to_curve(u))
+                let q = v.field("Q$i")?
+                assert x == rfc_fp2(q.field("x")?.as_str()?)?
+                assert y == rfc_fp2(q.field("y")?.as_str()?)?
+            }
+            let (x, y) = point_to_affine(G2.hash_to_group(msg, dst)?.p)
+            assert x == rfc_fp2(v.field("P")?.field("x")?.as_str()?)?
+            assert y == rfc_fp2(v.field("P")?.field("y")?.as_str()?)?
+        }
+        assert count == 5
+    }
+}
+
+test "RFC 9380: expand_message_xmd over SHA-256" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        let names: [str; 2] = ["rfc9380_expand_38.json", "rfc9380_expand_256.json"]
+        for name in names {
+            let text = std.sys.Fs.read_text("pkg/bls12_381/vectors/$name")?
+            let doc = std.json.Cursor.new(text)
+            let dst = std.bytes.of_str(doc.field("DST")?.as_str()?)
+            if dst.len() > 255 {
+                // Section 5.3.3: the caller hashes a long tag first, as CIP-0381 also says.
+                let long = std.bytes.of_str("H2C-OVERSIZE-DST-")
+                long.append_copy(dst)
+                dst.clear()
+                for b in std.crypto.sha256(long) { dst.push(b) }
+            }
+            let cases = doc.field("tests")?
+            while cases.next_elem()? is .Some(v) {
+                count += 1
+                let want = v.field("uniform_bytes")?.as_str()?
+                let out: Vec<u8> = Vec.filled(want.len() / 2, 0)
+                expand_message_xmd(std.bytes.of_str(v.field("msg")?.as_str()?), dst, mut out)
+                assert std.enc.hex_str(out) == want
+            }
+        }
+        assert count == 20
+    }
+}
+
+test "cardano-base: elliptic curve operations" {
+    provide { std.sys.Host } {
+        let v = read_vectors("cardano_ec_operations_test_vectors.txt")?
+        assert v.len() == 12
+        // The scalar its README gives.
+        let k = std.bigint.BigInt.parse_radix("40df499974f62e2f268cd5096b0d952073900054122ffce0a27c9d96932891a5", 16)?
+        let p = G1.uncompress(unhex(v[0])?)?
+        let q = G1.uncompress(unhex(v[1])?)?
+        assert std.enc.hex_str(p.add(q).compress()) == v[2]
+        assert std.enc.hex_str(p.add(q.neg()).compress()) == v[3]
+        assert std.enc.hex_str(q.scalar_mul(k)?.compress()) == v[4]
+        assert std.enc.hex_str(p.neg().compress()) == v[5]
+        let p = G2.uncompress(unhex(v[6])?)?
+        let q = G2.uncompress(unhex(v[7])?)?
+        assert std.enc.hex_str(p.add(q).compress()) == v[8]
+        assert std.enc.hex_str(p.add(q.neg()).compress()) == v[9]
+        assert std.enc.hex_str(q.scalar_mul(k)?.compress()) == v[10]
+        assert std.enc.hex_str(p.neg().compress()) == v[11]
+    }
+}
+
+test "cardano-base: pairing properties" {
+    provide { std.sys.Host } {
+        let v = read_vectors("cardano_pairing_test_vectors.txt")?
+        assert v.len() == 10
+        let ps: Vec<G1> = []
+        let qs: Vec<G2> = []
+        for i in 0..5 { ps.push(G1.uncompress(unhex(v[i])?)?) }
+        for i in 5..10 { qs.push(G2.uncompress(unhex(v[i])?)?) }
+        // Each list: 1, a, b, a + b, a b times the base point.
+        assert final_verify(miller_loop(ps[1], qs[0]), miller_loop(ps[0], qs[1]))
+        assert final_verify(miller_loop(ps[1], qs[2]), miller_loop(ps[2], qs[1]))
+        assert final_verify(miller_loop(ps[1], qs[2]), miller_loop(ps[4], qs[0]))
+        assert final_verify(miller_loop(ps[1], qs[0]).mul(miller_loop(ps[2], qs[0])), miller_loop(ps[3], qs[0]))
+        assert final_verify(miller_loop(ps[1], qs[2]), miller_loop(ps[0], qs[4]))
+        assert final_verify(miller_loop(ps[0], qs[1]).mul(miller_loop(ps[0], qs[2])), miller_loop(ps[0], qs[3]))
+        assert !final_verify(miller_loop(ps[1], qs[0]), miller_loop(ps[0], qs[2]))
+        assert !final_verify(miller_loop(ps[1], qs[2]), miller_loop(ps[3], qs[0]))
+    }
+}
+
+test "cardano-base: points off the curve and off the group" {
+    provide { std.sys.Host } {
+        let v = read_vectors("cardano_serde_test_vectors.txt")?
+        assert v.len() == 8
+        // The uncompressed ones are the wrong length here, which is all Plutus can see of them.
+        assert g1_verdict(unhex(v[0])?) == "encoding"
+        assert g1_verdict(unhex(v[1])?) == "curve"
+        assert g1_verdict(unhex(v[2])?) == "group"
+        assert g1_verdict(unhex(v[3])?) == "encoding"
+        assert g2_verdict(unhex(v[4])?) == "encoding"
+        assert g2_verdict(unhex(v[5])?) == "curve"
+        assert g2_verdict(unhex(v[6])?) == "group"
+        assert g2_verdict(unhex(v[7])?) == "encoding"
+    }
+}
+
+test "cardano-base: a signature with an augmented message, and a long tag" {
+    provide { std.sys.Host } {
+        let v = read_vectors("cardano_bls_sig_aug_test_vectors.txt")?
+        let sig = G1.uncompress(unhex(v[0])?)?
+        let pk = G2.uncompress(unhex(v[1])?)?
+        let dst = std.bytes.of_str("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_")
+        let hashed = G1.hash_to_group(std.bytes.of_str("Random value for test aug. blst is such a blast"), dst)?
+        assert final_verify(miller_loop(sig, G2.generator()), miller_loop(hashed, pk))
+        let other = G1.hash_to_group(std.bytes.of_str("blst is such a blast"), dst)?
+        assert !final_verify(miller_loop(sig, G2.generator()), miller_loop(other, pk))
+
+        let v = read_vectors("cardano_h2c_large_dst.txt")?
+        let msg = unhex(v[0])?
+        let large = unhex(v[1])?
+        assert (try G1.hash_to_group(msg, large)).err() == .Some(Error.DstTooLong)
+        let prefixed = std.bytes.of_str("H2C-OVERSIZE-DST-")
+        prefixed.append_copy(large)
+        assert std.enc.hex_str(G1.hash_to_group(msg, std.crypto.sha256(prefixed))?.compress()) == v[2]
+    }
+}

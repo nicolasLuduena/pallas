@@ -1,0 +1,83 @@
+namespace pallas.bls12_381
+
+test "scalars: exactly the signed 512-byte integers are accepted" {
+    let one = std.bigint.BigInt.one()
+    let edge = one.shl(4095)
+    let g = G1.generator()
+    let h = G2.generator()
+    let cases: [(std.bigint.BigInt, bool); 9] = [
+        (std.bigint.BigInt.zero(), true), (one.neg(), true), (edge.sub(one), true), (edge.clone(), false)
+        (edge.neg(), true), (edge.neg().sub(one), false), (edge.neg().add(one), true)
+        (one.shl(5000), false), (one.shl(5000).neg(), false)
+    ]
+    for c in cases {
+        assert scalar_in_bounds(c.0) == c.1
+        assert (try g.scalar_mul(c.0)).is_ok() == c.1
+        assert (try h.scalar_mul(c.0)).is_ok() == c.1
+        // In a list, whichever position it takes, and past the last point too.
+        let ks: [std.bigint.BigInt; 3] = [one.clone(), one.clone(), c.0.clone()]
+        let ps: [G1; 1] = [g.clone()]
+        let qs: [G2; 1] = [h.clone()]
+        assert (try G1.multi_scalar_mul(ks, ps)).is_ok() == c.1
+        assert (try G2.multi_scalar_mul(ks, qs)).is_ok() == c.1
+        let no_g1: Vec<G1> = []
+        let no_g2: Vec<G2> = []
+        assert (try G1.multi_scalar_mul(ks, no_g1)).is_ok() == c.1
+        assert (try G2.multi_scalar_mul(ks, no_g2)).is_ok() == c.1
+    }
+    assert (try g.scalar_mul(edge)).err() == .Some(Error.ScalarOutOfBounds)
+    assert (try h.scalar_mul(edge)).err() == .Some(Error.ScalarOutOfBounds)
+}
+
+test "scalars: reduction is the non-negative remainder" {
+    let r = big_r()?
+    for i in 0..20 {
+        let k = random_scalar("reduce", i)?
+        let limbs = scalar_reduce(k)?
+        let got = std.bigint.BigInt.zero()
+        for j in 0..4 { got = got.add(std.bigint.BigInt.from_u64(limbs[j]).shl(64 * j)) }
+        assert !got.is_neg() && got < r
+        assert k.sub(got).rem(r)?.is_zero()
+    }
+}
+
+test "hashing: a tag of 255 bytes is the longest" {
+    let msg = std.bytes.of_str("msg")
+    let dst: Vec<u8> = Vec.filled(255, 7)
+    assert (try G1.hash_to_group(msg, dst)).is_ok() && (try G2.hash_to_group(msg, dst)).is_ok()
+    dst.push(7)
+    assert (try G1.hash_to_group(msg, dst)).err() == .Some(Error.DstTooLong)
+    assert (try G2.hash_to_group(msg, dst)).err() == .Some(Error.DstTooLong)
+}
+
+test "hashing: the map's exceptional inputs land on the curve" {
+    // u = 0 makes the denominator of the SSWU map vanish; so does Z u^2 = -1 where u exists.
+    assert on_curve(g1_map_to_curve(FP_ZERO), G1_B) && !point_is_infinity(g1_map_to_curve(FP_ZERO))
+    assert on_curve(g2_map_to_curve(FP2_ZERO), G2_B) && !point_is_infinity(g2_map_to_curve(FP2_ZERO))
+    let u2 = fp_neg(fp_inverse(G1_Z))
+    if fp_sqrt(u2) is .Some(u) { assert on_curve(g1_map_to_curve(u), G1_B) }
+    let u2 = fp2_neg(fp2_inverse(G2_Z))
+    if fp2_sqrt(u2) is .Some(u) { assert on_curve(g2_map_to_curve(u), G2_B) }
+    for i in 0..10 {
+        assert on_curve(g1_map_to_curve(random_fp("map", i)), G1_B)
+        assert on_curve(g2_map_to_curve(random_fp2("map", i)), G2_B)
+    }
+}
+
+test "decoding: every truncation and extension is refused, and nothing traps" {
+    let g = G1.generator().compress()
+    let h = G2.generator().compress()
+    for n in 0..48 { assert (try G1.uncompress(g[..n])).err() == .Some(Error.BadEncoding) }
+    for n in 0..96 { assert (try G2.uncompress(h[..n])).err() == .Some(Error.BadEncoding) }
+    let long: Vec<u8> = []
+    for b in g { long.push(b) }
+    long.push(0)
+    assert (try G1.uncompress(long)).err() == .Some(Error.BadEncoding)
+    let long: Vec<u8> = []
+    for b in h { long.push(b) }
+    long.push(0)
+    assert (try G2.uncompress(long)).err() == .Some(Error.BadEncoding)
+    // One group's encoding is not the other's.
+    assert (try G1.uncompress(h)).err() == .Some(Error.BadEncoding)
+    assert (try G2.uncompress(g)).err() == .Some(Error.BadEncoding)
+}

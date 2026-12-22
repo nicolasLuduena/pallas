@@ -1,0 +1,167 @@
+/// What the tests share: reproducible random values, and slow reference versions of the arithmetic
+/// written straight from the definitions, over `BigInt` or one bit at a time.
+namespace pallas.bls12_381
+
+priv fn read_vectors(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let text = std.sys.Fs.read_text("pkg/bls12_381/vectors/$name")?
+    let out: Vec<str> = []
+    for line in text.lines() { if line != "" && !line.starts_with("#") { out.push(line.clone()) } }
+    out
+}
+
+/// Hex, where `-` stands for no bytes.
+priv fn unhex(s: str) -> Vec<u8> fails { Malformed } {
+    if s == "-" { [] } else { std.enc.hex_decode_vec(s)? }
+}
+
+priv fn big(s: str) -> std.bigint.BigInt fails { Malformed } { std.bigint.BigInt.parse(s)? }
+
+/// The field modulus and the group order, from the CIP rather than from the code under test.
+priv fn big_p() -> std.bigint.BigInt fails { Malformed } {
+    std.bigint.BigInt.parse_radix("1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab", 16)?
+}
+priv fn big_r() -> std.bigint.BigInt fails { Malformed } {
+    std.bigint.BigInt.parse_radix("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001", 16)?
+}
+
+/// Sixty-four bytes that depend on `label` and `n` only.
+priv fn random_bytes(label: str, n: u64) -> [u8; 64] { std.crypto.sha512(std.bytes.of_str("$label $n")) }
+
+priv fn random_fp(label: str, n: u64) -> Fp { fp_from_be_wide(random_bytes(label, n), 0) }
+
+priv fn random_fp2(label: str, n: u64) -> Fp2 {
+    Fp2 { c0: random_fp("$label c0", n), c1: random_fp("$label c1", n) }
+}
+
+priv fn random_fp6(label: str, n: u64) -> Fp6 {
+    Fp6 { c0: random_fp2("$label v0", n), c1: random_fp2("$label v1", n), c2: random_fp2("$label v2", n) }
+}
+
+priv fn random_fp12(label: str, n: u64) -> Fp12 {
+    Fp12 { c0: random_fp6("$label w0", n), c1: random_fp6("$label w1", n) }
+}
+
+/// A signed 512-bit scalar.
+priv fn random_scalar(label: str, n: u64) -> std.bigint.BigInt fails { Malformed } {
+    let b = random_bytes(label, n)
+    let k = std.bigint.BigInt.parse_radix(std.enc.hex_str(b), 16)?
+    if b[0] & 1 == 1 { k.neg() } else { k }
+}
+
+/// A random point of the whole curve, in the subgroup only by a miracle.
+priv fn random_curve_g1(label: str, n: u64) -> Point<Fp> {
+    let i: u64 = 0
+    loop {
+        let x = random_fp("$label try $i", n)
+        if fp_sqrt(fp_add(fp_mul(fp_mul(x, x), x), G1_B)) is .Some(y) { return point_from_affine(x, y) }
+        i += 1
+    }
+}
+
+priv fn random_curve_g2(label: str, n: u64) -> Point<Fp2> {
+    let i: u64 = 0
+    loop {
+        let x = random_fp2("$label try $i", n)
+        if fp2_sqrt(fp2_add(fp2_mul(fp2_mul(x, x), x), G2_B)) is .Some(y) { return point_from_affine(x, y) }
+        i += 1
+    }
+}
+
+/// Random members: a point of the curve times the cofactor, bit by bit.
+priv fn random_g1(label: str, n: u64) -> G1 fails { Malformed } {
+    let h = std.bigint.BigInt.parse_radix("396c8c005555e1568c00aaab0000aaab", 16)?
+    G1 { p: naive_mul(random_curve_g1(label, n), h) }
+}
+
+priv fn random_g2(label: str, n: u64) -> G2 fails { Malformed } {
+    let h = std.bigint.BigInt.parse_radix("5d543a95414e7f1091d50792876a202cd91de4547085abaa68a205b2e5a7ddfa628f1cb4d9e82ef21537e293a6691ae1616ec6e786f0c70cf1c38e31c7238e5", 16)?
+    G2 { p: naive_mul(random_curve_g2(label, n), h) }
+}
+
+/// The affine group law, from the textbook: chord and tangent, with every case spelled out.
+priv fn naive_add<F: Field + std.Copy>(p: Point<F>, q: Point<F>) -> Point<F> {
+    if point_is_infinity(p) { return q }
+    if point_is_infinity(q) { return p }
+    let (x1, y1) = point_to_affine(p)
+    let (x2, y2) = point_to_affine(q)
+    let slope: F = Field.zero()
+    if x1.sub(x2).is_zero() {
+        if !y1.sub(y2).is_zero() || y1.is_zero() { return point_infinity() }
+        let xx = x1.mul(x1)
+        slope = xx.add(xx).add(xx).mul(y1.add(y1).inverse())
+    } else {
+        slope = y2.sub(y1).mul(x2.sub(x1).inverse())
+    }
+    let x3 = slope.mul(slope).sub(x1).sub(x2)
+    point_from_affine(x3, slope.mul(x1.sub(x3)).sub(y1))
+}
+
+/// `[k] p` for `k >= 0`, one bit at a time. Unlike the scalar multiplication of `G1` and `G2` it
+/// does not reduce `k`, so it is right on the whole curve.
+priv fn naive_mul<F: Field + std.Copy>(p: Point<F>, k: std.bigint.BigInt) -> Point<F> {
+    let acc: Point<F> = point_infinity()
+    let i = k.bit_len()
+    while i > 0 {
+        i -= 1
+        acc = point_add(acc, acc)
+        if k.shr(i).to_u64_wrapping() & 1 == 1 { acc = point_add(acc, p) }
+    }
+    acc
+}
+
+priv fn on_curve<F: Field + std.Copy>(p: Point<F>, b: F) -> bool {
+    if point_is_infinity(p) { return true }
+    let (x, y) = point_to_affine(p)
+    y.mul(y).sub(x.mul(x).mul(x).add(b)).is_zero()
+}
+
+/// `a^k` for `k >= 0`, one bit at a time with full multiplications.
+priv fn naive_pow12(a: Fp12, k: std.bigint.BigInt) -> Fp12 {
+    let acc = FP12_ONE
+    let i = k.bit_len()
+    while i > 0 {
+        i -= 1
+        acc = fp12_mul(acc, acc)
+        if k.shr(i).to_u64_wrapping() & 1 == 1 { acc = fp12_mul(acc, a) }
+    }
+    acc
+}
+
+priv fn fp_hex(a: Fp) -> str {
+    let out: [u8; 48] = [0; 48]
+    fp_to_be(a, mut out, 0)
+    std.enc.hex_str(out)
+}
+
+priv fn fp2_hex(a: Fp2) -> str { "${fp_hex(a.c1)}${fp_hex(a.c0)}" }
+
+/// The order `blst_bendian_from_fp12` writes the coefficients in.
+priv fn fp12_hex(a: Fp12) -> str {
+    let out = ""
+    let cs: [Fp2; 6] = [a.c0.c0, a.c1.c0, a.c0.c1, a.c1.c1, a.c0.c2, a.c1.c2]
+    for c in cs {
+        out.push(fp_hex(c.c0))
+        out.push(fp_hex(c.c1))
+    }
+    out
+}
+
+priv fn g1_affine_hex(p: Point<Fp>) -> str {
+    let (x, y) = point_to_affine(p)
+    "${fp_hex(x)}${fp_hex(y)}"
+}
+
+priv fn g2_affine_hex(p: Point<Fp2>) -> str {
+    let (x, y) = point_to_affine(p)
+    "${fp2_hex(x)}${fp2_hex(y)}"
+}
+
+priv fn error_name(e: Error) -> str {
+    match e {
+        .BadEncoding => "encoding"
+        .PointNotOnCurve => "curve"
+        .PointNotInGroup => "group"
+        .ScalarOutOfBounds => "scalar"
+        .DstTooLong => "dst"
+    }
+}

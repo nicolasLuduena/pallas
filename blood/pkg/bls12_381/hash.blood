@@ -1,0 +1,134 @@
+/// Hashing to G1 and G2: RFC 9380's `BLS12381G1_XMD:SHA-256_SSWU_RO_` and
+/// `BLS12381G2_XMD:SHA-256_SSWU_RO_`.
+namespace pallas.bls12_381
+
+/// The curves the SSWU map lands on, isogenous to G1's and G2's, and the map's `Z`.
+priv const G1_ISO_A: Fp = fp_lit(0x0014_4698_a3b8_e943, 0x3d69_3a02_c96d_4982, 0xb0ea_9853_83ee_66a8, 0xd8e8_981a_efd8_81ac, 0x9893_6f8d_a0e0_f97f, 0x5cf4_2808_2d58_4c1d)
+priv const G1_ISO_B: Fp = fp_lit(0x12e2_908d_1168_8030, 0x018b_12e8_753e_ee3b, 0x2016_c1f0_f24f_4070, 0xa0b9_c14f_cef3_5ef5, 0x5a23_215a_316c_eaa5, 0xd1cc_48e9_8e17_2be0)
+priv const G1_Z: Fp = fp_from_u64(11)
+priv const G2_ISO_A: Fp2 = Fp2 { c0: FP_ZERO, c1: fp_from_u64(240) }
+priv const G2_ISO_B: Fp2 = Fp2 { c0: fp_from_u64(1012), c1: fp_from_u64(1012) }
+/// `-(2 + u)`.
+priv const G2_Z: Fp2 = Fp2 { c0: fp_neg(fp_from_u64(2)), c1: fp_neg(FP_ONE) }
+
+/// Hashes `msg` to G1 under the domain separation tag `dst`, which may be empty.
+pub fn G1.hash_to_group(msg: [u8], dst: [u8]) -> G1 fails { Error } {
+    if dst.len() > 255 { fail .DstTooLong }
+    let uniform: [u8; 128] = [0; 128]
+    expand_message_xmd(msg, dst, mut uniform)
+    let q0 = g1_map_to_curve(fp_from_be_wide(uniform, 0))
+    let q1 = g1_map_to_curve(fp_from_be_wide(uniform, 64))
+    // Clearing the cofactor is a multiplication by 1 - x.
+    let r = point_add(q0, q1)
+    G1 { p: point_add(r, point_neg(point_mul_x(r))) }
+}
+
+/// Hashes `msg` to G2 under the domain separation tag `dst`, which may be empty.
+pub fn G2.hash_to_group(msg: [u8], dst: [u8]) -> G2 fails { Error } {
+    if dst.len() > 255 { fail .DstTooLong }
+    let uniform: [u8; 256] = [0; 256]
+    expand_message_xmd(msg, dst, mut uniform)
+    let u0 = Fp2 { c0: fp_from_be_wide(uniform, 0), c1: fp_from_be_wide(uniform, 64) }
+    let u1 = Fp2 { c0: fp_from_be_wide(uniform, 128), c1: fp_from_be_wide(uniform, 192) }
+    G2 { p: g2_clear_cofactor(point_add(g2_map_to_curve(u0), g2_map_to_curve(u1))) }
+}
+
+/// RFC 9380, 5.3.1, over SHA-256. `out` holds a whole number of 32-byte blocks, at most 255, and
+/// `dst` at most 255 bytes.
+priv fn expand_message_xmd(msg: [u8], dst: [u8], mut out: [u8]) {
+    let dst_len: [u8; 1] = [dst.len().to_u8()]
+    let zeros: [u8; 64] = [0; 64]
+    // The output length as two bytes, then a zero byte.
+    let suffix: [u8; 3] = [(out.len() >> 8).to_u8(), out.len().to_u8(), 0]
+    let h = std.crypto.Sha256.new()
+    h.update(zeros)
+    h.update(msg)
+    h.update(suffix)
+    h.update(dst)
+    h.update(dst_len)
+    let b0 = h.finish()
+    let prev: [u8; 32] = [0; 32]
+    for block in 0..out.len() / 32 {
+        let mixed: [u8; 32] = [0; 32]
+        for i in 0..32 { mixed[i] = b0[i] ^ prev[i] }
+        let index: [u8; 1] = [(block + 1).to_u8()]
+        let h = std.crypto.Sha256.new()
+        h.update(mixed)
+        h.update(index)
+        h.update(dst)
+        h.update(dst_len)
+        prev = h.finish()
+        for i in 0..32 { out[32 * block + i] = prev[i] }
+    }
+}
+
+priv fn g1_map_to_curve(u: Fp) -> Point<Fp> {
+    let (x, y) = map_to_curve_sswu(u, G1_ISO_A, G1_ISO_B, G1_Z)
+    isogeny_map(x, y, ISO11_XNUM, ISO11_XDEN, ISO11_YNUM, ISO11_YDEN)
+}
+
+priv fn g2_map_to_curve(u: Fp2) -> Point<Fp2> {
+    let (x, y) = map_to_curve_sswu(u, G2_ISO_A, G2_ISO_B, G2_Z)
+    isogeny_map(x, y, ISO3_XNUM, ISO3_XDEN, ISO3_YNUM, ISO3_YDEN)
+}
+
+/// The simplified SWU map, RFC 9380, 6.6.2: a point of `y^2 = x^3 + a x + b`.
+priv fn map_to_curve_sswu<F: Field + std.Copy>(u: F, a: F, b: F, z: F) -> (F, F) {
+    let zu2 = z.mul(u.square())
+    let tv = zu2.square().add(zu2)
+    // x1 = -b (tv + 1) / (a tv), or b / (z a) where that divides by zero.
+    let x1 = if tv.is_zero() {
+        b.mul(z.mul(a).inverse())
+    } else {
+        b.neg().mul(tv.add(Field.one())).mul(a.mul(tv).inverse())
+    }
+    let x = x1
+    let root = sswu_curve_rhs(x1, a, b).sqrt()
+    if root is .None {
+        x = zu2.mul(x1)
+        root = sswu_curve_rhs(x, a, b).sqrt()
+    }
+    // The map's choice of z guarantees that one of the two is a square.
+    let .Some(y) = root else { assert false; return (x, Field.zero()) }
+    if u.sgn0() != y.sgn0() { y = y.neg() };
+    (x, y)
+}
+
+/// `x^3 + a x + b`.
+priv fn sswu_curve_rhs<F: Field + std.Copy>(x: F, a: F, b: F) -> F { x.square().add(a).mul(x).add(b) }
+
+/// `(x_num / x_den, y y_num / y_den)`, each a polynomial in `x`. Where a denominator vanishes the
+/// image is the point at infinity, as RFC 9380, 6.6.3 has it.
+priv fn isogeny_map<F: Field + std.Copy>(x: F, y: F, x_num: [F], x_den: [F], y_num: [F], y_den: [F]) -> Point<F> {
+    let xd = polynomial(x_den, x)
+    let yd = polynomial(y_den, x)
+    let z = xd.mul(yd)
+    let z2 = z.square()
+    // X / Z^2 = xn / xd and Y / Z^3 = y yn / yd.
+    Point {
+        x: polynomial(x_num, x).mul(yd).mul(z)
+        y: y.mul(polynomial(y_num, x)).mul(xd).mul(z2)
+        z
+    }
+}
+
+/// The polynomial with coefficients `k`, lowest degree first, at `x`.
+priv fn polynomial<F: Field + std.Copy>(k: [F], x: F) -> F {
+    let acc: F = Field.zero()
+    let i = k.len()
+    while i > 0 {
+        i -= 1
+        acc = acc.mul(x).add(k[i])
+    }
+    acc
+}
+
+/// Multiplication by RFC 9380's `h_eff` for G2, computed as
+/// `[x^2 - x - 1] p + [x - 1] psi(p) + psi^2(2 p)` (Budroni and Pintore, eprint 2017/419).
+priv fn g2_clear_cofactor(p: Point<Fp2>) -> Point<Fp2> {
+    let xp = point_mul_x(p)
+    let psi = g2_psi(p)
+    let sum = point_mul_x(point_add(xp, psi))
+    let sum = point_add(sum, g2_psi(g2_psi(point_double(p))))
+    point_add(sum, point_neg(point_add(point_add(xp, psi), p)))
+}
