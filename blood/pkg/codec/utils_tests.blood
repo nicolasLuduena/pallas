@@ -282,6 +282,8 @@ test "narrow integers refuse what does not fit" {
     check_refused<u16>(["1a00010000", "20"])
     check_refused<u32>(["1b0000000100000000", "20"])
     check_refused<u64>(["20", "1c", "1f"])
+    assert check_round_trip<i32>("1a7fffffff")? == std.i32.MAX && check_round_trip<i32>("3a7fffffff")? == std.i32.MIN
+    check_refused<i32>(["1a80000000", "3a80000000", "1b7fffffffffffffff", "f6"])
     check_refused<i64>(["1b8000000000000000", "3b8000000000000000"])
 }
 
@@ -346,4 +348,40 @@ test "a step guards an element read by hand" {
     for s in ["80", "9fff"] {
         assert message(try read_one(hex(s))) == "array has no element left for a required field"
     }
+}
+
+/// Pallas `Thing`, made with `codec_by_datatype!`: `uint / bool / [bool, uint, int]`.
+@derive(Eq, Show)
+priv enum Thing {
+    Coin(u32)
+    Change(bool)
+    Multiasset(bool, u64, i32)
+}
+
+impl Cbor for Thing {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Coin(n) => Cbor.encode(n, mut e)
+            .Change(b) => Cbor.encode(b, mut e)
+            .Multiasset(b, u, i) => Cbor.encode((b, u, i), mut e)
+        }
+    }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } {
+        match d.peek(data)? {
+            .Unsigned => .Coin(d.u32(data)?)
+            .Bool => .Change(d.bool(data)?)
+            .Array => {
+                let (b, u, i): (bool, u64, i32) = Cbor.decode(mut d, data)?
+                .Multiasset(b, u, i)
+            }
+            _ => fail d.error("expected an integer, a boolean or an array")
+        }
+    }
+}
+
+test "a choice by datatype round-trips" {
+    assert check_round_trip<Thing>("19fafa")? == .Coin(0xfafa)
+    assert check_round_trip<Thing>("f4")? == .Change(false)
+    assert check_round_trip<Thing>("83f50a33")? == .Multiasset(true, 10, -20)
+    check_refused<Thing>(["20", "f6", "40", "a0", "82f50a", "84f50a3300", "1b0000000100000000", "83f50a"])
 }

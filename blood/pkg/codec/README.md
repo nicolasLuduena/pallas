@@ -171,7 +171,7 @@ Not every field follows that table. In Alonzo's `TxWits.hs`:
 ## Hostile input
 
 No decoder reserves memory from a length header. `Decoder.skip` is iterative and stops at 65,536
-levels.
+levels. It refuses a break: read an indefinite array by hand with `while !d.take_break(data)? { .. }`.
 
 ### Recursive types
 
@@ -185,6 +185,6 @@ Native scripts, Plutus data and metadata nest as deep as the input says. For suc
   and crashes in a dev build well before 16,384 levels.
 - **Copy** with `fold_tree`. `.clone()` cannot be replaced and recurses; at 16,384 levels it fits in an
   8 MiB stack (tested), but not in a thread with a small one.
-- **Drop** needs nothing: Blood frees nested values without recursion (tested at 2,000,000 levels).
+- **Drop** needs nothing: Blood frees nested values without recursion (tested at 400,000 levels).
 
 `tree_tests.blood` has a complete example of each.

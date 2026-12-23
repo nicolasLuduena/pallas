@@ -8,11 +8,19 @@ Ledger paths are relative to `libs/cardano-ledger-binary/src/Cardano/Ledger/Bina
 | Item | Pallas | Ledger | Here | Test |
 |---|---|---|---|---|
 | Map records, repeated key | last one wins (minicbor derive) | refused, `Decoding/Coders.hs:565` `applyField` | `MapFields.next_key` refuses | "a map record refuses repeated, unknown and missing keys" |
-| Map records, unknown key | skipped (minicbor derive) | refused, `Decoding/Coders.hs:158` `invalidField` | the codec's `_` arm refuses | same |
+| Map records, unknown or negative key | skipped (minicbor derive) | refused, `Decoding/Coders.hs:158` `invalidField` | the codec's `_` arm refuses | same |
+| Map records, `null` for an optional key | reads as `None` | refused: the key is left out instead, `ofield` in `Decoding/Coders.hs` | derived codecs refuse | "derived codecs differ from the minicbor derive only by the ledger's rules" |
 | Array records, extra elements | skipped | refused, `Decoding/Decoder.hs:640` `decodeRecordNamed` | `ArrayFields.close` refuses; `skip_rest` keeps the Pallas rule | "an array record must hold exactly its fields" |
 | `CborWrap` | any tag; trailing inner bytes ignored | tag 24, whole string read: `decodeNestedCbor` in cardano-base `cardano-binary/src/Cardano/Binary/Deserialize.hs` | as the ledger | "cbor wrap reads tag 24 around exactly one item" |
 | `TagWrap` | any tag | the tag is checked, `Decoding/Decoder.hs:892` `decodeSetTag` | the tag must match | "tag wrap reads the tag its type names and no other" |
 | Tuples | definite arrays | either form from protocol version 12, `Decoding/DecCBOR.hs:298` `decodeTuple` | either form | "tuples are arrays of their exact size" |
+
+| `Decoder.skip`, so `AnyCbor` and `EmptyMap` | minicbor counts a break as an item: `81 ff` and `bf 00 ff` pass | refused as malformed by cborg | exactly the well-formed items of RFC 8949, checked against an independent implementation of its appendix C in `oracle/codec` | "skipping takes exactly the well-formed items", "a break is not an item" |
+| `decode_array`, optional field | a stray break inside a definite array reads as absent | refused as malformed | refused | "containers read as in Pallas" |
+| Unit variants of a derived sum | what follows the tag in the array is left unread | refused, `decodeRecordSum` | refused | "derived codecs differ from the minicbor derive only by the ledger's rules" |
+
+`Decoder.skip` stops at 65,536 levels; minicbor and cborg have no limit. No block or transaction can
+nest that deep: a transaction is at most 16,384 bytes on mainnet and a level takes one.
 
 ## Keeping the wire form
 

@@ -42,3 +42,90 @@ test "vector files are reachable" {
         assert raw.len() > 50
     }
 }
+
+test "a break is not an item" {
+    let data = hex("ff01")
+    let d = Decoder.new(data)?
+    assert (try d.skip(data)).is_err() && d.at() == 0
+    assert d.take_break(data)? && d.at() == 1
+    assert !d.take_break(data)? && d.at() == 1
+    assert (try d.break_code(data)).is_err()
+    d.skip(data)?
+    assert (try d.take_break(data)).is_err()
+    // In the place of a value, an element or a key.
+    check_refused<Vec<AnyCbor>>(["81ff", "82ff01", "8201ff"])
+    check_refused<KeyValuePairs<u64, AnyCbor>>(["a101ff", "bf01ff", "bf01ffff", "bfff01ff"])
+}
+
+/// `n` arrays of one element around a zero.
+priv fn wrapped_zero(head: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = [head for _ in 0..n]
+    out.push(0)
+    out
+}
+
+test "skipping walks nested items of every kind" {
+    for s in [
+        "9f8201bf0102ff5f4101ff7f6161fff93c00fa3fc00000fb3ff8000000000000f4f5f6f7e0f0f820f8ffff",
+        "da0001000180", "dbffffffffffffffff00", "bf9f01ffa10203ff", "c1c2c3d9010280", "f97e00", "3bffffffffffffffff",
+    ] {
+        let data = hex(s)
+        let x: AnyCbor = decode_full(data)?
+        assert x.raw == data
+        for n in 0..data.len() { assert (try decode<AnyCbor>(data.view_of()[..n])).is_err() }
+    }
+    // Reserved lengths, misplaced breaks, a map cut between key and value, chunks of the wrong
+    // kind, and simple values RFC 8949 section 3.3 rules out.
+    check_refused<AnyCbor>([
+        "1c", "3d", "5e", "7c", "9d", "be", "dc", "fc", "fd", "fe", "1f", "3f", "df", "ff", "a1ff00", "bf00ff",
+        "5f00ff", "5f6161ff", "7f4161ff", "5f5f4100ffff", "f800", "f81f", "7f61c361a9ff", "62c328", "d818ff",
+    ])
+}
+
+test "lengths past the input are refused at once" {
+    for head in ["9b", "bb", "5b", "7b"] {
+        for n in ["ffffffffffffffff", "8000000000000000", "7fffffffffffffff", "0000000100000000"] {
+            let s: Vec<str> = ["$head${n}00"]
+            check_refused<AnyCbor>(s)
+            check_refused<Vec<u64>>(s)
+            check_refused<KeyValuePairs<u64, u64>>(s)
+            check_refused<Bytes>(s)
+            check_refused<str>(s)
+            check_refused<OrderPreservingProperties<u64>>(s)
+        }
+    }
+}
+
+test "skipping stops at 65,536 levels and never overflows the stack" {
+    for head in [0x81u8, 0xc1u8] {
+        let whole = wrapped_zero(head, 65_536)
+        assert decode_full<AnyCbor>(whole)?.raw.len() == whole.len()
+        assert (try decode<AnyCbor>(wrapped_zero(head, 65_537))).is_err()
+        assert (try decode<AnyCbor>(wrapped_zero(head, 3_000_000))).is_err()
+    }
+    assert (try decode<AnyCbor>(wrapped_zero(0x9f, 3_000_000))).is_err()
+}
+
+test "skipping has no limit on the number of items" {
+    // More than the 1,048,576 the cbor package allows by default.
+    let data = hex("9a00200000")
+    for _ in 0..0x200000 { data.push(0) }
+    assert decode_full<AnyCbor>(data)?.raw.len() == data.len()
+    assert decode_full<Vec<u8>>(data)?.len() == 0x200000
+}
+
+test "every block of the test data is one item" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for entry in std.sys.Fs.list("../test_data")? {
+            if !entry.name.ends_with(".block") && !entry.name.ends_with(".tx") { continue }
+            let text = std.sys.Fs.read_text("../test_data/${entry.name}")?
+            let raw = std.enc.hex_decode_vec(text.trim())?
+            let x: AnyCbor = decode_full(raw)?
+            assert x.raw == raw
+            assert (try decode<AnyCbor>(raw.view_of()[..raw.len() - 1])).is_err()
+            seen += 1
+        }
+        assert seen > 60
+    }
+}

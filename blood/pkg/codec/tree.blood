@@ -52,8 +52,7 @@ priv fn expects_child(mut arity: Arity, mut d: Decoder, data: [u8]) -> bool fail
         .Leaf => false
         .Fixed(n) => n > 0
         .Indefinite => {
-            if !(d.peek(data)? is cbor.Kind.Break) { return true }
-            d.skip(data)?
+            if !d.take_break(data)? { return true }
             arity = .Leaf
             false
         }

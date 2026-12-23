@@ -9,7 +9,8 @@ Source: `pallas-codec` of Pallas v1.5.2.
 | re-export of `minicbor` | replaced by `core.blood` over Blood's `cbor` package |
 | `Fragment` | replaced by the `Cbor` trait |
 | `#[derive(Encode, Decode)]` of `minicbor-derive` | replaced by `@derive(pallas.codec.Cbor)`, `derive.blood`, with the ledger's rules |
-| `codec_by_datatype!` | missing: Blood has no macros. Write `match d.peek(data)?` by hand |
+| `codec_by_datatype!` | replaced: Blood has no macros. Write `match d.peek(data)?` by hand, as `Thing` in `utils_tests.blood` does |
+| test `roundtrip_codec_by_datatype` | "a choice by datatype round-trips" |
 
 ## `src/utils.rs`
 

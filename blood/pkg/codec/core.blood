@@ -64,13 +64,23 @@ pub fn Decoder.array(mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } 
     d.inner.array(data) catch { e => fail wrap(e) }
 }
 
-/// Skips one whole item. Like minicbor, also steps over a break.
+/// Skips one whole well-formed item. A break is not one: minicbor's `skip` steps over it, which
+/// lets `ff` stand for a value. Use `take_break` or `break_code`.
 pub fn Decoder.skip(mut d: Decoder, data: [u8]) fails { Error } {
-    if d.peek(data)? is cbor.Kind.Break {
-        d.inner.break_code(data) catch { e => fail wrap(e) }
-        return
-    }
     d.inner.skip(data) catch { e => fail wrap(e) }
+}
+
+/// Consumes the break that ends an item of indefinite length, and fails on anything else.
+pub fn Decoder.break_code(mut d: Decoder, data: [u8]) fails { Error } {
+    d.inner.break_code(data) catch { e => fail wrap(e) }
+}
+
+/// Whether the cursor was at a break, which is then consumed: `while !d.take_break(data)? { .. }`
+/// reads the elements of an indefinite array.
+pub fn Decoder.take_break(mut d: Decoder, data: [u8]) -> bool fails { Error } {
+    if !(d.peek(data)? is cbor.Kind.Break) { return false }
+    d.break_code(data)?
+    true
 }
 
 /// Number of pairs, or `.None` for an indefinite map that ends at a break.
@@ -113,6 +123,13 @@ pub fn Decoder.u16(mut d: Decoder, data: [u8]) -> u16 fails { Error } {
 
 pub fn Decoder.u32(mut d: Decoder, data: [u8]) -> u32 fails { Error } {
     bounded(mut d, data, std.u32.MAX.to_u64())?.to_u32()
+}
+
+pub fn Decoder.i32(mut d: Decoder, data: [u8]) -> i32 fails { Error } {
+    let start = d
+    let n = d.i64(data)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail start.error("integer out of range") }
+    n.to_i32()
 }
 
 pub fn Decoder.i64(mut d: Decoder, data: [u8]) -> i64 fails { Error } {
@@ -209,6 +226,11 @@ impl Cbor for u32 {
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.u32(data)? }
 }
 
+impl Cbor for i32 {
+    fn encode(x: Self, mut e: cbor.Encoder) { e.i64(x.to_i64()) }
+    fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.i32(data)? }
+}
+
 impl Cbor for i64 {
     fn encode(x: Self, mut e: cbor.Encoder) { e.i64(x) }
     fn decode(mut d: Decoder, data: [u8]) -> Self fails { Error } { d.i64(data)? }
@@ -258,10 +280,7 @@ priv fn items<T: Cbor>(mut d: Decoder, data: [u8], len: Option<u64>) -> Vec<T> f
     let out: Vec<T> = []
     match len {
         .Some(n) => { for _ in 0..n { out.push(T.decode(mut d, data)?) } }
-        .None => {
-            while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
-            d.skip(data)?
-        }
+        .None => { while !d.take_break(data)? { out.push(T.decode(mut d, data)?) } }
     }
     out
 }
@@ -278,12 +297,11 @@ priv fn entries<K: Cbor, V: Cbor>(mut d: Decoder, data: [u8], len: Option<u64>) 
             }
         }
         .None => {
-            while !(d.peek(data)? is cbor.Kind.Break) {
+            while !d.take_break(data)? {
                 let k = K.decode(mut d, data)?
                 let v = V.decode(mut d, data)?
                 out.push((move k, move v))
             }
-            d.skip(data)?
         }
     }
     out

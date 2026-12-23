@@ -223,7 +223,6 @@ priv fn map_plan(s: std.meta.Schema, fields: Vec<std.meta.Field>, keys: Vec<u64>
     let some = std.meta.declared_use(s, "pallas.codec.derived.some")?
     let require = std.meta.declared_use(s, "pallas.codec.derived.require")?
     let cursor = std.meta.named_ty(mut b, std.meta.declared_use(s, "pallas.codec.MapFields")?)
-    let u64_ty = std.meta.u64_ty(mut b)
     let opt = option_def(s)?
 
     let (x, e) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
