@@ -1,0 +1,12 @@
+namespace pallas.wallet
+
+/// The CIP-3 Icarus master key of a phrase, which every Shelley wallet uses, and Pallas'
+/// `Bip32PrivateKey.from_bip39_mnenomic`: PBKDF2-HMAC-SHA512 over the phrase's entropy,
+/// 4096 rounds, with `password` as an optional second factor (empty for none, any bytes,
+/// not normalized). Derive child keys with `pallas.crypto.bip32.XPrv.derive`.
+pub fn master_key(phrase: str, password: [u8]) -> pallas.crypto.bip32.XPrv fails { Error } {
+    let entropy = phrase_to_entropy(phrase)?
+    let key = pallas.crypto.bip32.XPrv.from_icarus(entropy, password)
+    std.crypto.Wipe.wipe_in_place(mut entropy)
+    key
+}

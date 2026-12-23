@@ -1,0 +1,155 @@
+/// BIP-39 recovery phrases in English, read as Pallas reads them with the Rust `bip39` crate.
+///
+/// UNAUDITED. Words are looked up by scanning the whole list, so timing shows their number,
+/// their lengths and the outcome, not which words they are. A code point above ASCII is looked
+/// up in the NFKD table by binary search, which timing can show; ASCII phrases skip it. Reading
+/// a phrase copies no word to the heap. Phrases are `str`, which Blood cannot wipe: the caller
+/// owns them, and the entropy, and must wipe the entropy.
+namespace pallas.wallet
+
+/// Why a phrase or its entropy was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The entropy is not 16, 20, 24, 28 or 32 bytes.
+    EntropySize { bytes: u64 }
+    /// The phrase is not 12, 15, 18, 21 or 24 words.
+    WordCount { words: u64 }
+    /// The word at this position, counted from 0, is not in the list.
+    UnknownWord { at: u64 }
+    Checksum
+}
+
+/// The phrase for 16, 20, 24, 28 or 32 bytes of entropy, with single spaces between words.
+pub fn entropy_to_phrase(entropy: [u8]) -> str fails { Error } {
+    let n = entropy.len()
+    if n < 16 || n > 32 || n % 4 != 0 { fail .EntropySize { bytes: n } }
+    let bits: [u8; 64] = [0; 64]
+    defer std.crypto.Wipe.wipe_in_place(mut bits)
+    for i in 0..n { bits[i] = entropy[i] }
+    bits[n] = std.crypto.sha256(entropy)[0]
+    let phrase = std.bytes.Bytes.with_capacity(24 * 9)
+    for w in 0..n / 4 * 3 {
+        let index: u64 = 0
+        for at in 11 * w..11 * w + 11 {
+            let bit = (bits[at / 8].to_u64() >> (7 - at % 8)) & 1
+            index = (index << 1) | bit
+        }
+        let word: u64 = 0
+        for i in 0..2048 {
+            word |= pack(WORDS[i]) & std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(i ^ index))
+        }
+        if w > 0 { phrase.push_byte(' ') }
+        while word != 0 {
+            phrase.push_byte((word >> 56).to_u8())
+            word = word << 8
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move phrase)
+}
+
+/// A new phrase of 12, 15, 18, 21 or 24 words from the system's randomness.
+pub fn generate_phrase(words: u64) -> str needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if words < 12 || words > 24 || words % 3 != 0 { fail .WordCount { words } }
+    let entropy = std.sys.Random.bytes(words / 3 * 4)?
+    defer std.crypto.Wipe.wipe_in_place(mut entropy)
+    entropy_to_phrase(entropy)?
+}
+
+/// The entropy behind a phrase whose checksum holds. As in the `bip39` crate, the phrase is
+/// folded to NFKD (a full-width or ligature spelling of a word is that word) and split at
+/// Unicode white space; words are lower case. The word count is checked before the words.
+pub fn phrase_to_entropy(phrase: str) -> Vec<u8> fails { Error } {
+    let words = Words { packed: [0; 24], count: 0, current: 0, length: 0, bad: false }
+    defer std.mem.volatile_zero_slice(mut words.packed)
+    read_words(phrase, mut words)
+    let n = words.count
+    if n < 12 || n > 24 || n % 3 != 0 { fail .WordCount { words: n } }
+    let bits: [u8; 64] = [0; 64]
+    defer std.crypto.Wipe.wipe_in_place(mut bits)
+    for w in 0..n {
+        let .Some(index) = find(words.packed[w]) else { fail .UnknownWord { at: w } }
+        for b in 0..11 {
+            let at: u64 = 11 * w + b
+            bits[at / 8] |= (((index >> (10 - b)) & 1) << (7 - at % 8)).to_u8()
+        }
+    }
+    // One checksum bit follows every 32 bits of entropy.
+    let size: u64 = n / 3 * 4
+    let sum = std.crypto.sha256(bits[..size])[0]
+    if (sum ^ bits[size]).to_u64() >> (8 - n / 3) != 0 { fail .Checksum }
+    std.slice.to_vec(bits[..size])
+}
+
+/// The words of a phrase as `pack` gives them, 0 for a word no list holds, and how many.
+priv struct Words {
+    packed: [u64; 24]
+    count: u64
+    current: u64
+    length: u64
+    bad: bool
+}
+
+/// Reads the words of `phrase` once folded to NFKD, split at Unicode white space as Rust's
+/// `split_whitespace` does. Words past the 24th are counted, not kept.
+priv fn read_words(phrase: str, mut words: Words) {
+    for c in phrase.chars() {
+        let .Some(at) = nfkd_index(c) else {
+            add_char(mut words, c)
+            continue
+        }
+        for d in NFKD_TO[at].chars() { add_char(mut words, d) }
+    }
+    end_word(mut words)
+}
+
+priv fn add_char(mut words: Words, c: std.text.Char) {
+    if std.text.is_whitespace(c) { return end_word(mut words) }
+    // No listed word has more than eight bytes, a byte above ASCII, or a zero.
+    if words.length < 8 && c < 0x80 && c != 0 {
+        words.current |= c.to_u64() << (56 - 8 * words.length)
+    } else {
+        words.bad = true
+    }
+    words.length += 1
+}
+
+priv fn end_word(mut words: Words) {
+    if words.length == 0 { return }
+    if words.count < 24 { words.packed[words.count] = if words.bad { 0 } else { words.current } }
+    words.count += 1
+    words.current = 0
+    words.length = 0
+    words.bad = false
+}
+
+/// Where `c` is in `NFKD_FROM`. Nothing below 0x80 changes, so that path does not search.
+priv fn nfkd_index(c: u32) -> Option<u64> {
+    if c < 0x80 { return .None }
+    let lo: u64 = 0
+    let hi: u64 = NFKD_FROM.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if NFKD_FROM[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < NFKD_FROM.len() && NFKD_FROM[lo] == c { .Some(lo) } else { .None }
+}
+
+/// The bytes of a listed word, first byte highest, zero-filled to eight.
+priv fn pack(word: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..word.len() { out |= word.byte(i).to_u64() << (56 - 8 * i) }
+    out
+}
+
+/// The place in the list of the word `pack` gave as `want`, scanning all 2048. No word packs
+/// to 0, the mark of a word that cannot be listed.
+priv fn find(want: u64) -> Option<u64> {
+    let index: u64 = 0
+    let found: u64 = 0
+    for i in 0..2048 {
+        let hit = std.crypto.ct_is_zero_u64(pack(WORDS[i]) ^ want)
+        index |= i & std.crypto.ct_mask_u64(hit)
+        found |= hit
+    }
+    if found == 1 { .Some(index) } else { .None }
+}

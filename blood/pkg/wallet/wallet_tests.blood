@@ -1,0 +1,188 @@
+namespace pallas.wallet
+
+priv fn rows(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Vec<str>> = []
+    for line in std.sys.Fs.read_text("pkg/wallet/vectors/$name")?.lines() { out.push(line.split("|")) }
+    out
+}
+
+/// What became of a phrase, in the oracle's words.
+priv fn outcome(phrase: str) -> str {
+    let r = try phrase_to_entropy(phrase)
+    match r {
+        .Ok(entropy) => std.enc.hex_str(entropy)
+        .Err(.WordCount(n)) => "WordCount $n"
+        .Err(.UnknownWord(at)) => "UnknownWord $at"
+        .Err(.Checksum) => "Checksum"
+        .Err(.EntropySize(n)) => "EntropySize $n"
+    }
+}
+
+priv fn count_words(phrase: str) -> u64 {
+    let words = Words { packed: [0; 24], count: 0, current: 0, length: 0, bad: false }
+    read_words(phrase, mut words)
+    words.count
+}
+
+priv fn key_hex(phrase: str, password: [u8]) -> str fails { Error } {
+    let key = master_key(phrase, password)?
+    let hex = std.enc.hex_str(key.key().expose_bytes())
+    hex.push(std.enc.hex_str(key.expose_chain_code()))
+    key.wipe()
+    hex
+}
+
+/// How `master_key` refused `phrase`, or "" if it did not.
+priv fn key_refusal(phrase: str) -> str {
+    let key = master_key(phrase, []) catch {
+        Error.WordCount(n) => { return "WordCount $n" }
+        Error.UnknownWord(at) => { return "UnknownWord $at" }
+        Error.Checksum => { return "Checksum" }
+        Error.EntropySize(n) => { return "EntropySize $n" }
+    }
+    key.wipe()
+    ""
+}
+
+/// How `generate_phrase` refused a length, or "" if it did not.
+priv fn phrase_refusal(words: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let _ = generate_phrase(words) catch {
+        Error.WordCount(n) => { return "WordCount $n" }
+        Error.UnknownWord(at) => { return "UnknownWord $at" }
+        Error.Checksum => { return "Checksum" }
+        Error.EntropySize(n) => { return "EntropySize $n" }
+        _ => ?
+    }
+    ""
+}
+
+test "trezor's BIP-39 vectors, both ways" {
+    provide { std.sys.Host } {
+        let all = rows("bip39.txt")?
+        assert all.len() == 24
+        for f in all {
+            assert entropy_to_phrase(std.enc.hex_decode_vec(f[0])?)? == f[1]
+            assert outcome(f[1]) == f[0]
+        }
+    }
+}
+
+test "good and spoiled phrases end as in the Rust bip39 crate" {
+    provide { std.sys.Host } {
+        let all = rows("phrases.txt")?
+        assert all.len() == 789
+        let good: u64 = 0
+        for f in all {
+            let got = outcome(f[0])
+            std.test.assert_eq(f[0], got, f[1])
+            if got.len() >= 32 {
+                good += 1
+                let entropy = std.enc.hex_decode_vec(got)?
+                assert outcome(entropy_to_phrase(entropy)?) == got
+            }
+        }
+        assert good == 145
+    }
+}
+
+test "CIP-3 Icarus vectors" {
+    let phrase = "eight country switch draw meat scout mystery blade tip drift useless good keep usage title"
+    assert key_hex(phrase, [])?
+        == "c065afd2832cd8b087c4d9ab7011f481ee1e0721e78ea5dd609f3ab3f156d245d176bd8fd4ec60b4731c3918a2a72a0226c0cd119ec35b47e4d55884667f552a23f7fdcd4a10c6cd2c7393ac61d877873e248f417634aa3d812af327ffe9d620"
+    assert key_hex(phrase, b"foo")?
+        == "70531039904019351e1afb361cd1b312a4d0565d4ff9f8062d38acf4b15cce41d7b5738d9c893feea55512a3004acb0d222c35d3e3d5cde943a15a9824cbac59443cf67e589614076ba01e354b1a432e0e6db3b59e37fc56b5fb0222970a010e"
+}
+
+test "master keys agree with Pallas' wallet example" {
+    provide { std.sys.Host } {
+        let all = rows("icarus.txt")?
+        assert all.len() == 15
+        for f in all { assert key_hex(f[0], std.enc.hex_decode_vec(f[1])?)? == f[2] }
+    }
+}
+
+test "a phrase that does not parse gives no master key" {
+    assert key_refusal("abandon abandon") == "WordCount 2"
+    assert key_refusal("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon") == "Checksum"
+    assert key_refusal("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zzz") == "UnknownWord 11"
+}
+
+test "only the five entropy sizes make a phrase" {
+    let entropy: Vec<u8> = []
+    for n in 0..70 {
+        let r = try entropy_to_phrase(entropy)
+        if n == 16 || n == 20 || n == 24 || n == 28 || n == 32 {
+            assert r.is_ok()
+        } else {
+            assert r is .Err(.EntropySize(m)) && m == n
+        }
+        entropy.push(0xff)
+    }
+}
+
+test "generated phrases have the asked length and give back the random bytes" {
+    provide { std.sys.Random.Fixed } {
+        for words in 0..30 {
+            if words >= 12 && words <= 24 && words % 3 == 0 {
+                let phrase = generate_phrase(words)?
+                assert count_words(phrase) == words
+                let want = std.sys.Random.bytes(words / 3 * 4)?
+                assert phrase_to_entropy(phrase)? == want
+            } else {
+                assert phrase_refusal(words)? == "WordCount $words"
+            }
+        }
+    }
+}
+
+test "every listed word is found at its place, and near misses are not" {
+    for i in 0..2048 {
+        assert find(pack(WORDS[i])) is .Some(at) && at == i
+        assert WORDS[i].len() <= 8 && (i == 0 || WORDS[i - 1] < WORDS[i])
+        let one = Words { packed: [0; 24], count: 0, current: 0, length: 0, bad: false }
+        read_words(WORDS[i], mut one)
+        assert one.count == 1 && one.packed[0] == pack(WORDS[i])
+    }
+    assert find(0).is_none()
+    // A word that cannot be listed spoils only itself.
+    let two = Words { packed: [0; 24], count: 0, current: 0, length: 0, bad: false }
+    read_words("\u{e1} abandon abandonabandon zoo", mut two)
+    assert two.count == 4 && two.packed[0] == 0 && two.packed[1] == pack("abandon")
+    assert two.packed[2] == 0 && two.packed[3] == pack("zoo")
+    for bad in ["aband", "abandon\0", "\0abandon", "Abandon", "abandonn", "zoo\0", "\u{e1}baco", "abandonabandon"] {
+        let one = Words { packed: [0; 24], count: 0, current: 0, length: 0, bad: false }
+        read_words(bad, mut one)
+        assert one.count == 1 && find(one.packed[0]).is_none()
+    }
+}
+
+test "words split at any Unicode white space, after NFKD" {
+    assert count_words("\u{a0}a\u{3000}\u{2003}b\r\n\tc \u{85}") == 3
+    assert count_words("") == 0 && count_words(" \u{2003} ") == 0
+    // NFKD of U+00A8 is a space and a combining mark: two words.
+    assert count_words("a\u{a8}b") == 2
+    assert count_words("\u{ff41}\u{fb01}") == 1
+    let many: str = ""
+    for _ in 0..40 { many.push("zoo ") }
+    assert count_words(many) == 40
+}
+
+test "the NFKD table is the crate's, entry by entry" {
+    provide { std.sys.Host } {
+        let all = rows("nfkd.txt")?
+        assert all.len() == NFKD_FROM.len() && all.len() == NFKD_TO.len()
+        for i in 0..all.len() {
+            let from: u64 = 0
+            for k in 0..all[i][0].len() {
+                let .Some(d) = std.enc.hex_nibble(all[i][0].byte(k)) else { fail std.Malformed { at: k } }
+                from = from * 16 + d.to_u64()
+            }
+            assert from == NFKD_FROM[i].to_u64() && (i == 0 || NFKD_FROM[i - 1] < NFKD_FROM[i])
+            assert std.text.from_utf8(std.enc.hex_decode_vec(all[i][1])?)? == NFKD_TO[i]
+            assert nfkd_index(NFKD_FROM[i]) is .Some(at) && at == i
+            let next = NFKD_FROM[i] + 1
+            assert nfkd_index(next).is_none() || (i + 1 < NFKD_FROM.len() && NFKD_FROM[i + 1] == next)
+        }
+        assert nfkd_index(0x7f).is_none() && nfkd_index(0x80).is_none() && nfkd_index(0x10ffff).is_none()
+    }
+}
