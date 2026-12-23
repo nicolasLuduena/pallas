@@ -1,5 +1,6 @@
 /// Every message against Rust Pallas and against `oracle/network/model.py`, a separate reading of
-/// the reference codecs: 24,000 mutations of what Rust encodes, among them every truncation.
+/// the reference codecs: 37,000 mutations of what Rust encodes and of the messages it lacks, among
+/// them every truncation, heads that claim 2^64-1 items or bytes, and 200 levels of nesting anywhere.
 namespace pallas.network
 
 /// The re-encoding of `bytes` if they are a message `M` and nothing else.
@@ -25,8 +26,22 @@ priv fn handshake_again<D: pallas.network.handshake.VersionData>(bytes: [u8]) ->
     if order.is_err() { .None } else { .Some(pallas.codec.to_vec(m)) }
 }
 
+/// The same for the parameters of a version.
+priv fn data_again<D: pallas.network.handshake.VersionData + pallas.codec.Cbor>(version: u64, bytes: [u8]) -> Option<Vec<u8>> {
+    let r = try read_data<D>(version, bytes)
+    if r is .Ok(.Some(x)) { .Some(pallas.codec.to_vec(x)) } else { .None }
+}
+
+priv fn read_data<D: pallas.network.handshake.VersionData>(version: u64, bytes: [u8]) -> Option<D> fails { pallas.codec.Error } { D.read(version, bytes)? }
+
 priv fn reencode(protocol: str, bytes: [u8]) -> Option<Vec<u8>> fails { std.NotFound } {
     match protocol {
+        "data-n2n-7" => data_again<pallas.network.handshake.n2n.VersionData>(7, bytes)
+        "data-n2n-11" => data_again<pallas.network.handshake.n2n.VersionData>(11, bytes)
+        "data-n2n-14" => data_again<pallas.network.handshake.n2n.VersionData>(14, bytes)
+        "data-n2n-17" => data_again<pallas.network.handshake.n2n.VersionData>(17, bytes)
+        "data-n2c-14" => data_again<pallas.network.handshake.n2c.VersionData>(32_782, bytes)
+        "data-n2c-15" => data_again<pallas.network.handshake.n2c.VersionData>(32_783, bytes)
         "handshake-n2n" => handshake_again<pallas.network.handshake.n2n.VersionData>(bytes)
         "handshake-n2c" => handshake_again<pallas.network.handshake.n2c.VersionData>(bytes)
         "chainsync-n2n" => again<pallas.network.chainsync.Message<pallas.network.chainsync.HeaderContent>>(bytes)
@@ -53,8 +68,13 @@ priv fn mutate(sample: Vec<u8>, op: str) -> Vec<u8> fails { std.Malformed, std.O
     let i = std.num.parse_u64(args[0])?
     if kind == 'T' { return sample.view_of()[..i].to_vec() }
     let out = sample.view_of()[..i].to_vec()
+    if kind == 'H' {
+        out.push(std.num.parse_u64(args[1])?.to_u8() << 5 | 27)
+        out.append_copy(Vec.filled(8, 0xffu8))
+    }
+    if kind == 'N' { out.append_copy(Vec.filled(std.num.parse_u64(args[1])?, 0x81u8)) }
     if kind == 'S' || kind == 'I' { out.push(std.num.parse_u64(args[1])?.to_u8()) }
-    let rest = if kind == 'I' { i } else { i + 1 }
+    let rest = if kind == 'I' || kind == 'N' { i } else { i + 1 }
     for k in rest..sample.len() { out.push(sample[k]) }
     out
 }
@@ -89,7 +109,7 @@ test "messages are read and written as the reference and Rust Pallas do" {
                 }
             }
         }
-        assert cases > 24_000
+        assert cases > 37_000
         assert accepted > 1_000
         for b in bad { std.sys.Stdio.eprintln(b) }
         assert bad.is_empty()

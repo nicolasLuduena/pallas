@@ -3,7 +3,9 @@
 //!
 //! `> <protocol> <hex>` gives a sample. The lines after it are mutations of that sample:
 //! `<mutation> <verdict> <re-encoding>`. A mutation is `K` (keep), `T<n>` (first n bytes),
-//! `S<i>:<byte>` (set), `D<i>` (delete), `I<i>:<byte>` (insert). The verdict is `A` for accepted
+//! `S<i>:<byte>` (set), `D<i>` (delete), `I<i>:<byte>` (insert), `H<i>:<major>` (a head of that
+//! major type with length 2^64-1 instead of byte i) or `N<i>:<n>` (n one-element array heads before
+//! byte i). The verdict is `A` for accepted
 //! whole, `P` for accepted with bytes left over, `R` for refused and `!` for a panic. The
 //! re-encoding is `=` when it equals the input and `-` when there is none.
 //!
@@ -87,6 +89,8 @@ where
     }
 }
 
+const NESTING: usize = 200;
+
 fn mutations(sample: &[u8], rng: &mut Rng) -> Vec<(String, Vec<u8>)> {
     let mut out = vec![("K".to_string(), sample.to_vec())];
     // Every truncation.
@@ -112,6 +116,17 @@ fn mutations(sample: &[u8], rng: &mut Rng) -> Vec<(String, Vec<u8>)> {
         let mut m = sample.to_vec();
         m.insert(i, c);
         out.push((format!("I{i}:{c}"), m));
+        for major in 2..6u8 {
+            let mut m = sample[..i].to_vec();
+            m.push(major << 5 | 27);
+            m.extend([0xff; 8]);
+            m.extend(&sample[i + 1..]);
+            out.push((format!("H{i}:{major}"), m));
+        }
+        let mut m = sample[..i].to_vec();
+        m.extend([0x81; NESTING]);
+        m.extend(&sample[i..]);
+        out.push((format!("N{i}:{NESTING}"), m));
     }
     // One item too many.
     let mut m = sample.to_vec();
@@ -318,11 +333,41 @@ fn samples() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     ]
 }
 
+/// Messages Rust Pallas has no way to write: the ones it lacks, and version data by version.
+fn raw_samples() -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    let raw = |x: &[&str]| x.iter().map(|h| hex::decode(h).unwrap()).collect::<Vec<_>>();
+    let id = "aa".repeat(32);
+    vec![
+        ("data-n2n-7", raw(&["821a2d964a09f5"])),
+        ("data-n2n-11", raw(&["841a2d964a09f502f4"])),
+        ("data-n2n-14", raw(&["841a2d964a09f501f4", "8402f400f5"])),
+        ("data-n2n-17", raw(&["851a2d964a09f500f4f5"])),
+        ("data-n2c-14", raw(&["1a2d964a09"])),
+        ("data-n2c-15", raw(&["821a2d964a09f4"])),
+        ("handshake-n2n", raw(&["8200a20e841a2d964a09f400f411851a2d964a09f400f4f5", "8200a118636178"])),
+        ("txsubmission", raw(&[
+            &format!("82019f82820082035820{id}19012cff"),
+            &format!("82029f82005820{id}ff").replace("82005820", "820082005820"),
+            "82039f8200820080ff",
+        ])),
+        ("txmonitor", raw(&[
+            &format!("8207820158{}{id}", "20"),
+            "8206820082009f01ff",
+            "810b",
+            "830c03a26b7472616e73616374696f6e82031864636f7468822001",
+        ])),
+        ("localstate", raw(&["810a", "810b"])),
+        ("localtxsubmission", raw(&["820082008200a0"])),
+    ]
+}
+
 fn generate() {
     let mut rng = Rng(20261222);
     let r = &mut rng;
-    for (name, s) in samples() {
+    for (name, s) in samples().into_iter().chain(raw_samples()) {
         match name {
+            n if n.starts_with("data-n2n") => emit::<n2n::VersionData>(name, s, r),
+            n if n.starts_with("data-n2c") => emit::<n2c::VersionData>(name, s, r),
             "handshake-n2n" => emit::<handshake::Message<n2n::VersionData>>(name, s, r),
             "handshake-n2c" => emit::<handshake::Message<n2c::VersionData>>(name, s, r),
             "chainsync-n2n" => emit::<chainsync::Message<HeaderContent>>(name, s, r),

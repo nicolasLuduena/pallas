@@ -2,13 +2,55 @@
 /// `vectors/cddl_samples.txt` are the ones `oracle/network_cddl` found valid.
 namespace pallas.network
 
+/// Where the item at `at` starts its content: the end of its head, or of its string.
+priv fn past_head(b: [u8], at: u64) -> u64 {
+    let info = b[at].to_u64() % 32
+    let width: u64 = if info < 24 || info == 31 { 0 } else { 1 << (info - 24) }
+    let n = info
+    if width > 0 {
+        n = 0
+        for i in 0..width { n = n * 256 + b[at + 1 + i].to_u64() }
+    }
+    let major = b[at] >> 5
+    at + 1 + width + (if major == 2 || major == 3 { n } else { 0 })
+}
+
+/// Where every item of `b` starts and ends, the nested ones too.
+priv fn items(b: [u8]) -> Vec<(u64, u64)> fails { pallas.codec.Error } {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != 0xff {
+            // `Decoder.skip` finds the end, so it is known to be a whole item.
+            let d = pallas.codec.Decoder.new(b[at..])?
+            d.skip(b[at..])?
+            out.push((at, at + d.at()))
+        }
+        at = past_head(b, at)
+    }
+    out
+}
+
+/// `b` with `middle` in place of the bytes from `from_` to `to`.
+priv fn spliced(b: [u8], from_: u64, to: u64, middle: [u8]) -> Vec<u8> {
+    let out = b[..from_].to_vec()
+    out.append_copy(middle.to_vec())
+    out.append_copy(b[to..].to_vec())
+    out
+}
+
 /// `x` in hex under the name of its schema, after checking that it reads back whole and that no
-/// part of it does.
+/// part of it does, nor with a stray break in place of any item or before it.
 priv fn sample<M: pallas.codec.Cbor + Eq>(schema: str, x: M) -> str needs { std.test.Asserts } fails { pallas.codec.Error } {
     let bytes = pallas.codec.to_vec(x)
     assert pallas.codec.decode_full<M>(bytes)? == x
     for n in 0..bytes.len() {
         assert (try pallas.codec.decode_full<M>(bytes.view_of()[..n])).is_err()
+    }
+    for item in items(bytes)? {
+        for to in [item.0, item.1] {
+            assert (try pallas.codec.decode_full<M>(spliced(bytes, item.0, to, b"\xff"))).is_err()
+        }
     }
     "$schema ${std.enc.hex_str(bytes)}"
 }

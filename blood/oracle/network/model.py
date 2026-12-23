@@ -1,13 +1,16 @@
 """A second, independent reading of the reference codecs, to judge the oracle's mutations by.
 
 Follows the Codec.hs modules of ouroboros-network (9ab0317), the CDDL of cardano-blueprint (0460c5a)
-for headers, points, transactions and ids, and the CDDL of CIP-137, on the primitives of the cborg library: `decodeListLen`, `decodeBytes` and `decodeString` take definite
-lengths only, integers may be of any width, and a message must end where its array ends.
+for headers, points, transactions and ids, and the CDDL of CIP-137, on the primitives of the cborg library: `decodeListLen`, `decodeBytes` and
+`decodeString` take definite lengths only, integers may be of any width, and a message must end where
+its array ends.
 
 Reads the oracle's output and appends a column: `ok`, or why the reference refuses the bytes.
 """
 
 import sys
+
+sys.setrecursionlimit(10_000)
 
 
 class No(Exception):
@@ -336,7 +339,34 @@ def notification(d):
     pick(d, {(2, 0): [d.bool], (3, 1): [msgs, d.bool], (2, 2): [msgs], (1, 3): []})
 
 
+def n2n_data(version):
+    """`nodeToNodeCodecCBORTerm`. Versions below 11, which the reference forgot, are Pallas's."""
+    def run(d):
+        d.array(2 if version < 11 else 4 if version < 17 else 5)
+        d.uint(32)
+        d.bool()
+        if version >= 11:
+            if d.uint() > (2 if version < 13 else 1):
+                raise No("range")
+            d.bool()
+        if version >= 17:
+            d.bool()
+    return run
+
+
+def n2c_data(version):
+    def run(d):
+        if version >= 15:
+            d.array(2)
+        d.uint(32)
+        if version >= 15:
+            d.bool()
+    return run
+
+
 MODELS = {
+    **{f"data-n2n-{v}": n2n_data(v) for v in (7, 11, 14, 17)},
+    **{f"data-n2c-{v}": n2c_data(v) for v in (14, 15)},
     "handshake-n2n": lambda d: handshake(range(7, 18), d),
     "handshake-n2c": lambda d: handshake([1, 4097, *range(32770, 32793)], d),
     "chainsync-n2n": chainsync(header),
@@ -371,6 +401,10 @@ def mutate(sample, op):
         i = int(op[1:])
         return sample[:i] + sample[i + 1 :]
     i, c = map(int, op[1:].split(":"))
+    if op[0] == "H":
+        return sample[:i] + bytes([c << 5 | 27]) + b"\xff" * 8 + sample[i + 1 :]
+    if op[0] == "N":
+        return sample[:i] + b"\x81" * c + sample[i:]
     return sample[:i] + bytes([c]) + sample[i + (op[0] == "S") :]
 
 
