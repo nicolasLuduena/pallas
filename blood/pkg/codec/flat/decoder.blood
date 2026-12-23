@@ -189,6 +189,19 @@ pub fn Decoder.char(mut d: Decoder, data: [u8]) -> u32 fails { Error } {
     fail fault_at(from, .BadChar)
 }
 
+/// A Haskell `String`: a list of characters. Scripts hold `utf8` instead. A surrogate, which a
+/// `str` cannot carry, is a `BadChar`.
+pub fn Decoder.string(mut d: Decoder, data: [u8]) -> str fails { Error } {
+    let out = ""
+    while d.bool(data)? {
+        let from = d
+        let c = d.char(data)?
+        if c >= 0xd800 && c < 0xe000 { fail fault_at(from, .BadChar) }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
 /// Items while a one bit precedes them. Name the types: `d.list<u8, Error>(data) { mut d => .. }`.
 pub fn Decoder.list<T, E>(mut d: Decoder, data: [u8], item: (mut Decoder) -> T fails E) -> Vec<T> fails { Error, E } {
     let out: Vec<T> = []

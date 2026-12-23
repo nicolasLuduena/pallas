@@ -1,0 +1,134 @@
+/// Finds where a CBOR item ends without decoding it, so that a caller can decode a message only
+/// once all of its bytes have arrived. Not a validator: a string may hold any chunks and an
+/// indefinite map an odd number of items, as in Rust Pallas. Decoding refuses those.
+namespace pallas.codec
+
+/// Deepest container nesting the scanner follows. Pallas's recursive types take at most two
+/// containers per level of `MAX_DECODE_DEPTH`, so every value they accept fits, with room
+/// left for the message around it.
+pub const MAX_NESTING: u64 = 4 * MAX_DECODE_DEPTH
+
+/// Marks an open container that ends with a break rather than a count.
+priv const INDEFINITE: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show)
+pub enum ScanError {
+    /// The bytes are not well-formed CBOR.
+    Malformed
+    /// Containers nest deeper than `MAX_NESTING`.
+    TooDeep
+}
+
+/// Incremental scanner over the start of a buffer that only grows at its end. Each byte is read
+/// once, however the buffer grows, and string payloads not at all. After an item is found, the
+/// scanner continues with the one that follows it.
+@derive(Eq, Show)
+pub struct Scanner {
+    /// Bytes of the buffer already consumed.
+    priv pos: u64
+    /// Payload bytes of the current string still to skip.
+    priv skip: u64
+    /// Items each open container still expects, or `INDEFINITE`.
+    priv open: Vec<u64>
+}
+
+pub fn Scanner.new() -> Scanner { Scanner { pos: 0, skip: 0, open: [] } }
+
+priv fn scan_push(mut s: Scanner, items: u64) fails { ScanError } {
+    if s.open.len() >= MAX_NESTING { fail .TooDeep }
+    s.open.push(items)
+}
+
+/// Counts one finished item against its container, closing every container it completes. True
+/// when the finished item is at the top level.
+priv fn scan_item_done(mut s: Scanner) -> bool {
+    while s.open.len() > 0 {
+        let top = s.open.len() - 1
+        if s.open[top] == INDEFINITE { return false }
+        s.open[top] -= 1
+        if s.open[top] > 0 { return false }
+        s.open.truncate(top)
+    }
+    true
+}
+
+/// Continues over `buf`, which starts with every byte passed before. Returns the end offset of
+/// the next complete top-level item, or `.None` when `buf` ends first: call again once more bytes
+/// are appended.
+pub fn Scanner.scan(mut s: Scanner, buf: [u8]) -> Option<u64> fails { ScanError } {
+    // Only a caller that broke the rule above passes less than before.
+    while s.pos <= buf.len() {
+        if s.skip > 0 {
+            let n = std.num.min(s.skip, buf.len() - s.pos)
+            s.pos += n
+            s.skip -= n
+            if s.skip > 0 { return .None }
+            if scan_item_done(mut s) { return .Some(s.pos) }
+            continue
+        }
+        if s.pos == buf.len() { return .None }
+        let major = buf[s.pos] >> 5
+        let info = buf[s.pos] & 0x1f
+
+        if info == 31 {
+            if major >= 2 && major <= 5 {
+                scan_push(mut s, INDEFINITE)?
+            } else {
+                let depth = s.open.len()
+                if major != 7 || depth == 0 || s.open[depth - 1] != INDEFINITE { fail .Malformed }
+                s.open.truncate(depth - 1)
+            }
+            s.pos += 1
+            if major == 7 && scan_item_done(mut s) { return .Some(s.pos) }
+            continue
+        }
+
+        if info > 27 { fail .Malformed }
+        let arg_len: u64 = if info < 24 { 0 } else { 1u64 << (info - 24).to_u64() }
+        // A head split across segments is read again once it is whole.
+        if buf.len() - s.pos - 1 < arg_len { return .None }
+        let arg = info.to_u64()
+        if arg_len > 0 {
+            arg = 0
+            for b in buf[s.pos + 1..s.pos + 1 + arg_len] { arg = (arg << 8) | b.to_u64() }
+        }
+
+        // The position stays at a head that nests too deep.
+        if arg > 0 && major == 4 { scan_push(mut s, std.num.min(arg, INDEFINITE - 1))? }
+        // Counts this large never complete, and stay below the marker.
+        if arg > 0 && major == 5 {
+            scan_push(mut s, if arg > INDEFINITE / 2 { INDEFINITE - 1 } else { arg * 2 })?
+        }
+        s.pos += 1 + arg_len
+        if arg > 0 && (major == 2 || major == 3) {
+            s.skip = arg
+            continue
+        }
+        // A tag's content is the item that follows it.
+        let opened = major == 6 || (arg > 0 && (major == 4 || major == 5))
+        if !opened && scan_item_done(mut s) { return .Some(s.pos) }
+    }
+    .None
+}
+
+/// Bytes consumed so far. After an error, the offset of the byte that could not be scanned.
+pub fn Scanner.position(s: Scanner) -> u64 { s.pos }
+
+/// True when every byte of `buf` is consumed and none is owed to a pending string payload, so
+/// `buf` ends between two items.
+pub fn Scanner.at_boundary(s: Scanner, buf: [u8]) -> bool { s.skip == 0 && s.pos == buf.len() }
+
+/// Accounts for `n` bytes removed from the start of the buffer, so that the next `scan` continues
+/// on the shorter one. `n` must not exceed `position`.
+pub fn Scanner.remove_prefix(mut s: Scanner, n: u64) requires n <= s.pos { s.pos -= n }
+
+/// Releases the memory kept for containers that have closed. Costs time in the containers still
+/// open, so call it after an item ends rather than after every scan.
+pub fn Scanner.shrink_to_fit(mut s: Scanner) {
+    let kept: Vec<u64> = Vec.with_capacity(s.open.len())
+    for items in s.open { kept.push(items) }
+    s.open = kept
+}
+
+/// Open containers the scanner can track before it allocates again.
+pub fn Scanner.capacity(s: Scanner) -> u64 { s.open.cap() }

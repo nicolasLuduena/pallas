@@ -1,0 +1,170 @@
+/// Runs the Flat reader and writer over programs written by the Haskell tools: the Plutus
+/// conformance suite and mainnet validators (`vectors/flat_haskell.txt`). The walk below follows
+/// `UntypedPlutusCore/Core/Instance/Flat.hs` just far enough to touch every bit.
+namespace pallas.codec.flat
+
+/// What is still to be read, as each term is met.
+priv enum Pending {
+    Term
+    /// More terms while a one bit precedes them.
+    Terms
+}
+
+/// Copies one value of the type at `at` in `tags` and returns where that type ends.
+priv fn copy_value(mut d: Decoder, data: [u8], mut e: Encoder, tags: [u8], at: u64) -> u64 fails { Error } {
+    if at >= tags.len() { fail d.error("type cut short") }
+    let tag = tags[at]
+    if tag == 0 {
+        e.integer(d.integer(data)?)
+        return at + 1
+    }
+    if tag == 1 || tag == 8 {
+        e.bytes(d.bytes(data)?)
+        return at + 1
+    }
+    if tag == 2 {
+        e.utf8(d.utf8(data)?)
+        return at + 1
+    }
+    if tag == 3 { return at + 1 }
+    if tag == 4 {
+        e.bool(d.bool(data)?)
+        return at + 1
+    }
+    if tag == 13 {
+        // A Value: a list of currencies, each with a list of names and quantities.
+        while copy_bit(mut d, data, mut e)? {
+            e.bytes(d.bytes(data)?)
+            while copy_bit(mut d, data, mut e)? {
+                e.bytes(d.bytes(data)?)
+                e.integer(d.integer(data)?)
+            }
+        }
+        return at + 1
+    }
+    if tag == 7 && at + 1 < tags.len() && (tags[at + 1] == 5 || tags[at + 1] == 12) {
+        while copy_bit(mut d, data, mut e)? { let _ = copy_value(mut d, data, mut e, tags, at + 2)? }
+        return type_end(d, tags, at + 2)?
+    }
+    if tag == 7 && at + 2 < tags.len() && tags[at + 1] == 7 && tags[at + 2] == 6 {
+        let second = copy_value(mut d, data, mut e, tags, at + 3)?
+        return copy_value(mut d, data, mut e, tags, second)?
+    }
+    fail d.error("no values of type $tag")
+}
+
+/// Where the type at `at` ends: 7 applies the type after it to the one after that.
+priv fn type_end(d: Decoder, tags: [u8], at: u64) -> u64 fails { Error } {
+    let left: u64 = 1
+    let i = at
+    while left > 0 {
+        if i >= tags.len() { fail d.error("type cut short") }
+        if tags[i] == 7 { left += 1 } else { left -= 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn copy_bit(mut d: Decoder, data: [u8], mut e: Encoder) -> bool fails { Error } {
+    let bit = d.bool(data)?
+    e.bool(bit)
+    bit
+}
+
+/// Reads a whole program and writes it back.
+priv fn copy_program(data: [u8]) -> Vec<u8> fails { Error } {
+    let d = Decoder.new()
+    let e = Encoder.new()
+    for _ in 0u64..3 { e.natural(d.natural(data)?)? }
+    let stack: Vec<Pending> = [.Term]
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if stack[top] is .Terms {
+            if !copy_bit(mut d, data, mut e)? {
+                stack.truncate(top)
+                continue
+            }
+        } else {
+            stack.truncate(top)
+        }
+        let tag = d.bits8(data, 4)?
+        e.bits8(4, tag)?
+        if tag == 0 {
+            e.word(d.word(data)?)
+        } else if tag == 1 || tag == 2 || tag == 5 {
+            stack.push(.Term)
+        } else if tag == 3 {
+            stack.push(.Term)
+            stack.push(.Term)
+        } else if tag == 4 {
+            let tags = d.list<u8, Error>(data) { mut inner => inner.bits8(data, 4)? }?
+            e.list<u8, Error>(tags) { t, mut inner => inner.bits8(4, t)? }?
+            if copy_value(mut d, data, mut e, tags, 0)? != tags.len() { fail d.error("type too long") }
+        } else if tag == 7 {
+            e.bits8(7, d.bits8(data, 7)?)?
+        } else if tag == 8 {
+            e.word(d.word(data)?)
+            stack.push(.Terms)
+        } else if tag == 9 {
+            stack.push(.Terms)
+            stack.push(.Term)
+        } else if tag != 6 {
+            fail d.error("unknown term $tag")
+        }
+    }
+    d.finish(data)?
+    Encoder.finish(move e)
+}
+
+priv fn corpus() -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for line in std.sys.Fs.read_text("pkg/codec/vectors/flat_haskell.txt")?.trim().split("\n") {
+        let sides = line.split(" ")
+        out.push((sides[0].clone(), std.enc.hex_decode_vec(sides[1])?))
+    }
+    out
+}
+
+test "Haskell programs survive a round trip" {
+    provide { std.sys.Host } {
+        let programs = corpus()?
+        assert programs.len() == 1840
+        let refused: Vec<str> = []
+        for (name, data) in programs {
+            // Tags of 2^64, for which the suite expects a decoding error.
+            if name.ends_with("/constr-08.flat") || name.ends_with("/constr-09.flat") {
+                assert (try copy_program(data)) is .Err(Error { fault: .IntegerOverflow, .. })
+                refused.push(name.clone())
+                continue
+            }
+            assert copy_program(data)? == data
+        }
+        assert refused.len() == 2
+    }
+}
+
+/// Cuts each program after every byte: always short of input, never anything else. Returns the
+/// number of cuts.
+priv fn check_every_truncation(programs: Vec<(str, Vec<u8>)>, from: u64, to: u64) -> u64 needs { std.test.Asserts } {
+    let cuts: u64 = 0
+    for (name, data) in programs {
+        if data.len() < from || data.len() >= to || name.ends_with("/constr-08.flat") || name.ends_with("/constr-09.flat") {
+            continue
+        }
+        for len in 0..data.len() {
+            assert (try copy_program(data[..len])) is .Err(Error { fault: .EndOfBuffer, .. })
+            cuts += 1
+        }
+    }
+    cuts
+}
+
+test "Haskell programs cut at every byte are refused" {
+    provide { std.sys.Host } { assert check_every_truncation(corpus()?, 0, 1500) == 124198 }
+}
+
+/// The 124 programs of 1.5 KB and more, nearly all of them mainnet validators.
+@tag("slow")
+test "large Haskell programs cut at every byte are refused" {
+    provide { std.sys.Host } { assert check_every_truncation(corpus()?, 1500, std.u64.MAX) == 849332 }
+}

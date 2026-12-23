@@ -1,0 +1,399 @@
+/// Ported from `pallas-codec/src/scan.rs`, plus runs over real blocks and against Rust Pallas.
+namespace pallas.codec
+
+/// Every top-level item end found in one pass over `bytes`.
+priv fn scan_ends(bytes: [u8]) -> Vec<u64> fails { ScanError } {
+    let s = Scanner.new()
+    let out: Vec<u64> = []
+    while s.scan(bytes)? is .Some(end) { out.push(end) }
+    out
+}
+
+/// Splits `bytes`, one item, at every point in turn, then feeds it one byte at a time. The
+/// scanner must report its end once, when the last byte arrives.
+priv fn check_every_split(bytes: [u8]) needs { std.test.Asserts } fails { ScanError } {
+    for split in 0..=bytes.len() {
+        let s = Scanner.new()
+        if split < bytes.len() { assert s.scan(bytes[..split])? is .None }
+        assert s.scan(bytes)? == .Some(bytes.len())
+        assert s.scan(bytes)? is .None
+        assert s.position() == bytes.len() && s.at_boundary(bytes)
+    }
+    check_byte_by_byte(bytes)?
+}
+
+priv fn check_byte_by_byte(bytes: [u8]) needs { std.test.Asserts } fails { ScanError } {
+    let s = Scanner.new()
+    for len in 0..bytes.len() { assert s.scan(bytes[..len])? is .None }
+    assert s.scan(bytes)? == .Some(bytes.len())
+}
+
+priv fn repeated(bytes: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { for b in bytes { out.push(b) } }
+    out
+}
+
+test "scan integers and simple values" {
+    check_every_split(b"\x00")?
+    check_every_split(b"\x17")?
+    check_every_split(b"\x18\x18")?
+    check_every_split(b"\x19\x01\x00")?
+    check_every_split(b"\x1a\x00\x00\x01\x00")?
+    check_every_split(b"\x1b\x00\x00\x00\x00\x00\x00\x01\x00")?
+    check_every_split(b"\x20")?
+    check_every_split(b"\x3b\xff\xff\xff\xff\xff\xff\xff\xff")?
+    check_every_split(b"\xf4")?
+    check_every_split(b"\xf6")?
+    check_every_split(b"\xf8\x20")?
+    check_every_split(b"\xf9\x3c\x00")?
+    check_every_split(b"\xfa\x47\xc3\x50\x00")?
+    check_every_split(b"\xfb\x3f\xf1\x99\x99\x99\x99\x99\x9a")?
+}
+
+test "scan byte and text strings" {
+    check_every_split(b"\x40")?
+    check_every_split(b"\x60")?
+    let long = cbor.Encoder.new()
+    long.bytes(repeated(b"\x07", 300))
+    check_every_split(cbor.Encoder.finish(move long))?
+    let text = cbor.Encoder.new()
+    text.text(std.text.from_utf8(repeated(b"x", 70))?)
+    check_every_split(cbor.Encoder.finish(move text))?
+    // Indefinite byte and text strings made of chunks.
+    check_every_split(b"\x5f\x42\x01\x02\x41\x03\xff")?
+    check_every_split(b"\x7f\x61a\x60\xff")?
+    check_every_split(b"\x5f\xff")?
+}
+
+test "scan skips a long string payload" {
+    let e = cbor.Encoder.new()
+    e.bytes(repeated(b"\xff", 100_000))
+    let bytes = cbor.Encoder.finish(move e)
+    assert scan_ends(bytes)? == [bytes.len()]
+}
+
+test "scan definite and indefinite arrays" {
+    check_every_split(b"\x80")?
+    check_every_split(b"\x83\x01\x02\x03")?
+    check_every_split(b"\x9f\xff")?
+    check_every_split(b"\x9f\x01\x82\x02\x03\xff")?
+    let e = cbor.Encoder.new()
+    e.array(30)
+    for i in 0u64..30 { e.u64(i * 1_000_000) }
+    check_every_split(cbor.Encoder.finish(move e))?
+}
+
+test "scan definite and indefinite maps" {
+    check_every_split(b"\xa0")?
+    check_every_split(b"\xa2\x01\x02\x03\x04")?
+    check_every_split(b"\xbf\xff")?
+    check_every_split(b"\xbf\x01\x80\x61k\xa1\x00\x00\xff")?
+}
+
+test "scan tags" {
+    check_every_split(b"\xc0\x00")?
+    check_every_split(b"\xd8\x18\x43\x01\x02\x03")?
+    check_every_split(b"\xd9\x01\x02\xc1\x82\x00\x00")?
+    check_every_split(b"\x81\xd8\x79\x9f\xff")?
+}
+
+test "scan nested items" {
+    check_every_split(b"\x82\x00\xa1\x07\x9f\x83\x01\x40\x5f\x41\x09\xff\xbf\xff\xff")?
+    // A handshake proposal: [0, {version: data}].
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(0)
+    e.map(2)
+    e.u64(13)
+    e.array(4)
+    e.u64(764824073)
+    e.bool(false)
+    e.u64(0)
+    e.bool(false)
+    e.u64(14)
+    e.array(4)
+    e.u64(764824073)
+    e.bool(true)
+    e.u64(1)
+    e.bool(false)
+    check_every_split(cbor.Encoder.finish(move e))?
+}
+
+test "scan several items in one buffer" {
+    let bytes: Vec<u8> = b"\x83\x01\x02\x03\x00\x82\x9f\xff\x40\x81"
+    assert scan_ends(bytes)? == [4u64, 5, 9]
+
+    // The last item finishes once its bytes arrive.
+    let s = Scanner.new()
+    while s.scan(bytes)?.is_some() {}
+    bytes.push(0)
+    assert s.scan(bytes)? == .Some(11)
+}
+
+test "scan waits on huge declared counts" {
+    for opener in [0x9bu8, 0xbb, 0x5b, 0x7b] {
+        let bytes: Vec<u8> = [0x82, 0x00, opener]
+        for b in repeated(b"\xff", 8) { bytes.push(b) }
+        for b in repeated(b"\x00", 4096) { bytes.push(b) }
+        assert scan_ends(bytes)?.is_empty()
+        assert scan_ends(bytes[2..])?.is_empty()
+    }
+    // The largest map count that doubles without reaching the marker, the first that does, and the
+    // array count equal to it, which Rust takes for an indefinite array.
+    let heads: [[u8]; 3] = [
+        b"\xbb\x7f\xff\xff\xff\xff\xff\xff\xff", b"\xbb\x80\x00\x00\x00\x00\x00\x00\x00",
+        b"\x9b\xff\xff\xff\xff\xff\xff\xff\xff",
+    ]
+    for half in heads {
+        let s = Scanner.new()
+        assert s.scan(half)? is .None
+        // A break may only close an indefinite container.
+        let closed: Vec<u8> = std.slice.to_vec(half)
+        closed.push(0xff)
+        assert (try s.scan(closed)) is .Err(ScanError.Malformed)
+    }
+}
+
+test "scan follows nesting up to the cap" {
+    assert MAX_NESTING == 65_536
+    for opener in [0x81u8, 0x9f] {
+        let bytes = repeated([opener], MAX_NESTING)
+        bytes.push(0)
+        if opener == 0x9f { for _ in 0..MAX_NESTING { bytes.push(0xff) } }
+        assert scan_ends(bytes)? == [bytes.len()]
+    }
+}
+
+test "scan refuses nesting beyond the cap" {
+    for opener in [0x81u8, 0x9f, 0xa1, 0xbf, 0x5f, 0x7f] {
+        let bytes = repeated([opener], MAX_NESTING + 1)
+        let s = Scanner.new()
+        assert (try s.scan(bytes)) is .Err(ScanError.TooDeep)
+        assert s.position() == MAX_NESTING
+        assert (try s.scan(bytes)) is .Err(ScanError.TooDeep)
+    }
+    // Tags do not count as nesting.
+    let bytes = repeated(b"\xc0\x81", MAX_NESTING)
+    bytes.push(0)
+    assert scan_ends(bytes)? == [bytes.len()]
+}
+
+test "scan refuses malformed heads" {
+    let heads: [[u8]; 7] = [b"\x1c", b"\x1f", b"\x3f", b"\xdf", b"\xfc", b"\xff", b"\x82\x00\xff"]
+    for bytes in heads { assert (try scan_ends(bytes)) is .Err(ScanError.Malformed) }
+}
+
+test "scan errors leave the position at the offending byte" {
+    let cases: [[u8]; 3] = [b"\x82\x00\xff", b"\x81\x1c", b"\x9f\x3f"]
+    let at = [2u64, 1, 1]
+    for i in 0u64..3 {
+        let s = Scanner.new()
+        assert (try s.scan(cases[i])) is .Err(ScanError.Malformed)
+        assert s.position() == at[i]
+    }
+}
+
+test "scan boundary excludes split heads and pending strings" {
+    let s = Scanner.new()
+    let head: Vec<u8> = b"\x83\x01\x19\x00"
+    assert s.scan(head[..2])? is .None
+    assert s.at_boundary(head[..2])
+    assert s.scan(head)? is .None
+    assert !s.at_boundary(head)
+
+    let t = Scanner.new()
+    let text: Vec<u8> = b"\x82\x01\x43\x00"
+    assert t.scan(text)? is .None
+    assert !t.at_boundary(text)
+}
+
+test "scan is linear in the input" {
+    // A never-ending map fed one byte at a time. The Rust test times this; here a rescan of what
+    // came before would take some 5e11 steps and never finish.
+    let bytes: Vec<u8> = b"\x82\x00\xbb\xff\xff\xff\xff\xff\xff\xff\xff"
+    for _ in 0u64..1_048_576 { bytes.push(0) }
+    let s = Scanner.new()
+    for len in 0..=bytes.len() { assert s.scan(bytes[..len])? is .None }
+    assert s.at_boundary(bytes)
+}
+
+test "scan continues after a removed prefix" {
+    let s = Scanner.new()
+    assert s.scan(b"\x83\x01\x02\x03\x82\x01")? == .Some(4)
+    assert s.scan(b"\x83\x01\x02\x03\x82\x01")? is .None
+    s.remove_prefix(4)
+    assert s.position() == 2
+    assert s.scan(b"\x82\x01\x02")? == .Some(3)
+}
+
+test "scan given less than before waits" {
+    // Rust underflows here in the middle of a string and waits otherwise.
+    let s = Scanner.new()
+    assert s.scan(b"\x82\x01\x43\x00")? is .None
+    assert s.scan(b"\x82")? is .None
+    assert s.position() == 4
+}
+
+test "scan shrinking releases closed containers and keeps open ones" {
+    // A deep item that ends, then the start of a shallow one that still expects two items.
+    let bytes = repeated(b"\x81", 10_000)
+    for b in b"\x00\x83\x01" { bytes.push(b) }
+    let s = Scanner.new()
+    assert s.scan(bytes)? == .Some(10_001)
+    assert s.scan(bytes)? is .None
+    assert s.capacity() >= 10_000
+    s.shrink_to_fit()
+    assert s.capacity() < 10
+    bytes.push(2)
+    assert s.scan(bytes)? is .None
+    bytes.push(3)
+    assert s.scan(bytes)? == .Some(bytes.len())
+}
+
+test "scan agrees with Rust Pallas on hostile input" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("pkg/codec/vectors/scan.txt")?.trim().split("\n")
+        assert lines.len() == 4000
+        for line in lines {
+            let want = line.split(" ")
+            let bytes = std.enc.hex_decode_vec(want[0])?
+            // Whole, and one byte at a time: the same ends and the same final state.
+            for step in [bytes.len(), 1] {
+                let s = Scanner.new()
+                let ends = ""
+                let status = "none"
+                let len = step
+                while len <= bytes.len() && status == "none" {
+                    let more = true
+                    while more {
+                        let r = try s.scan(bytes[..len])
+                        more = false
+                        if r is .Ok(.Some(end)) {
+                            if !ends.is_empty() { ends.push(",") }
+                            ends.push_u64(end)
+                            more = true
+                        }
+                        if r is .Err(ScanError.Malformed) { status = "malformed" }
+                        if r is .Err(ScanError.TooDeep) { status = "deep" }
+                    }
+                    len += step
+                }
+                if ends.is_empty() { ends = "-" }
+                assert ends == want[1] && status == want[2]
+                assert std.text.show(s.position()) == want[3]
+                assert (if s.at_boundary(bytes) { "true" } else { "false" }) == want[4]
+            }
+        }
+    }
+}
+
+/// Every `.block` file of the shared vectors, decoded from hex.
+priv fn all_blocks() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("../test_data")? {
+        if entry.name.ends_with(".block") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let out: Vec<Vec<u8>> = []
+    for name in names {
+        out.push(std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/$name")?.trim())?)
+    }
+    out
+}
+
+/// Every block of the immutable-database chunks, which hold them back to back, as the decoder
+/// finds them.
+priv fn all_chunks() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Vec<u8>> = []
+    for name in ["01285", "01836", "02019"] { out.push(std.sys.Fs.read("../test_data/$name.chunk")?) }
+    out
+}
+
+test "scan finds the end of every block" {
+    provide { std.sys.Host } {
+        let blocks = all_blocks()?
+        assert blocks.len() == 72
+        for bytes in blocks {
+            // The whole-buffer decoder is the judge of where the block ends.
+            let d = Decoder.new(bytes)?
+            d.skip(bytes)?
+            assert d.at() == bytes.len()
+            check_byte_by_byte(bytes)?
+        }
+    }
+}
+
+test "scan finds the end of every block in a chunk" {
+    provide { std.sys.Host } {
+        let total: u64 = 0
+        for bytes in all_chunks()? {
+            let d = Decoder.new(bytes)?
+            let want: Vec<u64> = []
+            while d.at() < bytes.len() {
+                d.skip(bytes)?
+                want.push(d.at())
+            }
+            total += want.len()
+            assert scan_ends(bytes)? == want
+            // Fed one byte at a time, each end shows up with its last byte.
+            let s = Scanner.new()
+            let next: u64 = 0
+            for len in 0..=bytes.len() {
+                if s.scan(bytes[..len])? is .Some(end) {
+                    assert end == len && want[next] == end
+                    next += 1
+                    assert s.scan(bytes[..len])? is .None
+                }
+            }
+            assert next == want.len()
+        }
+        assert total > 100
+    }
+}
+
+/// Every way to cut each block in two, the first part scanned afresh and the scanner then handed
+/// the whole. Returns the number of cuts.
+priv fn check_every_cut(blocks: Vec<Vec<u8>>) -> u64 needs { std.test.Asserts } fails { ScanError } {
+    let cuts: u64 = 0
+    for bytes in blocks {
+        for split in 0..=bytes.len() {
+            let s = Scanner.new()
+            if split < bytes.len() { assert s.scan(bytes[..split])? is .None }
+            assert s.scan(bytes)? == .Some(bytes.len())
+            cuts += 1
+        }
+    }
+    cuts
+}
+
+test "scan every split point of small blocks" {
+    provide { std.sys.Host } {
+        let blocks = all_blocks()?
+        blocks.retain { b => b.len() < 2_000 }
+        assert blocks.len() == 28
+        assert check_every_cut(blocks)? == 37433
+    }
+}
+
+/// 2.8e9 steps, since every cut scans its whole block again.
+@tag("slow")
+test "scan every split point of every block" {
+    provide { std.sys.Host } {
+        let blocks = all_blocks()?
+        blocks.retain { b => b.len() < 100_000 }
+        assert blocks.len() == 71
+        assert check_every_cut(blocks)? == 722943
+    }
+}
+
+/// The same over the 648 KB block: 14e9 steps, 648,088 scans of 21,617 heads each.
+@tag("slow")
+test "scan every split point of the genesis block" {
+    provide { std.sys.Host } {
+        let blocks = all_blocks()?
+        blocks.retain { b => b.len() >= 100_000 }
+        assert blocks.len() == 1
+        assert check_every_cut(blocks)? == 648_088
+    }
+}

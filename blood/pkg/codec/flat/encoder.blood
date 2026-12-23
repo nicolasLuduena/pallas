@@ -109,6 +109,15 @@ pub fn Encoder.char(mut e: Encoder, x: u32) fails { Error } {
     e.word(x.to_u64())
 }
 
+/// A Haskell `String`: a list of characters. Scripts hold `utf8` instead.
+pub fn Encoder.string(mut e: Encoder, x: str) {
+    for c in x.chars() {
+        e.bool(true)
+        e.word(c.to_u64())
+    }
+    e.bool(false)
+}
+
 /// A one bit before each item and a zero bit after the last. Name the types, as in `Decoder.list`.
 pub fn Encoder.list<T, E>(mut e: Encoder, items: [T], item: (T, mut Encoder) -> () fails E) fails E {
     for x in items {

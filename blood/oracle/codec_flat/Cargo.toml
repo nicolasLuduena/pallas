@@ -1,4 +1,6 @@
-# cargo run > ../../pkg/codec/vectors/flat.txt (set CARGO_TARGET_DIR to a folder outside the repository)
+# Prints the vectors of blood/pkg/codec/vectors: `cargo run --bin encode > flat.txt`,
+# `--bin decode > flat_decode.txt` and `--bin scan > scan.txt`. Set CARGO_TARGET_DIR to a folder
+# outside the repository.
 [package]
 name = "codec-flat-oracle"
 version = "0.0.0"
