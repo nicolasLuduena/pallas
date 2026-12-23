@@ -1,0 +1,14 @@
+[package]
+name = "primitives-eras-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Keeps this generator out of the Pallas workspace one level up.
+[workspace]
+
+[dependencies]
+hex = "0.4"
+pallas-codec = { path = "../../../pallas-codec" }
+pallas-crypto = { path = "../../../pallas-crypto" }
+pallas-primitives = { path = "../../../pallas-primitives" }
