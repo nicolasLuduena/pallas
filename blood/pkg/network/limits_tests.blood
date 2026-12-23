@@ -119,3 +119,34 @@ test "a server stops buffering a proposal that never ends" {
         assert sp.buffered() <= 5_760 + 2 * 65_536
     }
 }
+
+priv fn nested(prefix: [u8], opener: u8, depth: u64, closed: bool) -> Vec<u8> {
+    let out = prefix.to_vec()
+    out.append_copy(Vec.filled(depth, opener))
+    if opener != 0x9f { out.push(0x00) }
+    if opener == 0x9f && closed { out.append_copy(Vec.filled(depth, 0xffu8)) }
+    out
+}
+
+priv fn reads<M: pallas.codec.Cbor>(bytes: [u8]) -> bool { (try pallas.codec.decode_full<M>(bytes)).is_ok() }
+
+test "nesting never traps, wherever a message has room for any CBOR" {
+    // A million arrays of one, open arrays, and tags.
+    for opener in [0x81u8, 0x9f, 0xc1] {
+        for closed in [false, true] {
+            // Query, result, version data, an unknown version and its data, a Byron transaction and
+            // a rejection.
+            for depth in [100u64, 1_000_000] {
+                let fine = depth == 100 && (closed || opener != 0x9f)
+                assert reads<pallas.network.localstate.Message>(nested(b"\x82\x03", opener, depth, closed)) == fine
+                assert reads<pallas.network.localstate.Message>(nested(b"\x82\x04", opener, depth, closed)) == fine
+                assert reads<pallas.network.handshake.Message>(nested(b"\x83\x01\x0e", opener, depth, closed)) == fine
+                assert reads<pallas.network.handshake.Message>(nested(b"\x82\x00\xa1\x18\x63", opener, depth, closed)) == fine
+                assert reads<pallas.network.handshake.Message>(nested(b"\x82\x00\xa1\x60", opener, depth, closed)) == fine
+                assert reads<pallas.network.localtxsubmission.Message<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>>(nested(b"\x82\x00\x82\x00", opener, depth, closed)) == fine
+                assert reads<pallas.network.localtxsubmission.Message<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>>(nested(b"\x82\x02", opener, depth, closed)) == fine
+                assert reads<pallas.network.txsubmission.Message<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>>(nested(b"\x82\x03\x9f\x82\x00", opener, depth, closed)) == false
+            }
+        }
+    }
+}

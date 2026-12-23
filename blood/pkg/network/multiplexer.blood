@@ -187,8 +187,10 @@ priv fn deliver(mut c: Ingress, payload: [u8]) fails { Error } {
 /// Looks for the end of the first message, which may have at most `limit` bytes.
 priv fn scan(mut c: Ingress, limit: u64) fails { Error } {
     let have = c.buf.len() - c.at
-    let found = c.scanner.scan(c.buf.view_range(c.at, c.buf.len())) catch {
-        e => fail .Decoding(std.text.show(e))
+    let found = c.end
+    // The scanner starts on the next item when asked again after it found an end.
+    if found.is_none() {
+        found = c.scanner.scan(c.buf.view_range(c.at, c.buf.len())) catch { e => fail .Decoding(std.text.show(e)) }
     }
     let seen = found ?? have
     if seen > limit { fail .MessageTooLarge { limit, seen } }

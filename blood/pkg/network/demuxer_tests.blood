@@ -314,3 +314,137 @@ test "a large message in small segments" {
     let got: Option<pallas.codec.Bytes> = d.take(q)?
     assert got is .Some(b) && b.len() == body.len()
 }
+
+/// What becomes of a message `M` that arrives as `parts`: taken, refused, or `.None` while more is
+/// waited for.
+priv fn arrives<M: pallas.codec.Cbor>(parts: Vec<Vec<u8>>) -> Option<Result<M, Error>> {
+    let r = try {
+        let d = Demuxer.new()
+        let q = d.subscribe(2, 100_000)
+        d.expect(q, .Some(65_535))?
+        for p in parts { d.push(segment(2, p))? }
+        d.take<M>(q)?
+    }
+    match move r {
+        .Ok(.Some(m)) => .Some(.Ok(move m))
+        .Ok(.None) => .None
+        .Err(e) => .Some(.Err(e))
+    }
+}
+
+// Rust Pallas lets each decoder say where its message ends, so it takes messages whose array holds
+// more or fewer items than its head says. Here, as in the reference, a message is one CBOR item, and
+// its decoder must agree. These are the inputs of the Rust tests that depend on the difference.
+test "a message is one item, whatever its decoder thinks" {
+    // An array of three that holds two items, as old encoders wrote this reply: still incomplete.
+    assert arrives<pallas.network.localmsgnotification.Message>([[0x83, 0x02, 0x9f, 0xff]]).is_none()
+    let splits: Vec<Vec<Vec<u8>>> = [[[0x83, 0x02, 0x9f], [0xff]], [[0x83], [0x02, 0x9f, 0x01, 0x02, 0xff]]]
+    for parts in splits {
+        assert arrives<pallas.network.localmsgnotification.Message>(parts).is_none()
+    }
+    // The same with the item that was missing is a message of the wrong length.
+    assert arrives<pallas.network.localmsgnotification.Message>([[0x83, 0x02, 0x9f, 0xff, 0x00]]) is .Some(.Err(.Decoding(_)))
+    // A break inside a definite array is no CBOR, even where a decoder would stop before it.
+    assert arrives<pallas.network.localmsgnotification.Message>([[0x83, 0x02, 0x40, 0xff]]) is .Some(.Err(.Decoding(_)))
+
+    // Keep-alives nested as the third item, which is none, of the one before.
+    let nested: Vec<u8> = []
+    for _ in 0..13_106 { nested.append_copy([0x83, 0x00, 0x19, 0x00, 0x01]) }
+    nested.append_copy([0x82, 0x00, 0x19, 0x00, 0x01])
+    assert nested.len() == 65_535
+    assert arrives<pallas.network.keepalive.Message>([move nested]) is .Some(.Err(.Decoding(_)))
+
+    // A list of ids that goes on after the end of its array.
+    let ids: Vec<Vec<u8>> = [[0x82, 0x01, 0x81, 0x80, 0x84, 0x00], [0x40, 0x05, 0x07]]
+    assert arrives<pallas.network.txsubmission.Message<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>>(ids) is .Some(.Err(.Decoding(_)))
+}
+
+test "a proposal split before a field nobody reads waits for it" {
+    let d = Demuxer.new()
+    let q = d.subscribe(0, 100_000)
+    // Version 17 with five parameters, without the last.
+    let head: Vec<u8> = [0x82, 0x00, 0xa1, 0x11, 0x85, 0x1a, 0x2d, 0x96, 0x4a, 0x09, 0xf4, 0x01, 0xf4]
+    let second = head.clone()
+    second.push(0xf4)
+    d.expect(q, .Some(5_760))?
+    d.push(segment(0, head))?
+    assert !d.has_message(q)
+    d.push(segment(0, b"\xf4"))?
+    d.push(segment(0, second))?
+    for _ in 0..2 {
+        d.expect(q, .Some(5_760))?
+        let m: Option<pallas.network.handshake.Message> = d.take(q)?
+        assert m is .Some(.Propose(t)) && t.values.len() == 1 && t.values[0].0 == 17
+    }
+    assert d.buffered() == 0
+}
+
+test "announcing the same wait again changes only its limit" {
+    let d = Demuxer.new()
+    let q = d.subscribe(2, 100)
+    d.expect(q, .Some(10))?
+    d.push(segment(2, b"\x82\x01\x02\x05"))?
+    d.expect(q, .Some(10))?
+    d.expect(q, .Some(3))?
+    assert (try d.expect(q, .Some(2))) is .Err(e) && e == .MessageTooLarge { limit: 2, seen: 3 }
+    let pair: Option<Vec<u64>> = d.take(q)?
+    assert pair == .Some([1, 2])
+    // Halfway through a message too.
+    d.expect(q, .Some(10))?
+    assert d.take<u64>(q)? == .Some(5)
+    d.push(segment(2, b"\x82\x01"))?
+    d.expect(q, .Some(10))?
+    d.expect(q, .Some(10))?
+    d.push(segment(2, b"\x03"))?
+    assert d.take<Vec<u64>>(q)? == .Some([1, 3])
+}
+
+/// Pushes `bytes` in segments of 16 bytes and returns how long that took.
+priv fn trickle(mut d: Demuxer, protocol: u16, bytes: [u8]) -> u64 needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(bytes.len(), at + 16)
+        d.push(segment(protocol, bytes[at..end]))?
+        at = end
+    }
+    std.sys.Clock.now() - start
+}
+
+// Two megabytes in 16-byte segments, as in the Rust tests, with their bound of 20 seconds: scanning
+// again from the start for every segment would read 137 GB.
+test "receiving is linear in the message size" {
+    provide { std.sys.Clock.Live } {
+        // A version table that never ends.
+        let table: Vec<u8> = [0x82, 0x00, 0xbf]
+        while table.len() < 2_097_152 { table.append_copy([0x07, 0x82, 0x01, 0xf4]) }
+        let d = Demuxer.new()
+        let q = d.subscribe(0, 100_000)
+        d.expect(q, .Some(4_000_000))?
+        assert trickle(mut d, 0, table)? < 20 * pallas.network.SECOND
+        assert !d.has_message(q) && d.buffered() == table.len()
+
+        // Ids that are complete but for the last byte.
+        let count: u64 = 400_000
+        let ids: Vec<u8> = [0x82, 0x01, 0x9a, 0x00, 0x06, 0x1a, 0x80]
+        for _ in 0..count { ids.append_copy([0x82, 0x82, 0x00, 0x40, 0x00]) }
+        let _ = ids.pop()?
+        let e = Demuxer.new()
+        let r = e.subscribe(4, 100_000)
+        e.expect(r, .Some(2_500_000))?
+        assert trickle(mut e, 4, ids)? < 20 * pallas.network.SECOND
+        assert !e.has_message(r) && e.buffered() == ids.len()
+
+        // Ids that are complete, in an array whose third item never ends.
+        let open: Vec<u8> = [0x83, 0x01, 0x9a, 0x00, 0x03, 0x0d, 0x40]
+        for _ in 0..200_000 { open.append_copy([0x82, 0x82, 0x00, 0x40, 0x00]) }
+        open.push(0x9f)
+        while open.len() < 2_499_984 { open.push(0x00) }
+        let f = Demuxer.new()
+        let s = f.subscribe(4, 100_000)
+        f.expect(s, .Some(2_500_000))?
+        assert trickle(mut f, 4, open)? < 20 * pallas.network.SECOND
+        assert !f.has_message(s)
+        assert why(try f.push(segment(4, Vec.filled(17, 0x00u8)))) == .Some(.MessageTooLarge { limit: 2_500_000, seen: 2_500_001 })
+    }
+}
