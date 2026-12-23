@@ -163,7 +163,7 @@ priv fn check_corpus(step: u64) -> u64
     done
 }
 
-test "node arithmetic: every 50th of the 100,000 rows, and every deep comparison" {
+test "node arithmetic sample: 2,028 of the 100,000 rows, every 50th and all 29 deep ones" {
     provide { std.sys.Host } { assert check_corpus(50)? == 2028 }
 }
 
@@ -179,12 +179,7 @@ test "the C corpus is the pinned one" {
     }
 }
 
-/// Too slow for every run: without `PALLAS_FULL=1` it takes 39 rows, and says so.
+@tag("slow")
 test "full node arithmetic: all 100,000 rows" {
-    provide { std.sys.Host } {
-        let full = (std.sys.Env.var("PALLAS_FULL") ?? "") == "1"
-        let done = check_corpus(if full { 1 } else { 10_000 })?
-        assert done == (if full { 100_000 } else { 39 })
-        std.sys.Stdio.eprintln("full node arithmetic: $done of 100000 rows, PALLAS_FULL=1 takes all")
-    }
+    provide { std.sys.Host } { assert check_corpus(1)? == 100_000 }
 }

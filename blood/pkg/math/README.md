@@ -18,11 +18,11 @@ Two of the differences from Rust Pallas change results: see `DEVIATIONS.md`.
 ## Tests
 
 `vectors/` holds the whole data set of `pallas-math/tests/data`, made by the Haskell node. The
-default run takes every 50th of its 100,000 arithmetic rows and all the rows whose comparison went
-deep. For all of them, about 20 seconds of CPU:
+default run takes 2,028 of its 100,000 arithmetic rows: every 50th, and all 29 whose comparison took
+three iterations or more. The test tagged `slow` takes all of them, in about 20 seconds of CPU:
 
 ```sh
-PALLAS_FULL=1 blood test pkg/math -k "full node arithmetic" --release --show-output
+blood test pkg/math --tag slow --release --timeout 3600
 ```
 
 `oracle/math` makes the two other files. `rust-ops.tsv` is Rust Pallas. `ledger-model.tsv` comes from

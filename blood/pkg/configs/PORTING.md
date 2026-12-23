@@ -12,7 +12,7 @@ Test files: `D` is `differential_tests.blood`, `S` `shelley_tests`, `A` `alonzo_
 | `From<SoftForkRule> for (u64, u64, u64)` | missing | read the three fields |
 | `from_file` | ported | `from_file`, and `from_json` |
 | `GenesisUtxo`, `genesis_avvm_utxos`, `genesis_non_avvm_utxos`, `genesis_utxos` | missing | need `pallas_addresses`, which has not landed; `vectors/utxos.tsv` waits for them |
-| `test_preview_json_loads`, `test_mainnet_json_loads` | ported | D "every field of every genesis equals what Rust Pallas reads" |
+| `test_preview_json_loads`, `test_mainnet_json_loads` | ported | D "every field but the relays equals what Rust Pallas reads, in all 15 genesis files" |
 | `test_preview_non_avvm_utxos`, `test_mainnet_avvm_utxos` | missing | with the functions above |
 
 ## `src/shelley.rs`
@@ -89,4 +89,7 @@ Test files: `D` is `differential_tests.blood`, `S` `shelley_tests`, `A` `alonzo_
 ## Added
 
 Exact numbers, every cut of four files, repeated keys, deep nesting and long numbers in
-`json_tests.blood`; 13,376 edits and 440 fields against Rust Pallas in D.
+`json_tests.blood`; 13,376 edits and 440 fields against Rust Pallas in D. The edits cover at most two
+entries of a list and of a map with more than 40.
+
+No test is tagged `slow`, and none depends on the environment.

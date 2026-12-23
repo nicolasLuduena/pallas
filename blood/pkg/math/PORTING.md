@@ -19,11 +19,11 @@ Tests without a file are in `fixed_tests.blood`.
 | `test_fixed_precision_exp` | ported | "exp of one is e" |
 | `test_fixed_precision_mul`, `_div`, `_sub` | ported | "mul, div and sub match the Rust tests" |
 | `test_fixed_precision_round`, `_floor`, `_ceil`, `_trunc` | ported | "rounding matches the Rust tests on both signs" |
-| `golden_tests` | ported | `node_parity_tests.blood`: "full node arithmetic: all 100,000 rows" with `PALLAS_FULL=1`; every 50th row and all 29 deep ones by default; "the C corpus is the pinned one" |
+| `golden_tests` | ported | `node_parity_tests.blood`: "full node arithmetic: all 100,000 rows", tagged `slow`; by default "node arithmetic sample: 2,028 of the 100,000 rows, ..."; "the C corpus is the pinned one" |
 | `ln_of_0_should_be_undefined`, `ln_of_negative_should_be_undefined` | ported | "ln of zero or less fails" |
 | `pow_of_zero_to_any_positive_power_should_be_zero` | ported | "powers of zero are zero, as in the ledger", 8 seeds |
 | `pow_of_zero_to_neg_power_should_be_undefined` | replaced | same test: the ledger answers zero |
-| `pow_of_any_to_power_0_should_be_1` | ported | "any power zero is one, and a negative base survives power one" |
+| `pow_of_any_to_power_0_should_be_1` | ported | "any power zero is one, and a negative base survives power one", 8 values instead of random ones |
 | `pow_of_any_to_power_1_should_be_same` | replaced | negative bases there; positive ones follow the ledger in "power one goes through ln and exp, as in the ledger" |
 | `pow_to_positive_times_pow_to_negative_should_be_1` | ported | "a power times its reciprocal is near one", all 250 pairs instead of random ones |
 
@@ -58,3 +58,9 @@ Tests without a file are in `fixed_tests.blood`.
 - "node leader checks": all 648 rows of `node-vectors.tsv`, which no Rust test reads.
 - "Rust Pallas: every operation ...": 32,136 rows from `oracle/math`, accepting and refusing.
 - "the ledger's algorithm: ...": 17,875 rows from `oracle/math/nonintegral.py`.
+
+## Slow tests
+
+| Test | Tag | Quicker sibling |
+|---|---|---|
+| "full node arithmetic: all 100,000 rows" | `slow` | "node arithmetic sample: 2,028 of the 100,000 rows, every 50th and all 29 deep ones" |
