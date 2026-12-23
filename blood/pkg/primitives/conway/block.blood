@@ -1,0 +1,131 @@
+namespace pallas.primitives.conway
+
+/// A transaction without its witnesses. Its hash, the transaction id, is over its original bytes:
+/// keep it in a `KeepRaw`.
+///
+/// A set or map that is present must not be empty, except `inputs`, and must not hold anything
+/// twice.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct TransactionBody {
+    @pallas.codec.Cbor(key: 0) pub inputs: pallas.codec.Set<pallas.primitives.TransactionInput>
+    @pallas.codec.Cbor(key: 1) pub outputs: Vec<TransactionOutput>
+    @pallas.codec.Cbor(key: 2) pub fee: u64
+    /// Valid before this slot.
+    @pallas.codec.Cbor(key: 3) pub ttl: Option<u64>
+    @pallas.codec.Cbor(key: 4) pub certificates: Option<pallas.codec.NonEmptySet<Certificate>>
+    /// Reward account to amount.
+    @pallas.codec.Cbor(key: 5) pub withdrawals: Option<pallas.codec.KeyValuePairs<pallas.codec.Bytes, u64>>
+    @pallas.codec.Cbor(key: 7) pub auxiliary_data_hash: Option<pallas.crypto.Hash32>
+    @pallas.codec.Cbor(key: 8) pub validity_interval_start: Option<u64>
+    /// Negative amounts burn.
+    @pallas.codec.Cbor(key: 9) pub mint: Option<pallas.primitives.alonzo.Multiasset<pallas.codec.NonZeroInt>>
+    @pallas.codec.Cbor(key: 11) pub script_data_hash: Option<pallas.crypto.Hash32>
+    @pallas.codec.Cbor(key: 13) pub collateral: Option<pallas.codec.NonEmptySet<pallas.primitives.TransactionInput>>
+    @pallas.codec.Cbor(key: 14) pub required_signers: Option<pallas.codec.NonEmptySet<pallas.crypto.Hash28>>
+    @pallas.codec.Cbor(key: 15) pub network_id: Option<pallas.primitives.NetworkId>
+    @pallas.codec.Cbor(key: 16) pub collateral_return: Option<TransactionOutput>
+    @pallas.codec.Cbor(key: 17) pub total_collateral: Option<u64>
+    @pallas.codec.Cbor(key: 18) pub reference_inputs: Option<pallas.codec.NonEmptySet<pallas.primitives.TransactionInput>>
+    /// Voter to action to vote. A voter must have a vote.
+    @pallas.codec.Cbor(key: 19) pub voting_procedures: Option<pallas.codec.KeyValuePairs<Voter, pallas.codec.KeyValuePairs<GovActionId, VotingProcedure>>>
+    @pallas.codec.Cbor(key: 20) pub proposal_procedures: Option<pallas.codec.NonEmptySet<ProposalProcedure>>
+    /// What the transaction claims the treasury holds.
+    @pallas.codec.Cbor(key: 21) pub treasury_value: Option<u64>
+    /// A gift to the treasury.
+    @pallas.codec.Cbor(key: 22) pub donation: Option<pallas.codec.PositiveCoin>
+}
+
+/// `[header, bodies, witness sets, {* index => auxiliary data}, indexes of failed transactions]`.
+///
+/// The header's `block_body_hash` covers the original bytes of each part after the header, so each is
+/// a `KeepRaw`, where Rust has bare lists. `body_hash` computes that hash.
+@derive(Eq, Show)
+pub struct Block {
+    pub header: pallas.codec.KeepRaw<pallas.primitives.babbage.Header>
+    pub transaction_bodies: pallas.codec.KeepRaw<Vec<pallas.codec.KeepRaw<TransactionBody>>>
+    pub transaction_witness_sets: pallas.codec.KeepRaw<Vec<pallas.codec.KeepRaw<WitnessSet>>>
+    pub auxiliary_data_set: pallas.codec.KeepRaw<pallas.codec.KeyValuePairs<u32, pallas.codec.KeepRaw<AuxiliaryData>>>
+    pub invalid_transactions: pallas.codec.KeepRaw<Vec<u32>>
+}
+
+impl pallas.codec.Cbor for Block {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(5)
+        put(mut e, x.header)
+        put(mut e, x.transaction_bodies)
+        put(mut e, x.transaction_witness_sets)
+        put(mut e, x.auxiliary_data_set)
+        put(mut e, x.invalid_transactions)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let header: pallas.codec.KeepRaw<pallas.primitives.babbage.Header> = a.next(mut d, data)?
+        let bodies: pallas.codec.KeepRaw<Vec<pallas.codec.KeepRaw<TransactionBody>>> = a.next(mut d, data)?
+        let witnesses: pallas.codec.KeepRaw<Vec<pallas.codec.KeepRaw<WitnessSet>>> = a.next(mut d, data)?
+        let aux: pallas.codec.KeepRaw<pallas.codec.KeyValuePairs<u32, pallas.codec.KeepRaw<AuxiliaryData>>> = a.next(mut d, data)?
+        let invalid: pallas.codec.KeepRaw<Vec<u32>> = a.next(mut d, data)?
+        a.close(mut d, data)?
+        let count = bodies.inner.len()
+        pallas.primitives.alonzo.check_witness_count(start, count, witnesses.inner.len())?
+        for entry in aux.inner.pairs() { pallas.primitives.alonzo.check_transaction_index(start, count, entry.0)? }
+        for index in invalid.inner { pallas.primitives.alonzo.check_transaction_index(start, count, index)? }
+        Block {
+            header: move header
+            transaction_bodies: move bodies
+            transaction_witness_sets: move witnesses
+            auxiliary_data_set: move aux
+            invalid_transactions: move invalid
+        }
+    }
+}
+
+/// What the header's `block_body_hash` has to be: the hash of the hashes of the four parts.
+pub fn Block.body_hash(x: Block) -> pallas.crypto.Hash32 {
+    let h = pallas.crypto.Hasher256.new()
+    h.input(pallas.crypto.Hasher256.hash_cbor(x.transaction_bodies).bytes)
+    h.input(pallas.crypto.Hasher256.hash_cbor(x.transaction_witness_sets).bytes)
+    h.input(pallas.crypto.Hasher256.hash_cbor(x.auxiliary_data_set).bytes)
+    h.input(pallas.crypto.Hasher256.hash_cbor(x.invalid_transactions).bytes)
+    h.finalize()
+}
+
+/// A transaction on its own: `[body, witness set, validity flag, auxiliary data or null]`.
+@derive(Eq, Show)
+pub struct Tx {
+    pub transaction_body: pallas.codec.KeepRaw<TransactionBody>
+    pub transaction_witness_set: pallas.codec.KeepRaw<WitnessSet>
+    /// Whether the scripts are meant to pass.
+    pub success: bool
+    /// Whether the flag is written: without one a transaction is read as `success`. Pallas refuses
+    /// those.
+    pub has_flag: bool
+    pub auxiliary_data: Option<pallas.codec.KeepRaw<AuxiliaryData>>
+}
+
+impl pallas.codec.Cbor for Tx {
+    /// Writes the flag whenever it says something: always for a transaction meant to fail.
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        let flag = x.has_flag || !x.success
+        e.array(if flag { 4 } else { 3 })
+        put(mut e, x.transaction_body)
+        put(mut e, x.transaction_witness_set)
+        if flag { e.bool(x.success) }
+        put(mut e, x.auxiliary_data)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let body: pallas.codec.KeepRaw<TransactionBody> = a.next(mut d, data)?
+        let witnesses: pallas.codec.KeepRaw<WitnessSet> = a.next(mut d, data)?
+        let flag = pallas.primitives.alonzo.next_flag(mut a, mut d, data)?
+        let aux: Option<pallas.codec.KeepRaw<AuxiliaryData>> = a.next(mut d, data)?
+        a.close(mut d, data)?
+        Tx {
+            transaction_body: move body
+            transaction_witness_set: move witnesses
+            success: flag ?? true
+            has_flag: flag is .Some(_)
+            auxiliary_data: move aux
+        }
+    }
+}

@@ -1,0 +1,165 @@
+namespace pallas.primitives.conway
+
+/// What a redeemer is for.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum RedeemerTag {
+    @pallas.codec.Cbor(tag: 0) Spend
+    @pallas.codec.Cbor(tag: 1) Mint
+    @pallas.codec.Cbor(tag: 2) Cert
+    @pallas.codec.Cbor(tag: 3) Reward
+    @pallas.codec.Cbor(tag: 4) Vote
+    @pallas.codec.Cbor(tag: 5) Propose
+}
+
+/// A redeemer in the list form, the only one before Conway.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Redeemer {
+    pub tag: RedeemerTag
+    pub index: u32
+    pub data: pallas.primitives.PlutusData
+    pub ex_units: pallas.primitives.ExUnits
+}
+
+/// Which script a redeemer is for. `index` points into the inputs, policies, certificates,
+/// withdrawals, voters or proposals of the body, in the ledger's order.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+pub struct RedeemersKey {
+    pub tag: RedeemerTag
+    pub index: u32
+}
+
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct RedeemersValue {
+    pub data: pallas.primitives.PlutusData
+    pub ex_units: pallas.primitives.ExUnits
+}
+
+/// The redeemers of a transaction, in one of two forms. The script data hash covers them as written:
+/// keep them in a `KeepRaw`.
+///
+/// Neither form may be empty. A repeated key is allowed in both, and its last entry counts (H-24).
+@derive(Eq, Show)
+pub enum Redeemers {
+    List(Vec<Redeemer>)
+    Map(pallas.codec.KeyValuePairs<RedeemersKey, RedeemersValue>)
+}
+
+impl pallas.codec.Cbor for Redeemers {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .List(entries) => put(mut e, entries)
+            .Map(entries) => put(mut e, entries)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.peek(data)? is cbor.Kind.Map { return .Map(pallas.codec.Cbor.decode(mut d, data)?) }
+        .List(pallas.codec.Cbor.decode(mut d, data)?)
+    }
+}
+
+/// How many are written, repeats included.
+pub fn Redeemers.len(x: Redeemers) -> u64 {
+    match x { .List(entries) => entries.len(), .Map(entries) => entries.len() }
+}
+
+pub fn Redeemers.is_empty(x: Redeemers) -> bool { x.len() == 0 }
+
+/// The budget of each script run, in key order. Of repeated keys only the last is here, so this is
+/// what the fee and the limit on execution units are computed from.
+pub fn Redeemers.budgets(x: Redeemers) -> Vec<(RedeemersKey, pallas.primitives.ExUnits)> {
+    let all: Vec<(RedeemersKey, u64, pallas.primitives.ExUnits)> = []
+    match x {
+        .List(entries) => {
+            for i in 0..entries.len() {
+                all.push((RedeemersKey { tag: entries[i].tag, index: entries[i].index }, i, entries[i].ex_units))
+            }
+        }
+        .Map(entries) => {
+            let pairs = entries.pairs()
+            for i in 0..pairs.len() { all.push((pairs[i].0, i, pairs[i].1.ex_units)) }
+        }
+    }
+    all.sort_by { a, b =>
+        let by_key = a.0.cmp(b.0)
+        if by_key is .Equal { a.1.cmp(b.1) } else { by_key }
+    }
+    let out: Vec<(RedeemersKey, pallas.primitives.ExUnits)> = []
+    for i in 0..all.len() {
+        if i + 1 < all.len() && all[i].0 == all[i + 1].0 { continue }
+        out.push((all[i].0, all[i].2))
+    }
+    out
+}
+
+/// What a transaction shows to be valid. A field that is present must not be empty (H-23).
+///
+/// Only Plutus scripts may not repeat; elsewhere repeats count once (H-22). The script data hash
+/// covers `redeemer` and `plutus_data` as written, set tag included.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct WitnessSet {
+    @pallas.codec.Cbor(key: 0) pub vkeywitness: Option<pallas.codec.NonEmptySet<pallas.primitives.alonzo.VKeyWitness>>
+    @pallas.codec.Cbor(key: 1) pub native_script: Option<pallas.codec.NonEmptySet<pallas.codec.KeepRaw<pallas.primitives.NativeScript>>>
+    @pallas.codec.Cbor(key: 2) pub bootstrap_witness: Option<pallas.codec.NonEmptySet<pallas.primitives.alonzo.BootstrapWitness>>
+    @pallas.codec.Cbor(key: 3) pub plutus_v1_script: Option<pallas.codec.NonEmptySet<pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>>>
+    @pallas.codec.Cbor(key: 4) pub plutus_data: Option<pallas.codec.KeepRaw<pallas.codec.NonEmptySet<pallas.codec.KeepRaw<pallas.primitives.PlutusData>>>>
+    @pallas.codec.Cbor(key: 5) pub redeemer: Option<pallas.codec.KeepRaw<Redeemers>>
+    @pallas.codec.Cbor(key: 6) pub plutus_v2_script: Option<pallas.codec.NonEmptySet<pallas.primitives.PlutusScript<pallas.primitives.PlutusV2>>>
+    @pallas.codec.Cbor(key: 7) pub plutus_v3_script: Option<pallas.codec.NonEmptySet<pallas.primitives.PlutusScript<pallas.primitives.PlutusV3>>>
+}
+
+/// `{? 0: metadata, ? 1: native scripts, ? 2..4: V1 to V3 scripts}`. `AuxiliaryData` writes tag 259 in
+/// front of it.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct PostAlonzoAuxiliaryData {
+    @pallas.codec.Cbor(key: 0) pub metadata: Option<pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>>
+    @pallas.codec.Cbor(key: 1) pub native_scripts: Option<Vec<pallas.primitives.NativeScript>>
+    @pallas.codec.Cbor(key: 2) pub plutus_v1_scripts: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>>>
+    @pallas.codec.Cbor(key: 3) pub plutus_v2_scripts: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV2>>>
+    @pallas.codec.Cbor(key: 4) pub plutus_v3_scripts: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV3>>>
+}
+
+/// What comes with a transaction and its validity does not depend on. Its hash, in the body, is over
+/// its original bytes: keep it in a `KeepRaw`.
+///
+/// Pallas reads Conway's auxiliary data with the Alonzo type, which drops V2 and V3 scripts.
+@derive(Eq, Show)
+pub enum AuxiliaryData {
+    Shelley(pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>)
+    ShelleyMa(pallas.primitives.alonzo.ShelleyMaAuxiliaryData)
+    PostAlonzo(PostAlonzoAuxiliaryData)
+}
+
+impl pallas.codec.Cbor for AuxiliaryData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Shelley(metadata) => put(mut e, metadata)
+            .ShelleyMa(both) => put(mut e, both)
+            .PostAlonzo(fields) => {
+                e.tag(259)
+                put(mut e, fields)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        match d.peek(data)? {
+            .Map => .Shelley(pallas.codec.Cbor.decode(mut d, data)?)
+            .Array => .ShelleyMa(pallas.codec.Cbor.decode(mut d, data)?)
+            _ => {
+                d.expect_tag(data, 259)?
+                .PostAlonzo(pallas.codec.Cbor.decode(mut d, data)?)
+            }
+        }
+    }
+}
+
+/// The metadata, wherever this shape has it.
+pub fn AuxiliaryData.metadata(
+    x: AuxiliaryData,
+) -> Option<view pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>> from { x } {
+    match x {
+        .Shelley(metadata) => .Some(metadata)
+        .ShelleyMa(both) => .Some(both.transaction_metadata)
+        .PostAlonzo(fields) => match fields.metadata { .Some(metadata) => .Some(metadata), .None => .None }
+    }
+}

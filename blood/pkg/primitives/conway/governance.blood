@@ -1,0 +1,100 @@
+/// Ledger types of the Conway era, protocol versions 9 to 11. What did not change is in
+/// `pallas.primitives.alonzo` and `pallas.primitives.babbage`: headers, key witnesses, datums and
+/// outputs in array form.
+///
+/// The node reads all of Conway with one decoder, that of version 9, so what it refuses does not
+/// depend on the version in force (HISTORY.md H-02). Decoders here are more lenient: they keep empty
+/// collections, zeros and repeats, which a validator has to refuse.
+namespace pallas.primitives.conway
+
+priv fn put<T: pallas.codec.Cbor>(mut e: cbor.Encoder, x: T) { T.encode(x, mut e) }
+
+/// Whom a stake credential delegates its vote to.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+pub enum DRep {
+    @pallas.codec.Cbor(tag: 0) Key(pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 1) Script(pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 2) Abstain
+    @pallas.codec.Cbor(tag: 3) NoConfidence
+}
+
+/// A document off chain: where it is, and the hash of its bytes.
+@derive(Eq, Ord, Hash, Show, pallas.codec.Cbor)
+pub struct Anchor {
+    /// At most 128 bytes, which is not checked here.
+    pub url: str
+    pub content_hash: pallas.crypto.Hash32
+}
+
+/// Who votes.
+///
+/// Scripts come before keys although their numbers are higher. The Haskell type orders credentials
+/// so, and the redeemers of voting scripts point into the voters in this order.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+pub enum Voter {
+    @pallas.codec.Cbor(tag: 1) ConstitutionalCommitteeScript(pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 0) ConstitutionalCommitteeKey(pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 3) DRepScript(pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 2) DRepKey(pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 4) StakePoolKey(pallas.crypto.Hash28)
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum Vote {
+    @pallas.codec.Cbor(tag: 0) No
+    @pallas.codec.Cbor(tag: 1) Yes
+    @pallas.codec.Cbor(tag: 2) Abstain
+}
+
+/// A governance action, by the transaction that proposed it and its position there.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+pub struct GovActionId {
+    pub transaction_id: pallas.crypto.Hash32
+    pub action_index: u16
+}
+
+/// `[vote, anchor or null]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct VotingProcedure {
+    pub vote: Vote
+    pub anchor: Option<Anchor>
+}
+
+/// `[anchor, script hash or null]`. The script checks parameter changes and treasury withdrawals.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Constitution {
+    pub anchor: Anchor
+    pub guardrail_script: Option<pallas.crypto.Hash28>
+}
+
+/// What a proposal asks for. The first field of most actions is the last enacted action of the same
+/// purpose, null if there is none.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub enum GovAction {
+    /// The changes, and the guardrail script.
+    @pallas.codec.Cbor(tag: 0) ParameterChange(Option<GovActionId>, ProtocolParamUpdate, Option<pallas.crypto.Hash28>)
+    @pallas.codec.Cbor(tag: 1) HardForkInitiation(Option<GovActionId>, pallas.primitives.ProtocolVersion)
+    /// Reward account to amount, and the guardrail script.
+    @pallas.codec.Cbor(tag: 2) TreasuryWithdrawals(pallas.codec.KeyValuePairs<pallas.codec.Bytes, u64>, Option<pallas.crypto.Hash28>)
+    @pallas.codec.Cbor(tag: 3) NoConfidence(Option<GovActionId>)
+    /// The members to remove, those to add with the epoch their term ends in, and the threshold.
+    @pallas.codec.Cbor(tag: 4) UpdateCommittee(
+        Option<GovActionId>,
+        pallas.codec.Set<pallas.primitives.StakeCredential>,
+        pallas.codec.KeyValuePairs<pallas.primitives.StakeCredential, u64>,
+        pallas.primitives.RationalNumber,
+    )
+    @pallas.codec.Cbor(tag: 5) NewConstitution(Option<GovActionId>, Constitution)
+    /// Changes nothing.
+    @pallas.codec.Cbor(tag: 6) Information
+}
+
+/// `[deposit, account the deposit goes back to, action, anchor]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct ProposalProcedure {
+    pub deposit: u64
+    pub reward_account: pallas.codec.Bytes
+    pub gov_action: GovAction
+    pub anchor: Anchor
+}

@@ -1,0 +1,88 @@
+namespace pallas.primitives.conway
+
+/// The cost models a script data hash covers: those of the languages the transaction runs, from the
+/// protocol parameters in force.
+@derive(Eq, Show)
+pub struct LanguageViews {
+    /// By language, 0 for Plutus V1, in the order they are encoded: V1 last. No language twice.
+    priv views: Vec<(u8, Option<Vec<i64>>)>
+}
+
+pub fn LanguageViews.new() -> LanguageViews { LanguageViews { views: [] } }
+
+/// Adds a language, or replaces its model. `.None` is for one the parameters have no model of: it is
+/// encoded as null.
+pub fn LanguageViews.set(mut x: LanguageViews, language: u8, move model: Option<Vec<i64>>) {
+    x.views.retain { view => view.0 != language }
+    x.views.push((language, move model))
+    x.views.sort_by { a, b =>
+        if (a.0 == 0) == (b.0 == 0) { a.0.cmp(b.0) } else if a.0 == 0 { .Greater } else { .Less }
+    }
+}
+
+/// The models of `languages` in `models`.
+pub fn LanguageViews.of(models: CostModels, languages: [u8]) -> LanguageViews {
+    let x = LanguageViews.new()
+    for language in languages {
+        let model: Option<Vec<i64>> = if models.get(language) is .Some(values) { .Some(values.to_owned()) } else { .None }
+        x.set(language, move model)
+    }
+    x
+}
+
+/// `encodeLangViews` (`Alonzo/PParams.hs`). V1 keeps two bugs of the Alonzo era: its number and its
+/// model are each wrapped in a byte string, and the model inside is a list of indefinite length. Keys
+/// sort by length first, which puts V1 last.
+pub fn LanguageViews.to_cbor(x: LanguageViews) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(x.views.len())
+    for (language, model) in x.views {
+        if language != 0 {
+            put(mut e, language)
+            put(mut e, model)
+            continue
+        }
+        e.bytes([0])
+        let inner = cbor.Encoder.new()
+        match model {
+            .Some(values) => {
+                inner.begin_array()
+                for v in values { inner.i64(v) }
+                inner.end_indef()
+            }
+            .None => inner.null()
+        }
+        e.bytes(cbor.Encoder.finish(move inner))
+    }
+    cbor.Encoder.finish(move e)
+}
+
+/// What the `script_data_hash` of a body is over.
+@derive(Eq, Show)
+pub struct ScriptData {
+    /// The redeemers as the witness set has them; empty without any.
+    pub redeemers: Vec<u8>
+    /// The datums as the witness set has them, set tag included; empty without any.
+    pub datums: Vec<u8>
+    pub language_views: LanguageViews
+}
+
+/// The script data of a transaction with this witness set, or `.None` if it needs no hash. The
+/// models are left out for a transaction without redeemers, which runs no script.
+pub fn ScriptData.build_for(witness: WitnessSet, language_views: Option<LanguageViews>) -> Option<ScriptData> {
+    // The ledger drops the bytes of an empty list of datums (`Alonzo/Tx.hs`, `originalBytes`).
+    let datums: Vec<u8> = if witness.plutus_data is .Some(data) && !data.inner.is_empty() { data.to_cbor() } else { [] }
+    let redeemers: Vec<u8> = if witness.redeemer is .Some(entries) { entries.to_cbor() } else { [] }
+    if redeemers.is_empty() && datums.is_empty() { return .None }
+    let used = if redeemers.is_empty() { LanguageViews.new() } else { language_views.clone() ?? LanguageViews.new() }
+    .Some(ScriptData { redeemers: move redeemers, datums: move datums, language_views: move used })
+}
+
+/// No redeemers count as an empty map. Before Conway they counted as an empty list, `80`.
+pub fn ScriptData.hash(x: ScriptData) -> pallas.crypto.Hash32 {
+    let h = pallas.crypto.Hasher256.new()
+    if x.redeemers.is_empty() { h.input([0xa0]) } else { h.input(x.redeemers) }
+    h.input(x.datums)
+    h.input(x.language_views.to_cbor())
+    h.finalize()
+}

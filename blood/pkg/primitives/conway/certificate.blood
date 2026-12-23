@@ -1,0 +1,42 @@
+namespace pallas.primitives.conway
+
+/// A certificate. A body holds each at most once.
+///
+/// Numbers 5 and 6, genesis delegations and instantaneous rewards, are gone. Certificates 0 and 1
+/// carry no deposit: the amount is that of the parameters, or the one paid at registration.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub enum Certificate {
+    @pallas.codec.Cbor(tag: 0) StakeRegistration(pallas.primitives.StakeCredential)
+    @pallas.codec.Cbor(tag: 1) StakeDeregistration(pallas.primitives.StakeCredential)
+    /// The credential, and the pool it delegates to.
+    @pallas.codec.Cbor(tag: 2) StakeDelegation(pallas.primitives.StakeCredential, pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 3) PoolRegistration {
+        operator: pallas.crypto.Hash28
+        vrf_keyhash: pallas.crypto.Hash32
+        pledge: u64
+        cost: u64
+        margin: pallas.primitives.RationalNumber
+        reward_account: pallas.codec.Bytes
+        pool_owners: pallas.codec.Set<pallas.crypto.Hash28>
+        relays: Vec<pallas.primitives.Relay>
+        pool_metadata: Option<pallas.primitives.PoolMetadata>
+    }
+    /// The pool, and the epoch it retires at.
+    @pallas.codec.Cbor(tag: 4) PoolRetirement(pallas.crypto.Hash28, u64)
+
+    /// The credential and its deposit, in this and in all below that end in `u64`.
+    @pallas.codec.Cbor(tag: 7) Reg(pallas.primitives.StakeCredential, u64)
+    @pallas.codec.Cbor(tag: 8) UnReg(pallas.primitives.StakeCredential, u64)
+    @pallas.codec.Cbor(tag: 9) VoteDeleg(pallas.primitives.StakeCredential, DRep)
+    @pallas.codec.Cbor(tag: 10) StakeVoteDeleg(pallas.primitives.StakeCredential, pallas.crypto.Hash28, DRep)
+    @pallas.codec.Cbor(tag: 11) StakeRegDeleg(pallas.primitives.StakeCredential, pallas.crypto.Hash28, u64)
+    @pallas.codec.Cbor(tag: 12) VoteRegDeleg(pallas.primitives.StakeCredential, DRep, u64)
+    @pallas.codec.Cbor(tag: 13) StakeVoteRegDeleg(pallas.primitives.StakeCredential, pallas.crypto.Hash28, DRep, u64)
+
+    /// The member's cold credential, and the hot one that votes for it.
+    @pallas.codec.Cbor(tag: 14) AuthCommitteeHot(pallas.primitives.StakeCredential, pallas.primitives.StakeCredential)
+    @pallas.codec.Cbor(tag: 15) ResignCommitteeCold(pallas.primitives.StakeCredential, Option<Anchor>)
+    @pallas.codec.Cbor(tag: 16) RegDRepCert(pallas.primitives.StakeCredential, u64, Option<Anchor>)
+    @pallas.codec.Cbor(tag: 17) UnRegDRepCert(pallas.primitives.StakeCredential, u64)
+    @pallas.codec.Cbor(tag: 18) UpdateDRepCert(pallas.primitives.StakeCredential, Option<Anchor>)
+}

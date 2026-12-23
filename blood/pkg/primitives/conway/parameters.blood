@@ -1,0 +1,103 @@
+namespace pallas.primitives.conway
+
+/// `{* language => cost model}`, as written. Languages 0 to 2 are Plutus V1 to V3, and 3 is V4 from
+/// Dijkstra on. The ledger reads and ignores any other up to 255, and takes a model of any length
+/// (HISTORY.md H-28).
+///
+/// Rust has a field for each known language, and loses the others when it encodes.
+@derive(Eq, Show)
+pub struct CostModels {
+    pub models: pallas.codec.KeyValuePairs<u8, Vec<i64>>
+}
+
+impl pallas.codec.Cbor for CostModels {
+    fn encode(x: Self, mut e: cbor.Encoder) { put(mut e, x.models) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        CostModels { models: pallas.codec.Cbor.decode(mut d, data)? }
+    }
+}
+
+/// The model under language number `language`.
+pub fn CostModels.get(x: CostModels, language: u8) -> Option<view Vec<i64>> from { x } { x.models.get_view(language) }
+pub fn CostModels.plutus_v1(x: CostModels) -> Option<view Vec<i64>> from { x } { x.models.get_view(0) }
+pub fn CostModels.plutus_v2(x: CostModels) -> Option<view Vec<i64>> from { x } { x.models.get_view(1) }
+pub fn CostModels.plutus_v3(x: CostModels) -> Option<view Vec<i64>> from { x } { x.models.get_view(2) }
+
+/// A Plutus language, as a number.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum Language {
+    @pallas.codec.Cbor(tag: 0) PlutusV1
+    @pallas.codec.Cbor(tag: 1) PlutusV2
+    @pallas.codec.Cbor(tag: 2) PlutusV3
+}
+
+/// The share of stake pools that has to agree, by kind of action.
+@derive(Copy, Eq, Show, pallas.codec.Cbor)
+pub struct PoolVotingThresholds {
+    pub motion_no_confidence: pallas.primitives.RationalNumber
+    pub committee_normal: pallas.primitives.RationalNumber
+    pub committee_no_confidence: pallas.primitives.RationalNumber
+    pub hard_fork_initiation: pallas.primitives.RationalNumber
+    pub security_voting_threshold: pallas.primitives.RationalNumber
+}
+
+/// The share of DReps that has to agree, by kind of action. `pp_*` are for the groups of protocol
+/// parameters.
+@derive(Copy, Eq, Show, pallas.codec.Cbor)
+pub struct DRepVotingThresholds {
+    pub motion_no_confidence: pallas.primitives.RationalNumber
+    pub committee_normal: pallas.primitives.RationalNumber
+    pub committee_no_confidence: pallas.primitives.RationalNumber
+    pub update_constitution: pallas.primitives.RationalNumber
+    pub hard_fork_initiation: pallas.primitives.RationalNumber
+    pub pp_network_group: pallas.primitives.RationalNumber
+    pub pp_economic_group: pallas.primitives.RationalNumber
+    pub pp_technical_group: pallas.primitives.RationalNumber
+    pub pp_governance_group: pallas.primitives.RationalNumber
+    pub treasury_withdrawal: pallas.primitives.RationalNumber
+}
+
+/// Changes to the protocol parameters, proposed by a `GovAction.ParameterChange`. The protocol
+/// version is not among them any more. Widths are the ledger's; Pallas has `u64` for all.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct ProtocolParamUpdate {
+    @pallas.codec.Cbor(key: 0) pub minfee_a: Option<u64>
+    @pallas.codec.Cbor(key: 1) pub minfee_b: Option<u64>
+    @pallas.codec.Cbor(key: 2) pub max_block_body_size: Option<u32>
+    @pallas.codec.Cbor(key: 3) pub max_transaction_size: Option<u32>
+    @pallas.codec.Cbor(key: 4) pub max_block_header_size: Option<u16>
+    @pallas.codec.Cbor(key: 5) pub key_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 6) pub pool_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 7) pub maximum_epoch: Option<u32>
+    @pallas.codec.Cbor(key: 8) pub desired_number_of_stake_pools: Option<u16>
+    @pallas.codec.Cbor(key: 9) pub pool_pledge_influence: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 10) pub expansion_rate: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 11) pub treasury_growth_rate: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 16) pub min_pool_cost: Option<u64>
+    @pallas.codec.Cbor(key: 17) pub ada_per_utxo_byte: Option<u64>
+    @pallas.codec.Cbor(key: 18) pub cost_models_for_script_languages: Option<CostModels>
+    @pallas.codec.Cbor(key: 19) pub execution_costs: Option<pallas.primitives.ExUnitPrices>
+    @pallas.codec.Cbor(key: 20) pub max_tx_ex_units: Option<pallas.primitives.ExUnits>
+    @pallas.codec.Cbor(key: 21) pub max_block_ex_units: Option<pallas.primitives.ExUnits>
+    @pallas.codec.Cbor(key: 22) pub max_value_size: Option<u32>
+    @pallas.codec.Cbor(key: 23) pub collateral_percentage: Option<u16>
+    @pallas.codec.Cbor(key: 24) pub max_collateral_inputs: Option<u16>
+    @pallas.codec.Cbor(key: 25) pub pool_voting_thresholds: Option<PoolVotingThresholds>
+    @pallas.codec.Cbor(key: 26) pub drep_voting_thresholds: Option<DRepVotingThresholds>
+    @pallas.codec.Cbor(key: 27) pub min_committee_size: Option<u16>
+    /// In epochs, like the three below that are not amounts.
+    @pallas.codec.Cbor(key: 28) pub committee_term_limit: Option<u32>
+    @pallas.codec.Cbor(key: 29) pub governance_action_validity_period: Option<u32>
+    @pallas.codec.Cbor(key: 30) pub governance_action_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 31) pub drep_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 32) pub drep_inactivity_period: Option<u32>
+    @pallas.codec.Cbor(key: 33) pub minfee_refscript_cost_per_byte: Option<pallas.primitives.RationalNumber>
+}
+
+/// `[{* genesis key hash => changes}, epoch]`. In Rust too, though no Conway transaction holds one.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Update {
+    pub proposed_protocol_parameter_updates: pallas.codec.KeyValuePairs<pallas.codec.Bytes, ProtocolParamUpdate>
+    pub epoch: u64
+}
