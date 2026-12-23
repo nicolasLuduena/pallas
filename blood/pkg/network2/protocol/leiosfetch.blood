@@ -182,7 +182,7 @@ impl pallas.codec.Cbor for Bitmaps {
             .Some(n) => { for _ in 0..n { seen.push(window(mut d, data)?) } }
             .None => {
                 while !(d.peek(data)? is cbor.Kind.Break) { seen.push(window(mut d, data)?) }
-                d.skip(data)?
+                d.break_code(data)?
             }
         }
         Bitmaps { windows: in_order(move seen) }

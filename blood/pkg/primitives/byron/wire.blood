@@ -82,8 +82,7 @@ priv fn list<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> V
     let start = d
     if !(d.array(data)? is .None) { fail start.error("expected an indefinite array") }
     let out: Vec<T> = []
-    while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
-    d.skip(data)?
+    while !d.take_break(data)? { out.push(T.decode(mut d, data)?) }
     out
 }
 

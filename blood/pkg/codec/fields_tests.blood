@@ -138,3 +138,16 @@ test "a definite array refuses the indefinite form" {
         assert (try ArrayFields.open_definite(mut d, other)).is_err()
     }
 }
+
+test "map keys up to 63 are checked for repeats and larger ones are read" {
+    for (s, ok) in [("bf183f00183f00ff", false), ("bf183e00183f00ff", true), ("bf184000184000ff", true), ("bf1bffffffffffffffff00ff", true)] {
+        let data = hex(s)
+        let d = Decoder.new(data)?
+        let r = try {
+            let m = MapFields.open(mut d, data)?
+            while m.next_key(mut d, data)? is .Some(_) { d.skip(data)? }
+            d.at()
+        }
+        if ok { assert r is .Ok(at) && at == data.len() } else { assert message(r) == "duplicate map key 63" }
+    }
+}

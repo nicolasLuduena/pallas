@@ -1,0 +1,11 @@
+[package]
+name = "oracle-codec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+pallas-codec = { path = "../../../pallas-codec" }
+hex = "0.4"

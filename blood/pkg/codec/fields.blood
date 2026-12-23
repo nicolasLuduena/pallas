@@ -55,7 +55,7 @@ pub fn ArrayFields.next_or_none<T: Cbor>(mut a: ArrayFields, mut d: Decoder, dat
 /// (`decodeRecordNamed`, `decodeRecordSum`).
 pub fn ArrayFields.close(a: ArrayFields, mut d: Decoder, data: [u8]) fails { Error } {
     if !a.at_end(d, data)? { fail d.error("array has more elements than the record has fields") }
-    if a.len is .None { d.skip(data)? }
+    if a.len is .None { d.break_code(data)? }
 }
 
 /// Ends the array, skipping elements left: the rule of minicbor and Pallas. For types the ledger
@@ -65,7 +65,7 @@ pub fn ArrayFields.skip_rest(mut a: ArrayFields, mut d: Decoder, data: [u8]) fai
         d.skip(data)?
         a.read += 1
     }
-    if a.len is .None { d.skip(data)? }
+    if a.len is .None { d.break_code(data)? }
 }
 
 /// The entries of one map keyed by small integers. Works for either length form, in any key
@@ -89,12 +89,7 @@ pub fn MapFields.open(mut d: Decoder, data: [u8]) -> MapFields fails { Error } {
 pub fn MapFields.next_key(mut m: MapFields, mut d: Decoder, data: [u8]) -> Option<u64> fails { Error } {
     match m.len {
         .Some(n) => { if m.read >= n { return .None } }
-        .None => {
-            if d.peek(data)? is cbor.Kind.Break {
-                d.skip(data)?
-                return .None
-            }
-        }
+        .None => { if d.take_break(data)? { return .None } }
     }
     let start = d
     let key = d.u64(data)?

@@ -75,7 +75,7 @@ pub fn take_list<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) 
         .Some(n) => { for _ in 0..n { out.push(T.decode(mut d, data)?) } }
         .None => {
             while !(d.peek(data)? is cbor.Kind.Break) { out.push(T.decode(mut d, data)?) }
-            d.skip(data)?
+            d.break_code(data)?
         }
     }
     out
@@ -88,7 +88,7 @@ pub fn take_raw_list(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<Vec<u8>> fa
         .Some(n) => { for _ in 0..n { out.push(take_raw(mut d, data)?) } }
         .None => {
             while !(d.peek(data)? is cbor.Kind.Break) { out.push(take_raw(mut d, data)?) }
-            d.skip(data)?
+            d.break_code(data)?
         }
     }
     out
@@ -101,7 +101,7 @@ pub fn take_wrapped_list(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<Vec<u8>
         .Some(n) => { for _ in 0..n { out.push(take_wrapped_item(mut d, data)?) } }
         .None => {
             while !(d.peek(data)? is cbor.Kind.Break) { out.push(take_wrapped_item(mut d, data)?) }
-            d.skip(data)?
+            d.break_code(data)?
         }
     }
     out

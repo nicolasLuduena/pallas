@@ -32,7 +32,7 @@ impl pallas.codec.Cbor for RationalNumber {
             if !(d.peek(data)? is cbor.Kind.Break) {
                 fail d.error("expected two integers in a rational")
             }
-            d.skip(data)?
+            d.break_code(data)?
         }
         if denominator.is_zero() { fail at.error("zero denominator in a rational") }
         if fits_u64(numerator) && fits_u64(denominator) {
