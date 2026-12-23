@@ -6,7 +6,7 @@
 - Audit is **unfinished: the mutation round (AUDIT.md step 4) has not started, 0 mutants tried**. No code bug found so far. No verdict yet.
 
 ## Ready to land
-`ec99d83` (tests, vectors, oracle, one README line; no production code). `land.sh` was not run.
+`ec99d83` (tests, vectors, oracle, README; no production code). `land.sh` was not run.
 
 ## Broken or half done
 Nothing broken. PORTING.md is not updated (next step 1).
@@ -41,11 +41,11 @@ From plutus `Crypto/BLS12_381/{G1,G2,Pairing,Bounds}.hs` and cardano-base `Ellip
    - curve: no doubling case in `point_add`; `point_eq` ignoring y, or false for two infinities.
    - pairing: infinity check on one side only; no final conjugation; no conjugation in `final_verify`; drop the m^3 factor; one FROBENIUS digit.
    - hash: tag limit 256; wrong x1 when tv = 0; swap u0's coefficients; drop a term of `g2_clear_cofactor`.
-3. Add a test for each survivor, or prove it equivalent. Expected equivalent: `k.is_neg()` in `scalar_in_bounds`; the c6 carry into t6 in `row_reduce` (always 0 under the bounds); the `point_is_infinity(acc)` skip in `point_multi_mul`.
+3. Test each survivor or prove it equivalent. Expected equivalent: `k.is_neg()` in `scalar_in_bounds`; the c6 carry into t6 in `row_reduce` (always 0 under the bounds); the `point_is_infinity(acc)` skip in `point_multi_mul`.
 4. Rebase, land, give the verdict.
 
 ## Traps
-- GitHub refused the plutus commit pages for 6ce5fe508 and b0393e61e.
+- GitHub refused plutus commits 6ce5fe508 and b0393e61e.
 - Test verdicts are cached: read `executed=`, or set `BLOOD_NO_VERDICT_CACHE=1`.
 
 ## Unverified
