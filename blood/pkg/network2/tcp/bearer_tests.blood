@@ -1,0 +1,88 @@
+namespace pallas.network2
+
+priv fn tcp_pair() -> (Bearer, Bearer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let one = Bearer.connect_tcp(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .Some(5 * SECOND_NS))?
+    errdefer Bearer.close(move one)
+    let two = Bearer.accept_tcp(listener)?
+    (move one, move two)
+}
+
+/// Messages both ways, a segment at a time and in pieces.
+priv fn talk(mut client: Bearer, mut server: Bearer) needs { std.sys.Net, std.test.Asserts } fails { BearerError, std.sys.IoError } {
+    let ask = AnyMessage.KeepAlive(.KeepAlive(7))
+    client.write_message(ask, 11, PROTOCOL_CLIENT)?
+    let s = server.read_segment()?
+    assert s.header == Header { timestamp: 11, protocol: 8, payload_len: 3 } && s.payload == ask.payload()
+
+    let body: Vec<u8> = []
+    body.resize_u8(100_000, 9)
+    let block = AnyMessage.BlockFetch(.Block(move body))
+    server.write_message(block, 12, PROTOCOL_SERVER)?
+    server.write_segment(8 | PROTOCOL_SERVER, 13, b"\x82\x01\x07\x81")?
+    server.write_segment(8 | PROTOCOL_SERVER, 14, b"\x02")?
+    let buffers = ChannelBuffers.new()
+    assert client.read_messages<AnyMessage>(mut buffers)?.is_empty()
+    assert client.read_messages<AnyMessage>(mut buffers)? == [block]
+    assert client.read_messages<AnyMessage>(mut buffers)? == [AnyMessage.KeepAlive(.ResponseKeepAlive(7))]
+    assert client.read_messages<AnyMessage>(mut buffers)? == [AnyMessage.KeepAlive(.Done)]
+    assert buffers.is_empty()
+
+    // What does not fit in a segment, or in a message, is refused before it is sent.
+    assert (try client.write_segment(8, 0, [])) is .Err(.Frame(.EmptySegment))
+    let big: Vec<u8> = []
+    big.resize_u8(MAX_SEGMENT_PAYLOAD_LENGTH + 1, 0)
+    assert (try client.write_segment(8, 0, big)) is .Err(.Frame(.TooLarge { limit: 65_535, seen: 65_536 }))
+
+    server.write_segment(8 | PROTOCOL_SERVER, 15, b"\x81\x09")?
+    assert (try client.read_messages<AnyMessage>(mut buffers)) is .Err(.Frame(.NotAMessage { len: 2 }))
+
+    // The end in the middle of a segment is an end, not a message.
+    std.sys.Net.send(server.fd, b"\x00\x00\x00\x00\x80\x08\x00\x05\x81")?
+    server.shutdown()?
+    assert (try client.read_segment()) is .Err(.Closed)
+    assert BearerError.Closed.text() == "the peer closed the connection"
+}
+
+test "bearer over TCP" {
+    provide { std.sys.Host } {
+        let (client, server) = tcp_pair()?
+        defer Bearer.close(move client)
+        defer Bearer.close(move server)
+        talk(mut client, mut server)?
+    }
+}
+
+test "bearer over a Unix socket" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("n2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = Bearer.connect_unix(path)?
+        defer Bearer.close(move client)
+        let server = Bearer.accept_unix(listener)?
+        defer Bearer.close(move server)
+        talk(mut client, mut server)?
+    }
+}
+
+test "bearer: connecting where nobody listens fails" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = {
+            let bound = try std.sys.Net.local_port(listener)
+            std.sys.Net.close_quiet(move listener)
+            bound?
+        }
+        let failed = false
+        let r = try Bearer.connect_tcp(std.sys.SocketAddr.localhost(port), .None)
+        match move r {
+            .Ok(b) => Bearer.close(move b)
+            .Err(_) => { failed = true }
+        }
+        assert failed
+    }
+}

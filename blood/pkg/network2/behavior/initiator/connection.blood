@@ -1,0 +1,35 @@
+/// Connects and disconnects peers as their promotion asks.
+namespace pallas.network2
+
+priv fn needs_connection(peer: InitiatorState) -> bool {
+    (peer.connection is .New | .Disconnected) && (peer.promotion is .Warm | .Hot)
+}
+
+priv fn needs_disconnect(peer: InitiatorState) -> bool {
+    match peer.connection {
+        .Errored => true
+        .New | .Connecting | .Disconnected => false
+        .Connected | .Initialized => peer.promotion is .Cold | .Banned
+    }
+}
+
+pub struct ConnectionBehavior {
+    /// Connections asked for so far.
+    pub connections: u64
+}
+
+pub fn ConnectionBehavior.new() -> ConnectionBehavior { ConnectionBehavior { connections: 0 } }
+
+impl PeerVisitor for ConnectionBehavior {
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if needs_connection(state) {
+            state.connection = .Connecting
+            out.connect(pid)
+            v.connections = v.connections.saturating_add(1)
+        }
+        if needs_disconnect(state) { out.disconnect(pid) }
+    }
+    fn visit_errored(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if needs_disconnect(state) { out.disconnect(pid) }
+    }
+}

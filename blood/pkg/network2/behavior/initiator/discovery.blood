@@ -1,0 +1,57 @@
+/// Finds peers by asking the connected ones.
+namespace pallas.network2
+
+@derive(Copy)
+pub struct DiscoveryConfig {
+    /// Peers found and not used yet; past it nobody is asked and further answers are dropped.
+    pub high_water_mark: u8 = 100
+}
+
+pub struct DiscoveryBehavior {
+    priv config: DiscoveryConfig
+    priv discovered: Set<PeerId>
+}
+
+pub fn DiscoveryBehavior.new(config: DiscoveryConfig) -> DiscoveryBehavior { DiscoveryBehavior { config, discovered: Set.new() } }
+
+/// Peers found and not used yet.
+pub fn DiscoveryBehavior.len(d: DiscoveryBehavior) -> u64 { d.discovered.len() }
+
+priv fn DiscoveryBehavior.room(d: DiscoveryBehavior) -> u64 { d.config.high_water_mark.to_u64().saturating_sub(d.discovered.len()) }
+
+/// Takes the peers of a peer-sharing response out of the state. The peer is not asked again on
+/// this connection.
+pub fn DiscoveryBehavior.try_take_peers(mut d: DiscoveryBehavior, mut peer: InitiatorState) {
+    if peer.protocols.peersharing is .Idle(.Response(peers)) {
+        for p in peers {
+            if d.room() == 0 { break }
+            d.discovered.insert(p.peer_id())
+        }
+        peer.protocols.peersharing = .Done
+    }
+}
+
+/// Takes up to `count` of the peers found, oldest first.
+pub fn DiscoveryBehavior.drain_new_peers(mut d: DiscoveryBehavior, count: u64) -> Vec<PeerId> {
+    let all = d.discovered.items_view()
+    let n = std.num.min(count, all.len())
+    let taken: Vec<PeerId> = [p.clone() for p in all[..n]]
+    let left: Set<PeerId> = Set.new()
+    for p in all[n..] { left.insert(p.clone()) }
+    d.discovered = move left
+    taken
+}
+
+priv fn shares_peers(peer: InitiatorState) -> bool { peer.is_initialized() && peer.supports_peer_sharing() }
+
+impl PeerVisitor for DiscoveryBehavior {
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        let room = v.room()
+        if room == 0 || !shares_peers(state) || !(state.protocols.peersharing is .Idle(.Empty)) { return }
+        let _ = state.try_send_request(pid, .PeerSharing(.ShareRequest(room.to_u8())), mut out)
+    }
+
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if shares_peers(state) { v.try_take_peers(mut state) }
+    }
+}

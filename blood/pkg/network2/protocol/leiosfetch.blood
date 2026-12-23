@@ -26,6 +26,9 @@ pub struct Bitmaps {
     priv windows: Vec<Window>
 }
 
+/// Window numbers have 16 bits.
+priv const MAX_WINDOWS: u64 = 65_536
+
 /// The most transactions a request can address.
 pub const MAX_TXS: u64 = 4_194_304
 
@@ -175,13 +178,20 @@ impl pallas.codec.Cbor for Bitmaps {
         }
         e.end_indef()
     }
-    /// Costs time linear in the message, whatever order a hostile peer gives the windows in.
+    /// Costs time and memory linear in the message, whatever order a hostile peer gives the
+    /// windows in. More of them than there are window numbers is refused.
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         let seen: Vec<Window> = []
         match d.map(data)? {
-            .Some(n) => { for _ in 0..n { seen.push(window(mut d, data)?) } }
+            .Some(n) => {
+                if n > MAX_WINDOWS { fail d.error("too many bitmaps") }
+                for _ in 0..n { seen.push(window(mut d, data)?) }
+            }
             .None => {
-                while !(d.peek(data)? is cbor.Kind.Break) { seen.push(window(mut d, data)?) }
+                while !(d.peek(data)? is cbor.Kind.Break) {
+                    if seen.len() == MAX_WINDOWS { fail d.error("too many bitmaps") }
+                    seen.push(window(mut d, data)?)
+                }
                 d.break_code(data)?
             }
         }
@@ -200,7 +210,7 @@ priv fn in_order(move seen: Vec<Window>) -> Vec<Window> {
     for i in 1..seen.len() { if seen[i - 1].index >= seen[i].index { sorted = false } }
     if sorted { return move seen }
     let last: Vec<Option<u64>> = []
-    for _ in 0..65_536 { last.push(.None) }
+    for _ in 0..MAX_WINDOWS { last.push(.None) }
     for w in seen { last[w.index.to_u64()] = .Some(w.bits) }
     let out: Vec<Window> = []
     for i in 0..last.len() {

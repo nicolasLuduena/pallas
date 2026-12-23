@@ -1,0 +1,77 @@
+/// Which inbound connections are kept.
+namespace pallas.network2
+
+@derive(Copy)
+pub struct ConnectionResponderConfig {
+    /// A peer with more errors than this is banned.
+    pub max_error_count: u32 = 1
+    pub max_connections_per_ip: u64 = 10
+    /// Bans remembered; past it the oldest is forgotten.
+    pub max_banned_peers: u64 = 10_000
+}
+
+pub struct ConnectionResponder {
+    priv config: ConnectionResponderConfig
+    pub banned_peers: BoundedPeers
+    /// Live connections per host.
+    priv connections_per_ip: Map<str, u64>
+    /// Peers counted above; true for the ones accepted.
+    priv counted: Map<PeerId, bool>
+    pub accepted: u64
+    pub rejected: u64
+    pub banned: u64
+}
+
+pub fn ConnectionResponder.new(config: ConnectionResponderConfig) -> ConnectionResponder {
+    ConnectionResponder { config, banned_peers: BoundedPeers.new(config.max_banned_peers), connections_per_ip: Map.new(), counted: Map.new(), accepted: 0, rejected: 0, banned: 0 }
+}
+
+/// Connections accepted and still open.
+pub fn ConnectionResponder.active_peers(c: ConnectionResponder) -> u64 {
+    let n: u64 = 0
+    for ok in c.counted.values_view() { if ok { n += 1 } }
+    n
+}
+
+priv fn ConnectionResponder.count(mut c: ConnectionResponder, pid: PeerId) -> u64 {
+    if c.counted.contains(pid) { return c.connections_per_ip.get(pid.host) ?? 0 }
+    let n = (c.connections_per_ip.get(pid.host) ?? 0) + 1
+    c.connections_per_ip.insert(pid.host.clone(), n)
+    n
+}
+
+impl ResponderPeerVisitor for ConnectionResponder {
+    fn visit_connected(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if v.banned_peers.contains(pid) {
+            v.rejected = v.rejected.saturating_add(1)
+            out.disconnect(pid)
+            return
+        }
+        let accept = v.count(pid) <= v.config.max_connections_per_ip
+        v.counted.insert(pid.clone(), accept)
+        if accept {
+            v.accepted = v.accepted.saturating_add(1)
+        } else {
+            v.rejected = v.rejected.saturating_add(1)
+            out.disconnect(pid)
+        }
+    }
+
+    fn visit_disconnected(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if v.counted.remove(pid) is .None { return }
+        let n = v.connections_per_ip.get(pid.host) ?? 0
+        if n > 1 { v.connections_per_ip.insert(pid.host.clone(), n - 1) } else { let _ = v.connections_per_ip.remove(pid.host) }
+    }
+
+    fn visit_errored(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        out.disconnect(pid)
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: ResponderState, mut out: OutboundQueue<AnyMessage, ResponderEvent>, now_ns: u64) {
+        if !v.banned_peers.contains(pid) && (state.violation || state.error_count > v.config.max_error_count) {
+            v.banned_peers.insert(pid)
+            v.banned = v.banned.saturating_add(1)
+        }
+        if v.banned_peers.contains(pid) || state.connection == ConnectionState.Errored { out.disconnect(pid) }
+    }
+}

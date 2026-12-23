@@ -1,0 +1,68 @@
+/// Helpers for the behaviour tests, after `testing.rs` of the Rust crate.
+namespace pallas.network2
+
+/// A peer with an address of its own.
+priv fn test_peer(id: u64) -> PeerId { PeerId { host: "10.0.0.$id", port: (3000 + id).to_u16() } }
+
+/// Takes every output the initiator has ready.
+priv fn drained(mut b: InitiatorBehavior) -> Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> { queued(mut b.outbound) }
+
+/// Takes every output the responder has ready.
+priv fn replies(mut b: ResponderBehavior) -> Vec<BehaviorOutput<AnyMessage, ResponderEvent>> { queued_replies(mut b.outbound) }
+
+priv fn queued(mut q: OutboundQueue<AnyMessage, InitiatorEvent>) -> Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> {
+    let out: Vec<BehaviorOutput<AnyMessage, InitiatorEvent>> = []
+    while move q.next() is .Some(x) { out.push(move x) }
+    out
+}
+
+priv fn queued_replies(mut q: OutboundQueue<AnyMessage, ResponderEvent>) -> Vec<BehaviorOutput<AnyMessage, ResponderEvent>> {
+    let out: Vec<BehaviorOutput<AnyMessage, ResponderEvent>> = []
+    while move q.next() is .Some(x) { out.push(move x) }
+    out
+}
+
+priv fn has_connect_for<E>(outs: Vec<BehaviorOutput<AnyMessage, E>>, pid: PeerId) -> bool {
+    for o in outs { if o is .InterfaceCommand(.Connect(p)) && p == pid { return true } }
+    false
+}
+
+priv fn has_disconnect_for<E>(outs: Vec<BehaviorOutput<AnyMessage, E>>, pid: PeerId) -> bool {
+    for o in outs { if o is .InterfaceCommand(.Disconnect(p)) && p == pid { return true } }
+    false
+}
+
+/// The messages sent to anyone that `pred` picks.
+priv fn sends<E>(outs: Vec<BehaviorOutput<AnyMessage, E>>, pred: AnyMessage -> bool) -> Vec<AnyMessage> {
+    let got: Vec<AnyMessage> = []
+    for o in outs { if o is .InterfaceCommand(.Send(_, m)) && pred(m) { got.push(m.clone()) } }
+    got
+}
+
+/// The messages sent to `pid` that `pred` picks.
+priv fn sends_to<E>(outs: Vec<BehaviorOutput<AnyMessage, E>>, pid: PeerId, pred: AnyMessage -> bool) -> Vec<AnyMessage> {
+    let got: Vec<AnyMessage> = []
+    for o in outs { if o is .InterfaceCommand(.Send(p, m)) && p == pid && pred(m) { got.push(m.clone()) } }
+    got
+}
+
+/// The external events, in order.
+priv fn events<E: std.Clone>(outs: Vec<BehaviorOutput<AnyMessage, E>>) -> Vec<E> {
+    let got: Vec<E> = []
+    for o in outs { if o is .ExternalEvent(e) { got.push(e.clone()) } }
+    got
+}
+
+priv fn mainnet_data() -> handshake.n2n.VersionData { handshake.n2n.VersionData.new(MAINNET_MAGIC, false, .Some(1), .Some(false)) }
+
+priv fn one_version(version: u64) -> handshake.VersionTable<handshake.n2n.VersionData> {
+    let t: handshake.VersionTable<handshake.n2n.VersionData> = handshake.VersionTable.new()
+    t.insert(version, mainnet_data())
+    t
+}
+
+priv fn a_point(slot: u64, byte: u8) -> Point {
+    let hash: Vec<u8> = []
+    hash.resize_u8(32, byte)
+    .Specific(slot, hash)
+}

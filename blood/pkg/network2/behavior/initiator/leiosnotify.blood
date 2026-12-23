@@ -1,0 +1,20 @@
+/// Asks every Leios peer for its next notification, one at a time, paced by housekeeping.
+namespace pallas.network2
+
+pub struct LeiosNotifyBehavior {}
+
+/// Turns the notification the state holds into an event, once.
+pub fn LeiosNotifyBehavior.dispatch(l: LeiosNotifyBehavior, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    if move state.protocols.leios_notify.drain() is .Some(n) { out.event(.EbNotification(pid.clone(), move n)) }
+}
+
+impl PeerVisitor for LeiosNotifyBehavior {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.dispatch(pid, mut state, mut out)
+    }
+
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        if !state.is_initialized() || !state.supports_leios() || !(state.protocols.leios_notify is .Idle(.None)) { return }
+        let _ = state.try_send_request(pid, .LeiosNotify(.RequestNext), mut out)
+    }
+}

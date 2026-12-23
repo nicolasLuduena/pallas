@@ -1,0 +1,6 @@
+Package {
+    name: "interop"
+    version: "0.1.0"
+    entry: "interop.main"
+    deps: [Dep { name: "pallas_network2" }]
+}

@@ -1,0 +1,557 @@
+/// The responder: its sub-behaviours alone, then together.
+namespace pallas.network2
+
+priv fn responder_queue() -> OutboundQueue<AnyMessage, ResponderEvent> { OutboundQueue.new() }
+
+priv fn versions(list: Vec<(u64, u64)>) -> handshake.VersionTable<handshake.n2n.VersionData> {
+    let t: handshake.VersionTable<handshake.n2n.VersionData> = handshake.VersionTable.new()
+    for (version, magic) in list { t.insert(version, handshake.n2n.VersionData.new(magic, false, .Some(1), .Some(false))) }
+    t
+}
+
+/// What a responder speaking `ours` does with a proposal of `theirs`.
+priv fn negotiate(ours: Vec<(u64, u64)>, theirs: handshake.VersionTable<handshake.n2n.VersionData>) -> (ResponderState, Vec<BehaviorOutput<AnyMessage, ResponderEvent>>) {
+    let hs = HandshakeResponder.new(versions(ours))
+    let s = ResponderState.new()
+    s.connection = .Connected
+    s.protocols.handshake = .Confirm(theirs.clone())
+    let q = responder_queue()
+    hs.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    (s, queued_replies(mut q))
+}
+
+test "responder handshake: accepts highest common version" {
+    let (s, outs) = negotiate([(13, MAINNET_MAGIC), (14, MAINNET_MAGIC)], versions([(12, MAINNET_MAGIC), (13, MAINNET_MAGIC), (14, MAINNET_MAGIC)]))
+    assert sends(outs, { _ => true }) == [AnyMessage.Handshake(.Accept(14, mainnet_data()))]
+    assert s.connection == ConnectionState.Initialized
+}
+
+test "responder handshake: refuses no common version" {
+    let (s, outs) = negotiate([(14, MAINNET_MAGIC), (13, MAINNET_MAGIC)], versions([(7, MAINNET_MAGIC), (8, MAINNET_MAGIC), (15, MAINNET_MAGIC)]))
+    assert sends(outs, { _ => true }) == [AnyMessage.Handshake(.Refuse(.VersionMismatch([13, 14])))]
+    assert has_disconnect_for(outs, test_peer(1)) && s.connection == ConnectionState.Connected
+}
+
+test "responder handshake: refuses magic mismatch" {
+    let (s, outs) = negotiate([(13, MAINNET_MAGIC)], versions([(13, 999_999)]))
+    assert sends(outs, { _ => true }) == [AnyMessage.Handshake(.Refuse(.Refused(13, "network magic mismatch")))]
+    assert events(outs).is_empty() && has_disconnect_for(outs, test_peer(1)) && !s.is_initialized()
+}
+
+test "responder handshake: accepted handshake emits initialized event" {
+    let (_, outs) = negotiate([(13, MAINNET_MAGIC)], versions([(13, MAINNET_MAGIC)]))
+    assert events(outs) == [ResponderEvent.PeerInitialized(test_peer(1), 13, mainnet_data())]
+}
+
+test "responder handshake: a query gets the versions and a goodbye" {
+    let ask: handshake.VersionTable<handshake.n2n.VersionData> = handshake.VersionTable.new()
+    ask.insert(13, handshake.n2n.VersionData.new(MAINNET_MAGIC, false, .Some(1), .Some(true)))
+    let (s, outs) = negotiate([(13, MAINNET_MAGIC), (14, MAINNET_MAGIC)], ask)
+    assert sends(outs, { _ => true }) == [AnyMessage.Handshake(.QueryReply(versions([(13, MAINNET_MAGIC), (14, MAINNET_MAGIC)])))]
+    assert events(outs).is_empty() && has_disconnect_for(outs, test_peer(1)) && !s.is_initialized()
+}
+
+test "responder handshake: answers with the data agreed on" {
+    let quiet: handshake.VersionTable<handshake.n2n.VersionData> = handshake.VersionTable.new()
+    quiet.insert(13, handshake.n2n.VersionData.new(MAINNET_MAGIC, true, .Some(0), .Some(false)))
+    let (_, outs) = negotiate([(13, MAINNET_MAGIC)], quiet)
+    assert sends(outs, { _ => true }) == [AnyMessage.Handshake(.Accept(13, handshake.n2n.VersionData.new(MAINNET_MAGIC, true, .Some(0), .Some(false))))]
+}
+
+test "responder handshake: the best common version with unreadable data is refused by its number" {
+    // Versions 13 and 14; the data of 14 has three items.
+    let raw: Vec<u8> = b"\x82\x00\xa2\x0d\x84\x1a\x2d\x96\x4a\x09\xf4\x01\xf4\x0e\x83\x02\xf4\x01"
+    let m = pallas.codec.decode<handshake.Message<handshake.n2n.VersionData>>(raw)?
+    assert m is .Propose(_)
+    if m is .Propose(t) {
+        let (_, outs) = negotiate([(13, MAINNET_MAGIC), (14, MAINNET_MAGIC)], t)
+        assert sends(outs, { m => m is .Handshake(.Refuse(.HandshakeDecodeError(14, _))) }).len() == 1
+        // Versions we do not speak do not matter.
+        let (s, _) = negotiate([(13, MAINNET_MAGIC)], t)
+        assert s.is_initialized()
+    }
+}
+
+test "responder handshake: a peer that never proposes is dropped" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    b.handle_io(.Connected(pid.clone()), SECOND_NS)
+    b.execute(ResponderCommand.Housekeeping, SECOND_NS + DEFAULT_HANDSHAKE_TIMEOUT_NS - 1)
+    assert replies(mut b).is_empty()
+    b.execute(ResponderCommand.Housekeeping, SECOND_NS + DEFAULT_HANDSHAKE_TIMEOUT_NS)
+    assert has_disconnect_for(replies(mut b), pid)
+}
+
+// connection
+
+priv fn same_ip(id: u64) -> PeerId { PeerId { host: "10.0.0.1", port: (3000 + id).to_u16() } }
+
+priv fn knock(mut c: ConnectionResponder, pid: PeerId) -> bool {
+    let s = ResponderState.new()
+    let q = responder_queue()
+    c.visit_connected(pid, mut s, mut q, 0)
+    !has_disconnect_for(queued_replies(mut q), pid)
+}
+
+priv fn leave(mut c: ConnectionResponder, pid: PeerId) {
+    let s = ResponderState.new()
+    let q = responder_queue()
+    c.visit_disconnected(pid, mut s, mut q, 0)
+}
+
+test "responder connection: per ip limit enforced" {
+    let c = ConnectionResponder.new(ConnectionResponderConfig { max_error_count: 5, max_connections_per_ip: 3 })
+    assert [knock(mut c, same_ip(i)) for i in 1..=5] == [true, true, true, false, false]
+    assert knock(mut c, test_peer(2))
+    assert c.active_peers() == 4 && c.accepted == 4 && c.rejected == 2
+}
+
+test "responder connection: banned peer rejected on connect" {
+    let c = ConnectionResponder.new(ConnectionResponderConfig {})
+    c.banned_peers.insert(test_peer(1))
+    assert !knock(mut c, test_peer(1)) && c.active_peers() == 0
+}
+
+test "responder connection: disconnect frees ip slot" {
+    let c = ConnectionResponder.new(ConnectionResponderConfig { max_error_count: 5, max_connections_per_ip: 3 })
+    for i in 1..=3 { assert knock(mut c, same_ip(i)) }
+    leave(mut c, same_ip(1))
+    assert knock(mut c, same_ip(4)) && !knock(mut c, same_ip(5))
+    assert c.active_peers() == 3
+    for i in 1..=5 { leave(mut c, same_ip(i)) }
+    assert c.active_peers() == 0 && c.connections_per_ip.len() == 0 && c.counted.len() == 0
+}
+
+test "responder connection: a banned peer coming and going frees nobody's slot" {
+    let c = ConnectionResponder.new(ConnectionResponderConfig { max_connections_per_ip: 2 })
+    c.banned_peers.insert(same_ip(9))
+    assert knock(mut c, same_ip(1)) && knock(mut c, same_ip(2))
+    for _ in 0..5 {
+        assert !knock(mut c, same_ip(9))
+        leave(mut c, same_ip(9))
+    }
+    assert !knock(mut c, same_ip(3))
+}
+
+test "responder connection: violation leads to ban on housekeeping" {
+    let c = ConnectionResponder.new(ConnectionResponderConfig {})
+    let s = ResponderState.new()
+    let q = responder_queue()
+    s.violation = true
+    c.visit_housekeeping(test_peer(2), mut s, mut q, 0)
+    assert c.banned_peers.contains(test_peer(2)) && c.banned == 1
+    assert has_disconnect_for(queued_replies(mut q), test_peer(2))
+}
+
+test "responder connection: errors over the limit lead to a ban, fewer do not" {
+    let c = ConnectionResponder.new(ConnectionResponderConfig { max_error_count: 1 })
+    let s = ResponderState.new()
+    let q = responder_queue()
+    s.connection = .Connected
+    s.error_count = 1
+    c.visit_housekeeping(test_peer(2), mut s, mut q, 0)
+    assert !c.banned_peers.contains(test_peer(2)) && queued_replies(mut q).is_empty()
+    s.error_count = 2
+    c.visit_housekeeping(test_peer(2), mut s, mut q, 0)
+    assert c.banned_peers.contains(test_peer(2))
+}
+
+// tx-submission
+
+priv fn ready_state() -> ResponderState {
+    let s = ResponderState.new()
+    s.connection = .Initialized
+    s.protocols.handshake = .Done(.Accepted(13, mainnet_data()))
+    s
+}
+
+priv fn a_tx(n: u8, size: u32) -> txsubmission.TxIdAndSize { txsubmission.TxIdAndSize { id: txsubmission.EraTxId { era: 6, id: [n] }, size } }
+
+/// What the sub-behaviour sends at housekeeping in this state.
+priv fn tx_housekeeping(max: u16, move protocol: txsubmission.State) -> Vec<AnyMessage> {
+    let t = TxSubmissionResponder.new(TxSubmissionResponderConfig { max_tx_request: max })
+    let s = ready_state()
+    s.protocols.tx_submission = move protocol
+    let q = responder_queue()
+    t.visit_housekeeping(test_peer(1), mut s, mut q, 0)
+    sends(queued_replies(mut q), { _ => true })
+}
+
+test "responder txsubmission: nothing sent when initialized and init state" { assert tx_housekeeping(10, .Init).is_empty() }
+
+test "responder txsubmission: request tx ids sent when idle" {
+    assert tx_housekeeping(5, .Idle(.Empty)) == [AnyMessage.TxSubmission(.RequestTxIds { blocking: true, ack: 0, req: 5 })]
+}
+
+test "responder txsubmission: max tx request used in request" {
+    assert tx_housekeeping(42, .Idle(.Empty)) == [AnyMessage.TxSubmission(.RequestTxIds { blocking: true, ack: 0, req: 42 })]
+    assert TxSubmissionResponderConfig {}.max_tx_request == 10
+}
+
+test "responder txsubmission: txs extracted and emitted" {
+    let t = TxSubmissionResponder.new(TxSubmissionResponderConfig {})
+    let s = ready_state()
+    let one = txsubmission.EraTxBody { era: 1, body: [0xaa] }
+    let two = txsubmission.EraTxBody { era: 1, body: [0xbb, 0xbb] }
+    s.protocols.tx_submission = .Idle(.Txs([one.clone(), two.clone()]))
+    let q = responder_queue()
+    t.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    t.visit_inbound_msg(test_peer(1), mut s, mut q, 0)
+    assert events(queued_replies(mut q)) == [ResponderEvent.TxReceived(test_peer(1), one), ResponderEvent.TxReceived(test_peer(1), two)]
+}
+
+// composition
+
+priv fn arrives(mut b: ResponderBehavior, pid: PeerId, move msgs: Vec<AnyMessage>) -> Vec<BehaviorOutput<AnyMessage, ResponderEvent>> {
+    b.handle_io(.Recv(pid.clone(), move msgs), 0)
+    replies(mut b)
+}
+
+priv fn goes(mut b: ResponderBehavior, pid: PeerId, m: AnyMessage) { b.handle_io(.Sent(pid.clone(), m.clone()), 0) }
+
+priv fn kept(mut b: ResponderBehavior) -> Vec<BehaviorOutput<AnyMessage, ResponderEvent>> {
+    b.execute(ResponderCommand.Housekeeping, 0)
+    replies(mut b)
+}
+
+priv fn accept_peer(mut b: ResponderBehavior, pid: PeerId) {
+    b.handle_io(.Connected(pid.clone()), 0)
+    let _ = replies(mut b)
+    let _ = arrives(mut b, pid, [.Handshake(.Propose(one_version(13)))])
+    goes(mut b, pid, .Handshake(.Accept(13, mainnet_data())))
+    let _ = replies(mut b)
+}
+
+priv fn peer_state(b: ResponderBehavior, pid: PeerId) -> view ResponderState from { b } fails { std.NotFound } {
+    let .Some(s) = b.peers.get_view(pid) else { fail std.NotFound {} }
+    s
+}
+
+test "responder: ban peer disconnects and prevents reconnect" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    b.execute(ResponderCommand.BanPeer(pid.clone()), 0)
+    assert has_disconnect_for(replies(mut b), pid)
+    b.handle_io(.Disconnected(pid.clone()), 0)
+    assert events(replies(mut b)) == [ResponderEvent.PeerDisconnected(pid.clone())]
+    b.handle_io(.Connected(pid.clone()), 0)
+    assert has_disconnect_for(replies(mut b), pid)
+}
+
+test "responder: full responder lifecycle connect to initialized" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(10)
+    b.handle_io(.Connected(pid.clone()), 0)
+    let _ = replies(mut b)
+    let outs = arrives(mut b, pid, [.Handshake(.Propose(one_version(13)))])
+    assert sends_to(outs, pid, { m => m is .Handshake(.Accept(13, _)) }).len() == 1
+    assert events(outs) == [ResponderEvent.PeerInitialized(pid.clone(), 13, mainnet_data())]
+    assert peer_state(b, pid)?.connection == ConnectionState.Initialized && b.handshake.completed == 1
+}
+
+test "responder: inbound keepalive routed to keepalive only" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(11)
+    accept_peer(mut b, pid)
+    let outs = arrives(mut b, pid, [.KeepAlive(.KeepAlive(42))])
+    assert sends(outs, { _ => true }) == [AnyMessage.KeepAlive(.ResponseKeepAlive(42))]
+    assert events(outs).is_empty() && b.keepalive.responses == 1
+}
+
+test "responder: violation aborts inbound dispatch" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(12)
+    accept_peer(mut b, pid)
+    assert arrives(mut b, pid, [.KeepAlive(.ResponseKeepAlive(99))]).is_empty()
+    // Nothing it says from now on is answered.
+    assert arrives(mut b, pid, [.KeepAlive(.KeepAlive(1)), .ChainSync(.RequestNext)]).is_empty()
+    assert b.violations == 1
+    assert has_disconnect_for(kept(mut b), pid) && b.connection.banned_peers.contains(pid)
+}
+
+test "responder: chainsync request emits event for application" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(13)
+    accept_peer(mut b, pid)
+    let points: Vec<Point> = [.Origin, a_point(42, 0xbb)]
+    assert events(arrives(mut b, pid, [.ChainSync(.FindIntersect(points.clone()))])) == [ResponderEvent.IntersectionRequested(pid.clone(), points)]
+}
+
+test "responder: txsubmission awaits peer init after handshake" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(14)
+    accept_peer(mut b, pid)
+    let outs = kept(mut b)
+    outs.append_move(kept(mut b))
+    assert sends(outs, { m => m is .TxSubmission(_) }).is_empty()
+}
+
+test "responder: peer init after housekeeping requests tx ids once" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(15)
+    accept_peer(mut b, pid)
+    let outs = kept(mut b)
+    outs.append_move(arrives(mut b, pid, [.TxSubmission(.Init)]))
+    outs.append_move(kept(mut b))
+    let got = sends(outs, { m => m is .TxSubmission(_) })
+    for m in got { goes(mut b, pid, m) }
+    assert !peer_state(b, pid)?.violation
+    assert got.len() == 1 && got[0] is .TxSubmission(.RequestTxIds { .. })
+}
+
+test "responder: txsubmission requests tx ids once until sent" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(60)
+    accept_peer(mut b, pid)
+    let _ = arrives(mut b, pid, [.TxSubmission(.Init)])
+    let outs = kept(mut b)
+    outs.append_move(kept(mut b))
+    let ids = sends(outs, { m => m is .TxSubmission(.RequestTxIds { .. }) })
+    assert ids.len() == 1
+    goes(mut b, pid, ids[0])
+    assert !peer_state(b, pid)?.violation
+}
+
+test "responder: leios notify request is left to the application" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(15)
+    accept_peer(mut b, pid)
+    let outs = arrives(mut b, pid, [.LeiosNotify(.RequestNext)])
+    assert events(outs) == [ResponderEvent.EbNotificationRequested(pid.clone())]
+    assert sends(outs, { m => m is .LeiosNotify(_) }).is_empty()
+    assert peer_state(b, pid)?.protocols.leios_notify == leiosnotify.State.Busy
+}
+
+test "responder: leios notify quit is answered with done" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(16)
+    accept_peer(mut b, pid)
+    let outs = arrives(mut b, pid, [.LeiosNotify(.Quit)])
+    assert sends_to(outs, pid, { m => m == AnyMessage.LeiosNotify(.Done) }).len() == 1 && events(outs).is_empty()
+    goes(mut b, pid, .LeiosNotify(.Done))
+    assert !peer_state(b, pid)?.violation
+    assert peer_state(b, pid)?.protocols.leios_notify == leiosnotify.State.Done
+}
+
+// Beyond the Rust tests.
+
+test "responder: transactions are pulled round after round" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    let _ = arrives(mut b, pid, [.TxSubmission(.Init)])
+    let acked: Vec<u16> = []
+    for round in 0..3 {
+        let ask = sends(kept(mut b), { m => m is .TxSubmission(.RequestTxIds { .. }) })
+        assert ask.len() == 1
+        if ask[0] is .TxSubmission(.RequestTxIds { ack, blocking, .. }) {
+            assert blocking
+            acked.push(ack)
+        }
+        goes(mut b, pid, ask[0])
+        // The peer has none yet: nothing more goes out while it holds the turn.
+        assert kept(mut b).is_empty()
+
+        let first = a_tx(round.to_u8(), 100)
+        let second = a_tx(round.to_u8() + 100, 100)
+        let got = sends(arrives(mut b, pid, [.TxSubmission(.ReplyTxIds([first.clone(), second.clone()]))]), { _ => true })
+        assert got == [AnyMessage.TxSubmission(.RequestTxs([first.id.clone(), second.id.clone()]))]
+        goes(mut b, pid, got[0])
+        let body = txsubmission.EraTxBody { era: 6, body: [round.to_u8()] }
+        // It may leave out transactions it no longer has.
+        assert events(arrives(mut b, pid, [.TxSubmission(.ReplyTxs([body.clone()]))])) == [ResponderEvent.TxReceived(pid.clone(), body)]
+    }
+    assert acked == [0, 2, 2]
+    assert !peer_state(b, pid)?.violation
+
+    let ask = sends(kept(mut b), { _ => true })
+    goes(mut b, pid, ask[0])
+    assert arrives(mut b, pid, [.TxSubmission(.Done)]).is_empty() && !peer_state(b, pid)?.violation
+}
+
+test "responder: large transactions are asked for in several messages" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    let _ = arrives(mut b, pid, [.TxSubmission(.Init)])
+    goes(mut b, pid, sends(kept(mut b), { _ => true })[0])
+    let ids: Vec<txsubmission.TxIdAndSize> = [a_tx(1, 900_000), a_tx(2, 900_000), a_tx(3, 900_000), a_tx(4, 0xffff_ffff), a_tx(5, 1)]
+    let asked = sends(arrives(mut b, pid, [.TxSubmission(.ReplyTxIds(ids.clone()))]), { _ => true })
+    let rounds: Vec<u64> = []
+    while asked.len() == 1 {
+        if asked[0] is .TxSubmission(.RequestTxs(list)) { rounds.push(list.len()) }
+        goes(mut b, pid, asked[0])
+        // Housekeeping does not cut in while transactions are wanted.
+        assert kept(mut b).is_empty()
+        asked = sends(arrives(mut b, pid, [.TxSubmission(.ReplyTxs([]))]), { _ => true })
+    }
+    assert rounds == [2, 1, 1, 1]
+    assert sends(kept(mut b), { m => m is .TxSubmission(.RequestTxIds { ack: 5, .. }) }).len() == 1
+}
+
+test "responder: replies nobody could have asked for are violations" {
+    let cases: Vec<(txsubmission.Message, txsubmission.Message)> = [
+        (.RequestTxIds { blocking: true, ack: 0, req: 1 }, .ReplyTxIds([a_tx(1, 1), a_tx(2, 1)]))
+        (.RequestTxIds { blocking: true, ack: 0, req: 1 }, .ReplyTxIds([]))
+        (.RequestTxIds { blocking: false, ack: 0, req: 1 }, .Done)
+        (.RequestTxs([a_tx(1, 1).id]), .ReplyTxs([txsubmission.EraTxBody { era: 6, body: [1] }, txsubmission.EraTxBody { era: 6, body: [2] }]))
+    ]
+    for (ask, answer) in cases {
+        let b = ResponderBehavior.new()
+        let pid = test_peer(1)
+        accept_peer(mut b, pid)
+        let _ = arrives(mut b, pid, [.TxSubmission(.Init)])
+        goes(mut b, pid, .TxSubmission(ask.clone()))
+        assert !peer_state(b, pid)?.violation
+        assert arrives(mut b, pid, [.TxSubmission(answer.clone())]).is_empty()
+        assert peer_state(b, pid)?.violation
+    }
+}
+
+test "responder: every request reaches the application and every answer the wire" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    let tip = mock_tip()
+    let bitmaps = leiosfetch.Bitmaps.all(2)?
+    let r = far_range()
+
+    // A request, the event it raises, the command that answers, and what goes out.
+    let rounds: Vec<(AnyMessage, ResponderEvent, ResponderCommand, Vec<AnyMessage>)> = [
+        (.ChainSync(.FindIntersect([.Origin])), .IntersectionRequested(pid.clone(), [.Origin]), .ProvideIntersection(pid.clone(), .Origin, tip.clone()), [.ChainSync(.IntersectFound(.Origin, tip.clone()))])
+        (.ChainSync(.RequestNext), .NextHeaderRequested(pid.clone()), .ProvideHeader(pid.clone(), mock_header(), tip.clone()), [.ChainSync(.RollForward(mock_header(), tip.clone()))])
+        (.ChainSync(.RequestNext), .NextHeaderRequested(pid.clone()), .ProvideRollback(pid.clone(), .Origin, tip.clone()), [.ChainSync(.RollBackward(.Origin, tip.clone()))])
+        (.BlockFetch(.RequestRange(r.clone())), .BlockRangeRequested(pid.clone(), r.clone()), .ProvideBlocks(pid.clone(), [[1], [2]]), [.BlockFetch(.StartBatch), .BlockFetch(.Block([1])), .BlockFetch(.Block([2])), .BlockFetch(.BatchDone)])
+        (.PeerSharing(.ShareRequest(7)), .PeersRequested(pid.clone(), 7), .ProvidePeers(pid.clone(), [v4(1, 2, 3, 4, 5)]), [.PeerSharing(.SharePeers([v4(1, 2, 3, 4, 5)]))])
+        (.LeiosNotify(.RequestNext), .EbNotificationRequested(pid.clone()), .ProvideEbAnnouncement(pid.clone(), [0x80]), [.LeiosNotify(.BlockAnnouncement([0x80]))])
+        (.LeiosNotify(.RequestNext), .EbNotificationRequested(pid.clone()), .ProvideEbOffer(pid.clone(), .Origin, 9), [.LeiosNotify(.BlockOffer(.Origin, 9))])
+        (.LeiosNotify(.RequestNext), .EbNotificationRequested(pid.clone()), .ProvideEbTxsOffer(pid.clone(), .Origin), [.LeiosNotify(.BlockTxsOffer(.Origin))])
+        (.LeiosNotify(.RequestNext), .EbNotificationRequested(pid.clone()), .ProvideVotes(pid.clone(), [[0x80]]), [.LeiosNotify(.Votes([[0x80]]))])
+        (.LeiosFetch(.BlockRequest(.Origin)), .EbRequested(pid.clone(), .Origin), .ProvideEb(pid.clone(), [0xa0]), [.LeiosFetch(.Block([0xa0]))])
+        (.LeiosFetch(.BlockTxsRequest(.Origin, bitmaps.clone())), .EbTxsRequested(pid.clone(), .Origin, bitmaps.clone()), .ProvideEbTxs(pid.clone(), [[0x80]]), [.LeiosFetch(.BlockTxs([[0x80]]))])
+    ]
+    for (ask, event, command, want) in rounds {
+        let outs = arrives(mut b, pid, [ask.clone()])
+        assert events(outs) == [event.clone()]
+        b.execute(command.clone(), 0)
+        let answer = sends_to(replies(mut b), pid, { _ => true })
+        assert answer == want
+        for m in answer { goes(mut b, pid, m) }
+        assert replies(mut b).is_empty() && !peer_state(b, pid)?.violation
+    }
+    assert b.chainsync.requests == 2 && b.blockfetch.requests == 1 && b.peersharing.requests == 1
+}
+
+test "responder: messages only the server sends are violations" {
+    let tip = mock_tip()
+    let msgs: Vec<AnyMessage> = [
+        .Handshake(.Accept(13, mainnet_data())), .Handshake(.Refuse(.Refused(13, "no"))), .Handshake(.Propose(one_version(13)))
+        .KeepAlive(.ResponseKeepAlive(1)), .ChainSync(.AwaitReply), .ChainSync(.IntersectFound(.Origin, tip.clone())), .ChainSync(.RollBackward(.Origin, tip.clone()))
+        .PeerSharing(.SharePeers([])), .BlockFetch(.StartBatch), .BlockFetch(.Block([1])), .BlockFetch(.BatchDone)
+        .TxSubmission(.RequestTxIds { blocking: true, ack: 0, req: 1 }), .TxSubmission(.ReplyTxs([])), .TxSubmission(.Done)
+        .LeiosNotify(.BlockOffer(.Origin, 1)), .LeiosNotify(.Done), .LeiosFetch(.Block([1])), .LeiosFetch(.BlockTxs([]))
+    ]
+    for m in msgs {
+        let b = ResponderBehavior.new()
+        let pid = test_peer(1)
+        accept_peer(mut b, pid)
+        assert arrives(mut b, pid, [m.clone()]).is_empty()
+        assert peer_state(b, pid)?.violation && b.violations == 1
+    }
+}
+
+test "responder: a peer cannot answer its own requests" {
+    // Each second message is legal in the state the first leaves, but only for us.
+    let pairs: Vec<(AnyMessage, AnyMessage)> = [
+        (.KeepAlive(.KeepAlive(1)), .KeepAlive(.ResponseKeepAlive(1)))
+        (.ChainSync(.RequestNext), .ChainSync(.AwaitReply))
+        (.BlockFetch(.RequestRange(far_range())), .BlockFetch(.NoBlocks))
+        (.PeerSharing(.ShareRequest(1)), .PeerSharing(.SharePeers([])))
+        (.LeiosNotify(.RequestNext), .LeiosNotify(.Canceled))
+        (.LeiosFetch(.BlockRequest(.Origin)), .LeiosFetch(.Block([1])))
+        (.TxSubmission(.Init), .TxSubmission(.RequestTxs([])))
+    ]
+    for (ask, answer) in pairs {
+        let b = ResponderBehavior.new()
+        let pid = test_peer(1)
+        accept_peer(mut b, pid)
+        let _ = arrives(mut b, pid, [ask.clone()])
+        assert !peer_state(b, pid)?.violation
+        let _ = arrives(mut b, pid, [answer.clone()])
+        assert peer_state(b, pid)?.violation
+    }
+}
+
+test "responder: requests sent ahead of the answers are taken in order" {
+    let requests: Vec<AnyMessage> = [.KeepAlive(.KeepAlive(1)), .ChainSync(.RequestNext), .BlockFetch(.RequestRange(far_range())), .PeerSharing(.ShareRequest(1)), .LeiosNotify(.RequestNext), .LeiosFetch(.BlockRequest(.Origin))]
+    let answers: Vec<AnyMessage> = [.KeepAlive(.ResponseKeepAlive(1)), .ChainSync(.RollBackward(.Origin, mock_tip())), .BlockFetch(.NoBlocks), .PeerSharing(.SharePeers([])), .LeiosNotify(.Canceled), .LeiosFetch(.Block([1]))]
+    for i in 0..6 {
+        let b = ResponderBehavior.new()
+        let pid = test_peer(1)
+        accept_peer(mut b, pid)
+        // One request is heard at a time, the next once the answer has left.
+        assert arrives(mut b, pid, [requests[i].clone(), requests[i].clone(), requests[i].clone()]).len() == 1
+        assert peer_state(b, pid)?.pipelined.len() == 2
+        for left in [1u64, 0] {
+            goes(mut b, pid, answers[i])
+            assert replies(mut b).len() == 1 && peer_state(b, pid)?.pipelined.len() == left
+        }
+        goes(mut b, pid, answers[i])
+        assert replies(mut b).is_empty()
+        assert peer_state(b, pid)?.pipelined_bytes == 0 && !peer_state(b, pid)?.violation
+    }
+}
+
+test "responder: waiting requests of one protocol do not hold up another" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    assert arrives(mut b, pid, [.ChainSync(.RequestNext), .ChainSync(.RequestNext), .KeepAlive(.KeepAlive(5)), .ChainSync(.Done)]).len() == 2
+    // `AwaitReply` leaves the turn with us.
+    goes(mut b, pid, .ChainSync(.AwaitReply))
+    goes(mut b, pid, .KeepAlive(.ResponseKeepAlive(5)))
+    assert replies(mut b).is_empty() && peer_state(b, pid)?.pipelined.len() == 2
+    goes(mut b, pid, .ChainSync(.RollForward(mock_header(), mock_tip())))
+    assert events(replies(mut b)) == [ResponderEvent.NextHeaderRequested(pid.clone())]
+    goes(mut b, pid, .ChainSync(.RollForward(mock_header(), mock_tip())))
+    assert peer_state(b, pid)?.protocols.chainsync == chainsync.State<chainsync.HeaderContent>.Done
+    assert !peer_state(b, pid)?.violation
+}
+
+test "responder: a peer cannot make requests pile up" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    let n: u64 = 0
+    while !peer_state(b, pid)?.violation {
+        let _ = arrives(mut b, pid, [.ChainSync(.RequestNext)])
+        n += 1
+        assert n < 40_000
+    }
+    // One heard, 32,767 waiting at two bytes each, one too many.
+    assert n == 32_769 && peer_state(b, pid)?.pipelined_bytes <= 65_535
+}
+
+test "responder: nothing but the handshake is heard before it is complete" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    b.handle_io(.Connected(pid.clone()), 0)
+    assert arrives(mut b, pid, [.ChainSync(.FindIntersect([.Origin])), .Handshake(.Propose(one_version(13)))]).is_empty()
+    assert peer_state(b, pid)?.violation && has_disconnect_for(kept(mut b), pid)
+}
+
+test "responder: nothing is kept of a peer that left" {
+    let b = ResponderBehavior.new()
+    for i in 1..=50 {
+        accept_peer(mut b, test_peer(i))
+        b.handle_io(.Error(test_peer(i), InterfaceError { text: "gone" }), 0)
+        assert has_disconnect_for(replies(mut b), test_peer(i))
+        b.handle_io(.Disconnected(test_peer(i)), 0)
+        let _ = replies(mut b)
+    }
+    assert b.peers.len() == 0 && b.connection.active_peers() == 0
+    assert arrives(mut b, test_peer(1), [.KeepAlive(.KeepAlive(1))]).is_empty()
+    goes(mut b, test_peer(1), .KeepAlive(.KeepAlive(1)))
+    assert replies(mut b).is_empty()
+}

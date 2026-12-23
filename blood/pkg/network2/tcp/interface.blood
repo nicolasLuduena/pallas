@@ -1,0 +1,206 @@
+/// The two ends of a TCP connection as interfaces.
+namespace pallas.network2
+
+/// Opens connections to peers.
+pub struct TcpInterface {
+    priv pool: Pool
+}
+
+pub fn TcpInterface.new(options: TcpOptions) -> TcpInterface { TcpInterface { pool: new_pool(PROTOCOL_CLIENT, options) } }
+
+/// Accepts messages of any size on connections made after this call.
+pub fn TcpInterface.disable_size_limits(mut t: TcpInterface) { t.pool.options.size_limits = false }
+
+/// Connections open or being opened or closed.
+pub fn TcpInterface.connections(t: TcpInterface) -> u64 { t.pool.conns.len() }
+
+/// Does the queued commands, waits for the network until something happens or `timeout_ns` is
+/// over (`.None`: as long as it takes), and queues what happened as events. While earlier events
+/// have not been taken it neither waits nor reads, so a caller that falls behind slows the peers
+/// down instead of piling up their messages. Fails only when the system gives no poller.
+///
+/// A host name is resolved in the turn, which waits for the resolver. Use addresses where that
+/// matters.
+pub fn TcpInterface.turn(mut t: TcpInterface, timeout_ns: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    ensure_poller(mut t.pool)?
+    let may_read = t.pool.events.is_empty()
+    let now_ns = std.sys.Clock.now()
+    run_pool_commands(mut t.pool, now_ns)
+    resolve_one(mut t.pool, now_ns)
+    let ready = wait_ready(mut t.pool, timeout_ns, now_ns)?
+    let now_ns = std.sys.Clock.now()
+    for e in ready { on_ready(mut t.pool, e, now_ns, may_read) }
+    run_deadlines(mut t.pool, now_ns, may_read)
+}
+
+/// Closes every connection.
+pub fn TcpInterface.close(mut t: TcpInterface) needs { std.sys.Net, std.sys.Poll } { close_pool(mut t.pool) }
+
+impl Interface<AnyMessage> for TcpInterface {
+    fn dispatch(mut i: Self, move cmd: InterfaceCommand<AnyMessage>) { i.pool.commands.push(move cmd) }
+    fn next_event(mut i: Self, now_ns: u64) -> Option<InterfaceEvent<AnyMessage>> { i.pool.events.pop() }
+}
+
+/// Tells who is on the other end of an accepted socket. The standard library only offers that
+/// through its C layer, which this package does not use; an application that may use it can provide
+/// its own layer over `std.os.peer_addr`.
+pub shareable service PeerAddress default PeerAddress.Unknown {
+    fn of(fd: std.os.Fd) -> Option<std.sys.SocketAddr>;
+}
+
+/// Knows nobody. Peers are then named `unknown-1`, `unknown-2` and so on, and since every name is
+/// new, limits per address and bans do not bite: `TcpOptions.max_connections` still does.
+pub layer PeerAddress.Unknown: PeerAddress {
+    fn of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> { .None }
+}
+
+/// Accepts connections from peers.
+pub struct TcpListenerInterface {
+    priv pool: Pool
+    /// The listening socket; -1 once closed.
+    priv listener: i32
+    priv watching: bool
+    /// After a failed accept: when to try again.
+    priv paused_until: Option<u64>
+    priv unknown_peers: u64
+}
+
+/// Connections taken from the listener in one turn.
+priv const ACCEPT_BUDGET: u64 = 64
+
+/// How long to leave the listener alone when accepting fails, for want of descriptors say.
+priv const ACCEPT_PAUSE_NS: u64 = 100_000_000
+
+/// Takes over a listening socket. Peers that say nothing for `DEFAULT_IDLE_TIMEOUT_NS` are
+/// dropped unless `options` says otherwise.
+pub fn TcpListenerInterface.new(move listener: std.os.Fd, options: TcpOptions) -> TcpListenerInterface needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(move listener)
+    let t = TcpListenerInterface { pool: new_pool(PROTOCOL_SERVER, options), listener: raw, watching: false, paused_until: .None, unknown_peers: 0 }
+    if t.pool.options.idle_timeout_ns is .None { t.pool.options.idle_timeout_ns = .Some(DEFAULT_IDLE_TIMEOUT_NS) }
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    t
+}
+
+/// Listens on `addr`. Port 0 takes a free one, which `port` tells.
+pub fn TcpListenerInterface.bind(addr: std.sys.SocketAddr, options: TcpOptions) -> TcpListenerInterface needs { std.sys.Net } fails { std.sys.IoError } {
+    TcpListenerInterface.new(std.sys.Net.listen(addr, std.sys.ListenOptions {})?, options)?
+}
+
+pub fn TcpListenerInterface.port(t: TcpListenerInterface) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(t.listener)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+/// Accepts messages of any size on connections accepted after this call.
+pub fn TcpListenerInterface.disable_size_limits(mut t: TcpListenerInterface) { t.pool.options.size_limits = false }
+
+/// Connections open or being closed.
+pub fn TcpListenerInterface.connections(t: TcpListenerInterface) -> u64 { t.pool.conns.len() }
+
+/// Watches the listener, or stops while accepting is paused.
+priv fn watch_listener(mut t: TcpListenerInterface, now_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if t.paused_until is .Some(at) && now_ns >= at { t.paused_until = .None }
+    let want = t.paused_until is .None && t.listener >= 0
+    if want == t.watching { return }
+    let taken = std.mem.replace(mut t.pool.poller, .None)
+    if move taken is .Some(q) {
+        let r = if want {
+            try std.sys.Poll.register(mut q, t.listener, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))
+        } else {
+            try std.sys.Poll.deregister(mut q, t.listener)
+        }
+        t.pool.poller = .Some(move q)
+        r?
+    }
+    t.watching = want
+}
+
+/// One accepted socket with the name of its peer, or why there is none.
+priv enum Accepted {
+    Socket(i32, Option<std.sys.SocketAddr>)
+    None
+    Failed(str)
+}
+
+priv fn accept_socket(listener: i32) -> Accepted needs { std.sys.Net, PeerAddress } {
+    let fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        let got = std.sys.Net.accept_nonblocking(fd)?
+        let addr = PeerAddress.of(got)
+        .Socket(std.os.into_raw(move got), addr)
+    } catch {
+        e => if e.kind is .WouldBlock { .None } else { .Failed(io_text(e)) }
+    }
+}
+
+priv fn accept_ready(mut t: TcpListenerInterface, now_ns: u64) needs { std.sys.Net, std.sys.Poll, PeerAddress } {
+    for _ in 0..ACCEPT_BUDGET {
+        match accept_socket(t.listener) {
+            .None => { return }
+            .Failed(why) => {
+                t.paused_until = .Some(now_ns.saturating_add(ACCEPT_PAUSE_NS))
+                t.pool.events.push(.Error(PeerId { host: "accept-error", port: 0 }, InterfaceError { text: why }))
+                return
+            }
+            .Socket(raw, addr) => {
+                let pid = if addr is .Some(a) {
+                    PeerId { host: ip_text(a.ip()), port: a.port() }
+                } else {
+                    t.unknown_peers += 1
+                    PeerId { host: "unknown-${t.unknown_peers}", port: 0 }
+                }
+                if t.pool.conns.len() >= t.pool.options.max_connections || t.pool.by_peer.contains(pid) {
+                    std.sys.Net.close_quiet(std.os.from_raw(raw))
+                    continue
+                }
+                let token = t.pool.next_token
+                t.pool.next_token += 1
+                let c = new_conn(pid, raw, .Open, now_ns, 0, t.pool.options)
+                t.pool.by_peer.insert(pid.clone(), token)
+                t.pool.events.push(.Connected(pid))
+                keep(mut t.pool, token, move c)
+            }
+        }
+    }
+}
+
+/// As `TcpInterface.turn`, and accepts the connections that wait. `Connect` commands do nothing:
+/// peers come to us.
+pub fn TcpListenerInterface.turn(mut t: TcpListenerInterface, timeout_ns: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerAddress } fails { std.sys.IoError } {
+    ensure_poller(mut t.pool)?
+    let may_read = t.pool.events.is_empty()
+    let now_ns = std.sys.Clock.now()
+    run_pool_commands(mut t.pool, now_ns)
+    watch_listener(mut t, now_ns)?
+    let wait = timeout_ns
+    if t.paused_until is .Some(at) { wait = .Some(std.num.min(timeout_ns ?? std.u64.MAX, at.saturating_sub(now_ns))) }
+    let ready = wait_ready(mut t.pool, wait, now_ns)?
+    let now_ns = std.sys.Clock.now()
+    for e in ready {
+        if e.token.raw != LISTENER_TOKEN {
+            on_ready(mut t.pool, e, now_ns, may_read)
+        } else if may_read {
+            accept_ready(mut t, now_ns)
+        }
+    }
+    run_deadlines(mut t.pool, now_ns, may_read)
+}
+
+/// Closes the listener and every connection.
+pub fn TcpListenerInterface.close(mut t: TcpListenerInterface) needs { std.sys.Net, std.sys.Poll } {
+    close_pool(mut t.pool)
+    if t.listener >= 0 { std.sys.Net.close_quiet(std.os.from_raw(t.listener)) }
+    t.listener = -1
+    t.watching = false
+}
+
+impl Interface<AnyMessage> for TcpListenerInterface {
+    fn dispatch(mut i: Self, move cmd: InterfaceCommand<AnyMessage>) {
+        if !(cmd is .Connect(_)) { i.pool.commands.push(move cmd) }
+    }
+    fn next_event(mut i: Self, now_ns: u64) -> Option<InterfaceEvent<AnyMessage>> { i.pool.events.pop() }
+}

@@ -1,0 +1,84 @@
+/// Emulated initiators for testing a responder. Each follows one script: handshake, chain-sync,
+/// block-fetch, keep-alive, peer-sharing, disconnect.
+namespace pallas.network2
+
+priv const MILLI_NS: u64 = 1_000_000
+
+pub struct MockInitiatorInterface {
+    pub pending: ReplyQueue<AnyMessage>
+    priv inbox: Fifo<InterfaceCommand<AnyMessage>>
+    /// Headers each peer has received.
+    priv headers: Map<PeerId, u64>
+    priv max_headers_per_peer: u64
+    priv rng: std.rand.Rng
+}
+
+/// `num_peers` initiators that connect within a second and a half, each asking for
+/// `max_headers_per_peer` headers.
+pub fn MockInitiatorInterface.new(num_peers: u16, max_headers_per_peer: u64, seed: u64) -> MockInitiatorInterface {
+    let m = MockInitiatorInterface { pending: ReplyQueue.new(), inbox: Fifo.new(), headers: Map.new(), max_headers_per_peer, rng: std.rand.seeded(seed) }
+    for i in 0..num_peers.to_u64() {
+        let pid = PeerId { host: "10.0.0.${i + 1}", port: ((3000 + i) % 65_536).to_u16() }
+        m.pending.push((100 + m.rng.below(1400)) * MILLI_NS, .Connected(move pid))
+    }
+    m
+}
+
+priv fn mock_jitter(mut m: MockInitiatorInterface) -> u64 { (50 + m.rng.below(450)) * MILLI_NS }
+
+/// What the peer does once it has `msg`.
+priv fn script(mut m: MockInitiatorInterface, pid: PeerId, msg: AnyMessage) {
+    let delay = mock_jitter(mut m)
+    match msg {
+        .Handshake(.Accept(_, _)) => m.pending.push_jittered_msg(pid, .ChainSync(.FindIntersect([.Origin])), delay)
+        .ChainSync(.IntersectFound(_, _)) => m.pending.push_jittered_msg(pid, .ChainSync(.RequestNext), delay)
+        .ChainSync(.RollForward(_, _)) => {
+            let n = (m.headers.get(pid) ?? 0) + 1
+            m.headers.insert(pid.clone(), n)
+            if n < m.max_headers_per_peer {
+                m.pending.push_jittered_msg(pid, .ChainSync(.RequestNext), delay)
+            } else {
+                let from: Vec<u8> = []
+                from.resize_u8(32, 0xaa)
+                let to: Vec<u8> = []
+                to.resize_u8(32, 0xbb)
+                let range = BlockRange { from: .Specific(1, move from), to: .Specific(n, move to) }
+                m.pending.push_jittered_msg(pid, .BlockFetch(.RequestRange(move range)), delay)
+            }
+        }
+        .BlockFetch(.BatchDone) => {
+            let cookie = m.rng.below(65_536).to_u16()
+            m.pending.push_jittered_msg(pid, .KeepAlive(.KeepAlive(cookie)), delay)
+        }
+        .KeepAlive(.ResponseKeepAlive(_)) => m.pending.push_jittered_msg(pid, .PeerSharing(.ShareRequest(3)), delay)
+        .PeerSharing(.SharePeers(_)) => m.pending.push_jittered_disconnect(pid, delay)
+        _ => {}
+    }
+}
+
+impl Interface<AnyMessage> for MockInitiatorInterface {
+    fn dispatch(mut i: Self, move cmd: InterfaceCommand<AnyMessage>) { i.inbox.push(move cmd) }
+
+    fn next_event(mut i: Self, now_ns: u64) -> Option<InterfaceEvent<AnyMessage>> {
+        i.pending.now_ns = std.num.max(i.pending.now_ns, now_ns)
+        while i.inbox.pop() is .Some(cmd) {
+            match cmd {
+                .Connect(pid) => i.pending.push(mock_jitter(mut i), .Connected(pid.clone()))
+                .Disconnect(pid) => i.pending.push_jittered_disconnect(pid, mock_jitter(mut i))
+                .Send(pid, msg) => {
+                    i.pending.push(0, .Sent(pid.clone(), msg.clone()))
+                    script(mut i, pid, msg)
+                }
+            }
+        }
+        let event = take_due(mut i.pending)?
+        if event is .Connected(pid) {
+            // A peer proposes as soon as it is connected.
+            let table: handshake.VersionTable<handshake.n2n.VersionData> = handshake.VersionTable.new()
+            table.insert(13, handshake.n2n.VersionData.new(MAINNET_MAGIC, false, .Some(1), .Some(false)))
+            let delay = mock_jitter(mut i)
+            i.pending.push_jittered_msg(pid, .Handshake(.Propose(move table)), delay)
+        }
+        .Some(event)
+    }
+}

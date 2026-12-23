@@ -1,0 +1,581 @@
+/// Peers that do not play along, after `tests/message_size_limits.rs`: raw sockets on one side, an
+/// interface on the other.
+namespace pallas.network2
+
+/// One segment.
+priv fn segment(protocol: u16, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_segments(mut out, protocol, 0, payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A header that announces `len` bytes, and no payload.
+priv fn bare_header(protocol: u16, len: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    Header { timestamp: 0, protocol, payload_len: len }.push(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn listening(options: TcpOptions) -> TcpListenerInterface needs { std.sys.Net } fails { std.sys.IoError } {
+    TcpListenerInterface.bind(std.sys.SocketAddr.localhost(0), options)?
+}
+
+/// A raw client of `t`, not blocking.
+priv fn raw_client(t: TcpListenerInterface) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(t.port()?), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Sends on a raw client held as a number, for tests that hang up halfway.
+priv fn send_on(raw: i32, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.send(fd, bytes)?
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn is_shut(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    is_closed(fd)
+}
+
+/// Turns until there is an event other than a connection, or `limit_ns` is over.
+priv fn next_news(mut t: TcpListenerInterface, limit_ns: u64) -> Option<InterfaceEvent<AnyMessage>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerAddress } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    loop {
+        while t.next_event(0) is .Some(e) { if !(e is .Connected(_)) { return .Some(e) } }
+        if std.sys.Clock.now() - start > limit_ns { return .None }
+        t.turn(.Some(5_000_000))?
+    }
+}
+
+priv fn next_client_news(mut t: TcpInterface, limit_ns: u64) -> Option<InterfaceEvent<AnyMessage>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    loop {
+        while t.next_event(0) is .Some(e) { if !(e is .Connected(_)) { return .Some(e) } }
+        if std.sys.Clock.now() - start > limit_ns { return .None }
+        t.turn(.Some(5_000_000))?
+    }
+}
+
+/// Whether the event is an error whose text contains `text`.
+priv fn is_error(e: Option<InterfaceEvent<AnyMessage>>, text: str) -> bool {
+    if e is .Some(.Error(_, why)) { why.text.contains(text) } else { false }
+}
+
+/// The messages of a `Recv`, encoded.
+priv fn received(e: Option<InterfaceEvent<AnyMessage>>) -> Vec<Vec<u8>> {
+    if e is .Some(.Recv(_, msgs)) { [m.payload() for m in msgs] } else { [] }
+}
+
+/// Whether the other side has closed: a read ends or fails, after whatever is still to read.
+priv fn is_closed(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let sink = std.bytes.Bytes.new()
+    loop {
+        let r = try std.sys.Net.recv(fd, mut sink)
+        match r {
+            .Ok(0) => { return true }
+            .Ok(_) => {}
+            .Err(e) => { return !(e.kind is .WouldBlock) }
+        }
+    }
+}
+
+/// A handshake message of about 10,000 bytes, over the limit of 5,760.
+priv fn oversized_refusal() -> Vec<u8> { padded(0, 10_000) }
+
+/// Writes all of `raw`, letting `t` read in between. False when the peer closed first.
+priv fn send_all(mut t: TcpListenerInterface, fd: std.os.Fd, raw: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerAddress } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.from_vec(raw.clone())
+    let at: u64 = 0
+    while at < tx.len() {
+        let r = try std.sys.Net.send_from(fd, tx, at)
+        match r {
+            .Ok(n) => { at += n }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                t.turn(.Some(1_000_000))?
+            }
+        }
+    }
+    true
+}
+
+test "tcp: a message that never ends drops the connection" {
+    provide { std.sys.Host, PeerAddress.Unknown } {
+        let t = listening(TcpOptions {})?
+        defer t.close()
+        let fd = raw_client(t)?
+        defer std.sys.Net.close_quiet(move fd)
+        // A proposal whose version map never ends, then one whole valid entry after another.
+        std.sys.Net.send(fd, segment(0, b"\x82\x00\xbb\x00\x00\x00\x00\xff\xff\xff\xff"))?
+        let entry = pallas.codec.to_vec(handshake.n2n.VersionData.new(1, false, .Some(0), .Some(false)))
+        let entries: Vec<u8> = []
+        for _ in 0..40 {
+            entries.push(14)
+            entries.push_bytes(entry)
+        }
+        let sent: u64 = 0
+        let news: Option<InterfaceEvent<AnyMessage>> = .None
+        while news is .None && sent < 200 {
+            let _ = send_all(mut t, fd, segment(0, entries))?
+            sent += 1
+            news = next_news(mut t, 5_000_000)?
+        }
+        assert is_error(news, "exceeds the size limit of 5760 bytes")
+        assert is_closed(fd) && t.connections() == 0
+    }
+}
+
+test "tcp: a malformed message drops the connection" {
+    provide { std.sys.Host, PeerAddress.Unknown } {
+        let bad: Vec<(Vec<u8>, str)> = [
+            (segment(0, b"\x82\x18\x63\x64nope"), "is not a valid message")
+            (segment(0, b"\xff"), "malformed CBOR")
+            (segment(2, b"\x82\x04\x1c"), "malformed CBOR")
+            (bare_header(0, 0), "segment without payload")
+        ]
+        for (raw, why) in bad {
+            let t = listening(TcpOptions {})?
+            defer t.close()
+            let fd = raw_client(t)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, raw)?
+            assert is_error(next_news(mut t, SECOND_NS)?, why)
+            assert is_closed(fd) && t.connections() == 0
+        }
+    }
+}
+
+priv fn listener_receives_oversized(disable: bool) -> Option<InterfaceEvent<AnyMessage>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerAddress } fails { std.sys.IoError } {
+    let t = listening(TcpOptions {})?
+    defer t.close()
+    if disable { t.disable_size_limits() }
+    let fd = raw_client(t)?
+    defer std.sys.Net.close_quiet(move fd)
+    for part in pieces(oversized_refusal(), 4_000) { std.sys.Net.send(fd, segment(0, part))? }
+    next_news(mut t, SECOND_NS)?
+}
+
+test "tcp: oversized message is refused by the listener" {
+    provide { std.sys.Host, PeerAddress.Unknown } { assert is_error(listener_receives_oversized(false)?, "exceeds the size limit of 5760 bytes") }
+}
+
+test "tcp: listener without size limits accepts an oversized message" {
+    provide { std.sys.Host, PeerAddress.Unknown } { assert received(listener_receives_oversized(true)?) == [oversized_refusal()] }
+}
+
+/// A listener that is not one of ours, and an interface connecting to it.
+priv fn dialling(options: TcpOptions) -> (std.os.Fd, TcpInterface, PeerId) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let pid = PeerId { host: "127.0.0.1", port: std.sys.Net.local_port(listener)? }
+    let t = TcpInterface.new(options)
+    t.dispatch(.Connect(pid.clone()))
+    (move listener, move t, pid)
+}
+
+priv fn initiator_receives_oversized(disable: bool) -> Option<InterfaceEvent<AnyMessage>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    let (listener, t, _) = dialling(TcpOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    defer t.close()
+    if disable { t.disable_size_limits() }
+    t.turn(.Some(0))?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    // The mode bit set, as a responder replies.
+    for part in pieces(oversized_refusal(), 4_000) { std.sys.Net.send(fd, segment(PROTOCOL_SERVER, part))? }
+    next_client_news(mut t, SECOND_NS)?
+}
+
+test "tcp: oversized message is refused by the initiator" {
+    provide { std.sys.Host } { assert is_error(initiator_receives_oversized(false)?, "exceeds the size limit of 5760 bytes") }
+}
+
+test "tcp: initiator without size limits accepts an oversized message" {
+    provide { std.sys.Host } { assert received(initiator_receives_oversized(true)?) == [oversized_refusal()] }
+}
+
+test "tcp: segments of the other direction are passed over" {
+    provide { std.sys.Host } {
+        let (listener, t, _) = dialling(TcpOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        defer t.close()
+        t.turn(.Some(0))?
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        // Half a reply, a request of the peer's own on the same channel, the other half.
+        std.sys.Net.send(fd, segment(8 | PROTOCOL_SERVER, b"\x82\x01"))?
+        std.sys.Net.send(fd, segment(8, b"\x82\x00\x07"))?
+        std.sys.Net.send(fd, segment(2, b"\xff\xff"))?
+        std.sys.Net.send(fd, segment(8 | PROTOCOL_SERVER, b"\x05"))?
+        assert received(next_client_news(mut t, SECOND_NS)?) == [b"\x82\x01\x05".to_vec()]
+        assert t.connections() == 1
+    }
+}
+
+test "tcp: a peer that sends a byte at a time is understood" {
+    provide { std.sys.Host, PeerAddress.Unknown } {
+        let t = listening(TcpOptions {})?
+        defer t.close()
+        let fd = raw_client(t)?
+        defer std.sys.Net.close_quiet(move fd)
+        let raw = segment(8, b"\x82\x00\x19\x01\x02")
+        raw.push_bytes(segment(8, b"\x81\x02"))
+        let got: Vec<Vec<u8>> = []
+        for i in 0..raw.len() {
+            std.sys.Net.send(fd, raw.view_of()[i..i + 1])?
+            t.turn(.Some(0))?
+            while t.next_event(0) is .Some(e) {
+                assert e is .Connected(_) | .Recv(_, _)
+                got.append_move(received(.Some(e)))
+            }
+        }
+        let last = received(next_news(mut t, 50_000_000)?)
+        got.append_move(last)
+        assert got == [b"\x82\x00\x19\x01\x02".to_vec(), b"\x81\x02".to_vec()]
+    }
+}
+
+priv fn accept_and_close(listener: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.close_quiet(std.sys.Net.accept(fd)?)
+}
+
+test "tcp: a refused connection and one the peer closes are errors" {
+    provide { std.sys.Host } {
+        let (open, t, pid) = dialling(TcpOptions {})?
+        let listener = std.os.into_raw(move open)
+        defer t.close()
+        t.turn(.Some(0))?
+        accept_and_close(listener)?
+        assert is_error(next_client_news(mut t, SECOND_NS)?, "closed the connection")
+        assert t.connections() == 0
+        // Disconnecting what is gone is confirmed all the same.
+        t.dispatch(.Disconnect(pid.clone()))
+        assert next_client_news(mut t, SECOND_NS)? is .Some(.Disconnected(p)) && p == pid
+
+        hang_up(listener)
+        t.dispatch(.Connect(pid.clone()))
+        assert next_client_news(mut t, SECOND_NS)? is .Some(.Error(p, _)) && p == pid
+        assert t.connections() == 0
+    }
+}
+
+test "tcp: what was sent before a disconnect arrives, then the end" {
+    provide { std.sys.Host } {
+        let (listener, t, pid) = dialling(TcpOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        defer t.close()
+        t.turn(.Some(0))?
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        // More than the socket buffers hold.
+        let body: Vec<u8> = []
+        body.resize_u8(2_000_000, 7)
+        let msg = AnyMessage.BlockFetch(.Block(move body))
+        t.turn(.Some(100_000_000))?
+        for _ in 0..8 { t.dispatch(.Send(pid.clone(), msg.clone())) }
+        t.dispatch(.Disconnect(pid.clone()))
+
+        let want: Vec<u8> = []
+        for _ in 0..8 { want.push_bytes(segment(3, msg.payload())) }
+        let got = std.bytes.Bytes.new()
+        let sent: u64 = 0
+        let gone: u64 = 0
+        loop {
+            t.turn(.Some(1_000_000))?
+            while t.next_event(0) is .Some(e) {
+                match e {
+                    .Sent(_, m) => { assert m == msg && gone == 0; sent += 1 }
+                    .Disconnected(_) => { gone += 1 }
+                    _ => { assert e is .Connected(_) }
+                }
+            }
+            let ended = loop {
+                let r = try std.sys.Net.recv(fd, mut got)
+                if r is .Ok(0) { break true }
+                if r is .Err(e) {
+                    assert e.kind is .WouldBlock
+                    break false
+                }
+            }
+            if ended { break }
+        }
+        assert sent == 8 && gone == 1
+        assert got.len() == want.len()
+        // The headers carry the time; compare the payloads.
+        let at: u64 = 0
+        while at < want.len() {
+            let h = segment_at(got, at)? ?? { fail std.NotFound {} }
+            let end = at + HEADER_LEN + h.payload_len.to_u64()
+            assert h.protocol == 3 && got.view_range(at + HEADER_LEN, end) == want.view_of()[at + HEADER_LEN..end]
+            at = end
+        }
+        // Our side is kept only until the peer hangs up.
+        assert t.connections() == 1
+        std.sys.Net.shutdown_write(fd)?
+        for _ in 0..50 { if t.connections() > 0 { t.turn(.Some(10_000_000))? } }
+        assert t.connections() == 0
+    }
+}
+
+test "tcp: a peer that stops reading does not keep a disconnect waiting" {
+    provide { std.sys.Host } {
+        let (listener, t, pid) = dialling(TcpOptions { linger_ns: 100_000_000 })?
+        defer std.sys.Net.close_quiet(move listener)
+        defer t.close()
+        t.turn(.Some(0))?
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        t.turn(.Some(100_000_000))?
+        let body: Vec<u8> = []
+        body.resize_u8(2_000_000, 7)
+        let msg = AnyMessage.BlockFetch(.Block(move body))
+        for _ in 0..8 { t.dispatch(.Send(pid.clone(), msg.clone())) }
+        t.dispatch(.Disconnect(pid.clone()))
+        let gone = false
+        for _ in 0..100 {
+            if gone { break }
+            t.turn(.Some(20_000_000))?
+            while t.next_event(0) is .Some(e) { if e is .Disconnected(p) { assert p == pid; gone = true } }
+        }
+        assert gone && t.connections() == 0
+    }
+}
+
+test "tcp: a peer that does not read is dropped at the cap, or when it stalls" {
+    provide { std.sys.Host } {
+        for (options, why) in [(TcpOptions { max_outbound_bytes: 6_000_000 }, "does not read"), (TcpOptions { write_timeout_ns: 100_000_000 }, "does not read")] {
+            let (listener, t, pid) = dialling(options)?
+            defer std.sys.Net.close_quiet(move listener)
+            defer t.close()
+            t.turn(.Some(0))?
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            t.turn(.Some(100_000_000))?
+            let body: Vec<u8> = []
+            body.resize_u8(2_000_000, 7)
+            let msg = AnyMessage.BlockFetch(.Block(move body))
+            let news: Option<InterfaceEvent<AnyMessage>> = .None
+            let sent: u64 = 0
+            while sent < 20 && !(news is .Some(.Error(_, _))) {
+                t.dispatch(.Send(pid.clone(), msg.clone()))
+                sent += 1
+                news = next_client_news(mut t, if options.max_outbound_bytes < 10_000_000 { 1_000_000 } else { 300_000_000 })?
+            }
+            assert is_error(news, why)
+            assert t.connections() == 0
+        }
+    }
+}
+
+test "tcp: a silent peer is dropped by the listener" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, PeerAddress.Unknown } {
+        let t = listening(TcpOptions {})?
+        defer t.close()
+        let fd = raw_client(t)?
+        defer std.sys.Net.close_quiet(move fd)
+        assert next_news(mut t, 50 * SECOND_NS)? is .None
+        std.sys.Net.send(fd, segment(8, b"\x82\x00\x01"))?
+        assert received(next_news(mut t, SECOND_NS)?) == [b"\x82\x00\x01".to_vec()]
+        // Counted from the last byte heard.
+        assert next_news(mut t, 90 * SECOND_NS)? is .None
+        assert is_error(next_news(mut t, 10 * SECOND_NS)?, "gone silent")
+        assert t.connections() == 0
+    }
+}
+
+test "tcp: connections over the maximum are turned away" {
+    provide { std.sys.Host, PeerAddress.Unknown } {
+        let t = listening(TcpOptions { max_connections: 2 })?
+        defer t.close()
+        let one = std.os.into_raw(raw_client(t)?)
+        let two = std.os.into_raw(raw_client(t)?)
+        defer hang_up(two)
+        let three = std.os.into_raw(raw_client(t)?)
+        let hosts: Vec<str> = []
+        for _ in 0..5 {
+            t.turn(.Some(20_000_000))?
+            while t.next_event(0) is .Some(e) { if e is .Connected(p) { hosts.push(p.host.clone()) } }
+        }
+        assert hosts == ["unknown-1", "unknown-2"] && t.connections() == 2
+        assert !is_shut(one) && !is_shut(two) && is_shut(three)
+        hang_up(three)
+        hang_up(one)
+        assert is_error(next_news(mut t, SECOND_NS)?, "closed the connection")
+        let four = raw_client(t)?
+        defer std.sys.Net.close_quiet(move four)
+        t.turn(.Some(100_000_000))?
+        assert t.next_event(0) is .Some(.Connected(_)) && t.connections() == 2
+    }
+}
+
+test "tcp: nothing is read while earlier events wait" {
+    provide { std.sys.Host, PeerAddress.Unknown } {
+        let t = listening(TcpOptions {})?
+        defer t.close()
+        let fd = raw_client(t)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, false)?
+        for _ in 0..50 {
+            std.sys.Net.send(fd, segment(8, b"\x81\x02"))?
+            t.turn(.Some(1_000_000))?
+        }
+        // The connection itself was the first event, and nobody took it.
+        assert t.pool.events.len() == 1
+        assert t.next_event(0) is .Some(.Connected(_))
+        let got: u64 = 0
+        while got < 50 { got += received(next_news(mut t, SECOND_NS)?).len() }
+        assert got == 50
+    }
+}
+
+test "tcp: connect gives up after the timeout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        // The address answers, but only after an hour.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(3001), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 3_600 * SECOND_NS })
+        let t = TcpInterface.new(TcpOptions { connect_timeout_ns: SECOND_NS })
+        defer t.close()
+        let pid = PeerId { host: "127.0.0.1", port: 3001 }
+        t.dispatch(.Connect(pid.clone()))
+        let e = next_client_news(mut t, 10 * SECOND_NS)?
+        assert is_error(e, "connect timeout") && e is .Some(.Error(p, _)) && p == pid
+        assert std.sys.Clock.now() >= SECOND_NS && std.sys.Clock.now() < 2 * SECOND_NS
+        assert t.connections() == 0
+        assert TcpOptions {}.connect_timeout_ns == DEFAULT_CONNECT_TIMEOUT_NS
+    }
+}
+
+test "tcp: a host name is resolved, and each of its addresses tried" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(3001), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.DnsTable.set("relay.example", ["10.9.9.9", "127.0.0.1"])
+        let t = TcpInterface.new(TcpOptions {})
+        defer t.close()
+        let relay = PeerId { host: "relay.example", port: 3001 }
+        let nowhere = PeerId { host: "nowhere.example", port: 3001 }
+        t.dispatch(.Connect(relay.clone()))
+        t.dispatch(.Connect(nowhere.clone()))
+        t.dispatch(.Connect(relay.clone()))
+        let up: u64 = 0
+        let failed: u64 = 0
+        for _ in 0..20 {
+            t.turn(.Some(10_000_000))?
+            while t.next_event(0) is .Some(e) {
+                match e {
+                    .Connected(p) => { assert p == relay; up += 1 }
+                    .Error(p, why) => { assert p == nowhere && why.text.contains("cannot resolve"); failed += 1 }
+                    _ => { assert false }
+                }
+            }
+        }
+        assert up == 1 && failed == 1 && t.connections() == 1
+    }
+}
+
+test "tcp: a peer disconnected before its name is resolved is not dialled" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("relay.example", ["127.0.0.1"])
+        let t = TcpInterface.new(TcpOptions {})
+        defer t.close()
+        let relay = PeerId { host: "relay.example", port: 3001 }
+        t.dispatch(.Connect(relay.clone()))
+        t.dispatch(.Disconnect(relay.clone()))
+        assert next_client_news(mut t, SECOND_NS)? is .Some(.Disconnected(p)) && p == relay
+        assert next_client_news(mut t, SECOND_NS)? is .None && t.connections() == 0
+    }
+}
+
+/// Everyone comes from one address, each from a port of their own.
+priv layer PeerAddress.OneHost(): PeerAddress {
+    let ports: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1000)
+    fn of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> {
+        let port = std.sync.Shared.with(ports, { a => a.fetch_add(1, std.sync.Ordering.Relaxed) })
+        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([9, 9, 9, 9]), port.to_u16()))
+    }
+}
+
+test "tcp: with addresses known, one host gets no more than its share" {
+    provide { std.sys.Host, PeerAddress.OneHost } {
+        let m = Manager { interface: listening(TcpOptions {})?, behavior: ResponderBehavior.new() }
+        defer m.interface.close()
+        m.behavior.connection = ConnectionResponder.new(ConnectionResponderConfig { max_connections_per_ip: 2 })
+        let one = raw_client(m.interface)?
+        defer std.sys.Net.close_quiet(move one)
+        let two = raw_client(m.interface)?
+        defer std.sys.Net.close_quiet(move two)
+        let three = raw_client(m.interface)?
+        defer std.sys.Net.close_quiet(move three)
+        for _ in 0..10 {
+            while m.poll_next(std.sys.Clock.now()) is .Some(_) {}
+            m.interface.turn(.Some(10_000_000))?
+        }
+        assert !is_closed(one) && !is_closed(two) && is_closed(three)
+        assert m.behavior.peers.keys_view()[0] == PeerId { host: "9.9.9.9", port: 1000 }
+    }
+}
+
+/// A network whose `accept` always fails for want of descriptors.
+priv layer std.sys.Net.NoDescriptors: std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EMFILE, "") }
+    ..
+}
+
+test "tcp: a listener that cannot accept rests instead of spinning" {
+    provide { std.sys.Host, std.sys.Net.NoDescriptors, PeerAddress.Unknown } {
+        let t = listening(TcpOptions {})?
+        defer t.close()
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(t.port()?), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let start = std.sys.Clock.now()
+        let turns: u64 = 0
+        let errors: u64 = 0
+        while std.sys.Clock.now() - start < 350_000_000 {
+            t.turn(.Some(50_000_000))?
+            turns += 1
+            while t.next_event(0) is .Some(e) {
+                assert e is .Error(p, _) && p.host == "accept-error"
+                errors += 1
+            }
+        }
+        assert errors >= 2 && errors <= 4 && turns < 40
+    }
+}
+
+test "tcp: a thousand connections come and go without a trace" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, PeerAddress.Unknown } {
+        let m = Manager { interface: listening(TcpOptions { max_connections: 10 })?, behavior: ResponderBehavior.new() }
+        for i in 0..1000 {
+            let fd = std.os.into_raw(raw_client(m.interface)?)
+            // Some hang up at once, some after nonsense, some in the middle of a segment.
+            if i % 3 == 1 { send_on(fd, segment(2, b"\x81\x07"))? }
+            if i % 3 == 2 { send_on(fd, bare_header(3, 500))? }
+            for _ in 0..2 {
+                m.interface.turn(.Some(0))?
+                while m.poll_next(std.sys.Clock.now()) is .Some(_) {}
+            }
+            hang_up(fd)
+            m.behavior.execute(ResponderCommand.Housekeeping, std.sys.Clock.now())
+            for _ in 0..3 {
+                while m.poll_next(std.sys.Clock.now()) is .Some(_) {}
+                m.interface.turn(.Some(0))?
+            }
+        }
+        while m.poll_next(std.sys.Clock.now()) is .Some(_) {}
+        assert m.interface.connections() == 0 && m.interface.pool.by_peer.len() == 0
+        assert m.behavior.peers.len() == 0 && m.behavior.connection.active_peers() == 0
+        assert m.interface.unknown_peers == 1000
+        m.interface.close()
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}

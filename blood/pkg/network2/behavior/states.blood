@@ -1,0 +1,189 @@
+/// What both behaviours track about a peer.
+namespace pallas.network2
+
+@derive(Eq, Copy, Show)
+pub enum ConnectionState {
+    /// Known, never connected since it was last forgotten.
+    New
+    Connecting
+    /// Connected; the handshake is not complete.
+    Connected
+    /// The handshake is complete and the other mini-protocols may run.
+    Initialized
+    Disconnected
+    Errored
+}
+
+/// The state of every mini-protocol of one connection.
+pub struct Protocols {
+    pub handshake: handshake.State<handshake.n2n.VersionData>
+    pub keepalive: keepalive.State
+    pub peersharing: peersharing.State
+    pub blockfetch: blockfetch.State
+    pub chainsync: chainsync.State<chainsync.HeaderContent>
+    pub tx_submission: txsubmission.State
+    pub leios_notify: leiosnotify.State
+    pub leios_fetch: leiosfetch.State
+}
+
+pub fn Protocols.new() -> Protocols {
+    Protocols {
+        handshake: .Propose
+        keepalive: keepalive.State.new()
+        peersharing: peersharing.State.new()
+        blockfetch: blockfetch.State.new()
+        chainsync: .Idle(.New)
+        tx_submission: txsubmission.State.new()
+        leios_notify: leiosnotify.State.new()
+        leios_fetch: leiosfetch.State.new()
+    }
+}
+
+/// Moves the mini-protocol `m` belongs to. On failure nothing changes.
+pub fn Protocols.apply(mut p: Protocols, m: AnyMessage) fails { Error } {
+    match m {
+        .Handshake(x) => { p.handshake = p.handshake.apply(x)? }
+        .KeepAlive(x) => { p.keepalive = p.keepalive.apply(x)? }
+        .PeerSharing(x) => { p.peersharing = p.peersharing.apply(x)? }
+        .BlockFetch(x) => { p.blockfetch = p.blockfetch.apply(x)? }
+        .ChainSync(x) => { p.chainsync = p.chainsync.apply(x)? }
+        .TxSubmission(x) => { p.tx_submission = p.tx_submission.apply(x)? }
+        .LeiosNotify(x) => { p.leios_notify = p.leios_notify.apply(x)? }
+        .LeiosFetch(x) => { p.leios_fetch = p.leios_fetch.apply(x)? }
+    }
+}
+
+/// Moves the state for a message that came from the peer. A message only our own side may send
+/// is refused even where the state would take it.
+pub fn Protocols.apply_inbound(mut p: Protocols, m: AnyMessage, from_client: bool) fails { Error } {
+    if sent_by_client(m) != from_client { fail .AgencyIsOurs }
+    p.apply(m)?
+}
+
+/// Whether the client of the mini-protocol, the side that opened the connection, sends `m`.
+pub fn sent_by_client(m: AnyMessage) -> bool {
+    match m {
+        .Handshake(x) => x is .Propose(_)
+        .KeepAlive(x) => x is .KeepAlive(_) | .Done
+        .PeerSharing(x) => x is .ShareRequest(_) | .Done
+        .BlockFetch(x) => x is .RequestRange(_) | .ClientDone
+        .ChainSync(x) => x is .RequestNext | .FindIntersect(_) | .Done
+        .TxSubmission(x) => !(x is .RequestTxIds { .. } | .RequestTxs(_))
+        .LeiosNotify(x) => x is .RequestNext | .Quit
+        .LeiosFetch(x) => x is .BlockRequest(_) | .BlockTxsRequest(_, _) | .Done
+    }
+}
+
+/// Whether the next message of the mini-protocol `m` belongs to is the server's to send. A client
+/// may send further requests then: the specification calls that pipelining.
+priv fn server_has_turn(p: Protocols, m: AnyMessage) -> bool {
+    match m {
+        .Handshake(_) | .TxSubmission(_) => false
+        .KeepAlive(_) => p.keepalive is .Server(_)
+        .PeerSharing(_) => p.peersharing is .Busy(_)
+        .BlockFetch(_) => p.blockfetch is .Busy(_) | .Streaming(_)
+        .ChainSync(_) => p.chainsync is .CanAwait | .MustReply | .Intersect(_)
+        .LeiosNotify(_) => p.leios_notify is .Busy | .Quit
+        .LeiosFetch(_) => p.leios_fetch is .AwaitingBlock(_) | .AwaitingBlockTxs(_, _)
+    }
+}
+
+/// The accepted version data, once the handshake succeeded.
+pub fn Protocols.version(p: Protocols) -> Option<handshake.n2n.VersionData> {
+    if p.handshake is .Done(.Accepted(_, data)) { return .Some(data) }
+    .None
+}
+
+/// Whether the accepted version carries the Leios overlay.
+pub fn Protocols.supports_leios(p: Protocols) -> bool {
+    p.handshake.accepted_version() is .Some(v) && v >= handshake.n2n.LEIOS_MIN_VERSION
+}
+
+/// The requests pushed for one peer that the transport has not reported sent, at most one per
+/// channel. Until then the protocol state does not show them.
+pub struct UnsentRequests {
+    priv messages: Vec<AnyMessage>
+}
+
+pub fn UnsentRequests.new() -> UnsentRequests { UnsentRequests { messages: [] } }
+
+priv fn UnsentRequests.index_of(u: UnsentRequests, channel: u16) -> Option<u64> {
+    for i in 0..u.messages.len() { if u.messages[i].channel() == channel { return .Some(i) } }
+    .None
+}
+
+/// Notes `m`. False when it is not a request, or its channel has one already.
+priv fn UnsentRequests.insert(mut u: UnsentRequests, m: AnyMessage) -> bool {
+    if !is_request(m) || u.index_of(m.channel()) is .Some(_) { return false }
+    u.messages.push(m.clone())
+    true
+}
+
+/// Takes the request waiting on `channel`.
+pub fn UnsentRequests.take(mut u: UnsentRequests, channel: u16) -> Option<AnyMessage> {
+    let i = u.index_of(channel)?
+    (try u.messages.swap_remove(i)).ok()
+}
+
+/// Forgets `m` once it is sent.
+priv fn UnsentRequests.clear(mut u: UnsentRequests, m: AnyMessage) {
+    if u.index_of(m.channel()) is .Some(i) && u.messages[i] == m { let _ = try u.messages.swap_remove(i) }
+}
+
+priv fn is_request(m: AnyMessage) -> bool {
+    match m {
+        .KeepAlive(x) => x is .KeepAlive(_)
+        .PeerSharing(x) => x is .ShareRequest(_)
+        .BlockFetch(x) => x is .RequestRange(_)
+        .ChainSync(x) => x is .RequestNext | .FindIntersect(_)
+        .LeiosNotify(x) => x is .RequestNext
+        .LeiosFetch(x) => x is .BlockRequest(_) | .BlockTxsRequest(_, _)
+        .TxSubmission(x) => x is .RequestTxIds { .. } | .RequestTxs(_)
+        .Handshake(_) => false
+    }
+}
+
+/// Pushes `m` when it is a request, its channel has none unsent, and the protocol can take it.
+priv fn try_push_request<E>(pid: PeerId, protocols: Protocols, mut unsent: UnsentRequests, m: AnyMessage, mut out: OutboundQueue<AnyMessage, E>) -> bool {
+    if !can_apply(protocols, m) || !unsent.insert(m) { return false }
+    out.send(pid, m.clone())
+    true
+}
+
+priv fn can_apply(protocols: Protocols, m: AnyMessage) -> bool {
+    match m {
+        .Handshake(x) => (try protocols.handshake.apply(x)).is_ok()
+        .KeepAlive(x) => (try protocols.keepalive.apply(x)).is_ok()
+        .PeerSharing(x) => (try protocols.peersharing.apply(x)).is_ok()
+        .BlockFetch(x) => (try protocols.blockfetch.apply(x)).is_ok()
+        .ChainSync(x) => (try protocols.chainsync.apply(x)).is_ok()
+        .TxSubmission(x) => (try protocols.tx_submission.apply(x)).is_ok()
+        .LeiosNotify(x) => (try protocols.leios_notify.apply(x)).is_ok()
+        .LeiosFetch(x) => (try protocols.leios_fetch.apply(x)).is_ok()
+    }
+}
+
+/// Forgets the unsent copy of `m` when the state before `m` can take it.
+priv fn clear_unsent(protocols: Protocols, mut unsent: UnsentRequests, m: AnyMessage) {
+    if can_apply(protocols, m) { unsent.clear(m) }
+}
+
+/// A set of peers that holds at most `cap` and drops the oldest for a new one. Peers decide how
+/// many of them there are, so nothing here may grow without a bound.
+pub struct BoundedPeers {
+    priv cap: u64
+    priv items: Map<PeerId, bool>
+}
+
+pub fn BoundedPeers.new(cap: u64) -> BoundedPeers { BoundedPeers { cap: std.num.max(cap, 1), items: Map.new() } }
+pub fn BoundedPeers.contains(s: BoundedPeers, pid: PeerId) -> bool { s.items.contains(pid) }
+pub fn BoundedPeers.len(s: BoundedPeers) -> u64 { s.items.len() }
+
+pub fn BoundedPeers.insert(mut s: BoundedPeers, pid: PeerId) {
+    if s.items.contains(pid) { return }
+    if s.items.len() >= s.cap {
+        let oldest = s.items.keys_view()[0].clone()
+        let _ = s.items.shift_remove(oldest)
+    }
+    s.items.insert(pid.clone(), true)
+}

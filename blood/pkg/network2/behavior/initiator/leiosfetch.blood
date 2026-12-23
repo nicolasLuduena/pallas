@@ -1,0 +1,63 @@
+/// Fetches endorser blocks and their transactions, each from the peer that offered them.
+namespace pallas.network2
+
+@derive(Eq)
+pub enum FetchRequest {
+    Block(Point)
+    BlockTxs(Point, leiosfetch.Bitmaps)
+}
+
+priv struct QueuedFetch {
+    pid: PeerId
+    request: FetchRequest
+}
+
+pub struct LeiosFetchBehavior {
+    priv requests: Vec<QueuedFetch>
+}
+
+pub fn LeiosFetchBehavior.new() -> LeiosFetchBehavior { LeiosFetchBehavior { requests: [] } }
+
+/// Queues a request for this peer to serve.
+pub fn LeiosFetchBehavior.enqueue(mut l: LeiosFetchBehavior, pid: PeerId, move request: FetchRequest) {
+    l.requests.push(QueuedFetch { pid: pid.clone(), request: move request })
+}
+
+/// Requests waiting for their peers.
+pub fn LeiosFetchBehavior.len(l: LeiosFetchBehavior) -> u64 { l.requests.len() }
+
+/// Sends the first request queued for `pid` when that peer can take one.
+pub fn LeiosFetchBehavior.serve_next(mut l: LeiosFetchBehavior, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    let ready = state.is_initialized() && state.supports_leios() && state.protocols.leios_fetch is .Idle(.None)
+    if !ready || needs_disconnect(state) { return }
+    for i in 0..l.requests.len() {
+        if l.requests[i].pid != pid { continue }
+        let m: AnyMessage = match l.requests[i].request {
+            .Block(point) => .LeiosFetch(.BlockRequest(point.clone()))
+            .BlockTxs(point, bitmaps) => .LeiosFetch(.BlockTxsRequest(point.clone(), bitmaps.clone()))
+        }
+        if state.try_send_request(pid, m, mut out) { let _ = try l.requests.remove(i) }
+        return
+    }
+}
+
+/// Forgets what was queued for a peer that is gone: it may not hold the same blocks when it is
+/// back.
+priv fn LeiosFetchBehavior.purge(mut l: LeiosFetchBehavior, pid: PeerId) { l.requests.retain { r => r.pid != pid } }
+
+/// Turns the response the state holds into an event, once.
+pub fn LeiosFetchBehavior.dispatch(l: LeiosFetchBehavior, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>) {
+    if move state.protocols.leios_fetch.drain() is .Some(d) { out.event(.EbFetched(pid.clone(), move d)) }
+}
+
+impl PeerVisitor for LeiosFetchBehavior {
+    fn visit_inbound_msg(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.dispatch(pid, mut state, mut out)
+        v.serve_next(pid, mut state, mut out)
+    }
+    fn visit_housekeeping(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
+        v.serve_next(pid, mut state, mut out)
+    }
+    fn visit_disconnected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) { v.purge(pid) }
+    fn visit_errored(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) { v.purge(pid) }
+}

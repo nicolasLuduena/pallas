@@ -1,0 +1,97 @@
+/// One connection used directly, waiting for each read and write. The interfaces are the better
+/// fit for more than one peer.
+namespace pallas.network2
+
+/// A connected stream socket carrying multiplexed segments.
+pub linear struct Bearer {
+    priv fd: std.os.Fd
+    /// Received bytes not taken yet.
+    priv rx: std.bytes.Bytes
+}
+
+/// Why a read or write on a bearer failed.
+@derive(Eq)
+pub enum BearerError {
+    Io(std.sys.IoError)
+    /// The peer hung up, in the middle of a segment or between two.
+    Closed
+    Frame(FrameError)
+}
+
+pub fn BearerError.text(e: BearerError) -> str {
+    match e {
+        .Io(io) => io_text(io)
+        .Closed => "the peer closed the connection"
+        .Frame(f) => f.text()
+    }
+}
+
+/// Takes over a connected socket, TCP or Unix.
+pub fn Bearer.from_fd(move fd: std.os.Fd) -> Bearer { Bearer { fd: move fd, rx: std.bytes.Bytes.new() } }
+
+/// Connects over TCP, giving up after `timeout_ns` if given.
+pub fn Bearer.connect_tcp(addr: std.sys.SocketAddr, timeout_ns: Option<u64>) -> Bearer needs { std.sys.Net } fails { std.sys.IoError } {
+    let limit: Option<std.os.Timespec> = .None
+    if timeout_ns is .Some(ns) { limit = .Some(std.os.Timespec { sec: (ns / SECOND_NS).to_i64(), nsec: (ns % SECOND_NS).to_i64() }) }
+    Bearer.from_fd(std.sys.Net.connect(addr, limit)?)
+}
+
+pub fn Bearer.accept_tcp(listener: std.os.Fd) -> Bearer needs { std.sys.Net } fails { std.sys.IoError } {
+    Bearer.from_fd(std.sys.Net.accept(listener)?)
+}
+
+pub fn Bearer.connect_unix(path: str) -> Bearer needs { std.sys.Unix } fails { std.sys.IoError } {
+    Bearer.from_fd(std.sys.Unix.connect(path)?)
+}
+
+pub fn Bearer.accept_unix(listener: std.os.Fd) -> Bearer needs { std.sys.Unix } fails { std.sys.IoError } {
+    Bearer.from_fd(std.sys.Unix.accept(listener)?)
+}
+
+/// Waits for the next whole segment.
+pub fn Bearer.read_segment(mut b: Bearer) -> Segment needs { std.sys.Net } fails { BearerError } {
+    loop {
+        let got = segment_at(b.rx, 0) catch { e => fail .Frame(e) }
+        if got is .Some(header) {
+            let end = HEADER_LEN + header.payload_len.to_u64()
+            let payload = std.slice.to_vec(b.rx.view_range(HEADER_LEN, end))
+            b.rx.consume(end)
+            break Segment { header, payload }
+        }
+        let n = std.sys.Net.recv_upto(b.fd, mut b.rx, READ_CHUNK) catch { e => fail .Io(e) }
+        if n == 0 { fail .Closed }
+    }
+}
+
+/// Reads one segment and returns the messages it completes. `buffers` keeps the parts of messages
+/// between calls. Drop the connection on any failure.
+pub fn Bearer.read_messages<M: Message>(mut b: Bearer, mut buffers: ChannelBuffers) -> Vec<M> needs { std.sys.Net } fails { BearerError } {
+    let s = b.read_segment()?
+    buffers.absorb<M>(s.header.protocol & 0x7fff, s.payload) catch { e => fail .Frame(e) }
+}
+
+/// Writes one segment. The payload must fit in it.
+pub fn Bearer.write_segment(mut b: Bearer, protocol: u16, timestamp: u32, payload: [u8]) needs { std.sys.Net } fails { BearerError } {
+    if payload.len() == 0 { fail .Frame(.EmptySegment) }
+    if payload.len() > MAX_SEGMENT_PAYLOAD_LENGTH { fail .Frame(.TooLarge { limit: MAX_SEGMENT_PAYLOAD_LENGTH, seen: payload.len() }) }
+    let out = std.bytes.Bytes.new()
+    push_segments(mut out, protocol, timestamp, payload)
+    std.sys.Net.send(b.fd, out) catch { e => fail .Io(e) }
+}
+
+/// Writes a message in as many segments as it takes. `mode` is `PROTOCOL_CLIENT` or
+/// `PROTOCOL_SERVER`.
+pub fn Bearer.write_message<M: Message>(mut b: Bearer, msg: M, timestamp: u32, mode: u16) needs { std.sys.Net } fails { BearerError } {
+    let out = std.bytes.Bytes.new()
+    push_segments(mut out, msg.channel() | mode, timestamp, msg.payload())
+    std.sys.Net.send(b.fd, out) catch { e => fail .Io(e) }
+}
+
+/// Ends our side: the peer reads what was sent, then the end.
+pub fn Bearer.shutdown(mut b: Bearer) needs { std.sys.Net } fails { BearerError } {
+    std.sys.Net.shutdown_write(b.fd) catch { e => fail .Io(e) }
+}
+
+pub fn Bearer.close(move b: Bearer) needs { std.sys.Net } {
+    match move b { Bearer { fd, .. } => std.sys.Net.close_quiet(move fd) }
+}

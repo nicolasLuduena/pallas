@@ -1,0 +1,153 @@
+/// The manager with emulated peers on the other side.
+namespace pallas.network2
+
+/// Runs the manager in steps of half a second until `done` or `limit` steps; housekeeping at
+/// each. Returns every event.
+priv fn run_initiator(mut m: Manager<Emulator<AnyMessage, HappyRules>, InitiatorBehavior>, mut now_ns: u64, limit: u64, done: Vec<InitiatorEvent> -> bool) -> Vec<InitiatorEvent> {
+    let seen: Vec<InitiatorEvent> = []
+    for _ in 0..limit {
+        m.behavior.execute(InitiatorCommand.Housekeeping, now_ns)
+        while move m.poll_next(now_ns) is .Some(e) { seen.push(move e) }
+        if done(seen) { break }
+        now_ns += SECOND_NS / 2
+    }
+    seen
+}
+
+priv fn happy_manager(seed: u64, drop_one_in: u64, version: u64) -> Manager<Emulator<AnyMessage, HappyRules>, InitiatorBehavior> {
+    let m = Manager { interface: happy_emulator(seed), behavior: InitiatorBehavior.new() }
+    m.interface.rules.drop_one_in = drop_one_in
+    m.behavior.handshake.supported_version = one_version(version)
+    m
+}
+
+test "emulation: a happy peer initializes, serves blocks and shares peers" (seed: u64) {
+    let m = happy_manager(seed, 0, 13)
+    let now: u64 = 0
+    m.behavior.execute(InitiatorCommand.IncludePeer(test_peer(1)), now)
+    m.behavior.execute(InitiatorCommand.RequestBlocks(far_range()), now)
+    let got = run_initiator(mut m, mut now, 60, { seen => seen.len() >= 3 })
+    // The second event may be the peer it shared.
+    let blocks: u64 = 0
+    let up: u64 = 0
+    for e in got {
+        if e == InitiatorEvent.BlockBodyReceived(test_peer(1), b"abc") { blocks += 1 }
+        if e is .PeerInitialized(_, 13, _) { up += 1 }
+    }
+    assert blocks == 1 && up == 2
+    assert m.behavior.peers.contains(PeerId { host: "123.123.123.123", port: 9999 })
+}
+
+test "emulation: a happy Leios peer offers and serves endorser blocks" {
+    let m = happy_manager(3, 0, 15)
+    let now: u64 = 0
+    let pid = test_peer(1)
+    m.behavior.execute(InitiatorCommand.IncludePeer(pid.clone()), now)
+    let offered = run_initiator(mut m, mut now, 60, { seen => seen.contains(.EbNotification(pid.clone(), .BlockOffer(a_point(1, 0xab), 3))) })
+    assert offered.contains(.EbNotification(pid.clone(), .BlockOffer(a_point(1, 0xab), 3)))
+    m.behavior.execute(InitiatorCommand.FetchEb(pid.clone(), a_point(1, 0xab)), now)
+    m.behavior.execute(InitiatorCommand.FetchEbTxs(pid.clone(), a_point(1, 0xab), leiosfetch.Bitmaps.all(1)?), now)
+    let block = InitiatorEvent.EbFetched(pid.clone(), leiosfetch.Delivered { eb: a_point(1, 0xab), response: .Block(b"abc") })
+    let txs = InitiatorEvent.EbFetched(pid.clone(), leiosfetch.Delivered { eb: a_point(1, 0xab), response: .BlockTxs([]) })
+    let got = run_initiator(mut m, mut now, 60, { seen => seen.contains(txs) })
+    assert got.contains(block) && got.contains(txs)
+}
+
+test "emulation: a peer that answers keep-alives by leaving is let go" {
+    let m = happy_manager(5, 1, 13)
+    let now: u64 = 0
+    m.behavior.execute(InitiatorCommand.IncludePeer(test_peer(1)), now)
+    let up = run_initiator(mut m, mut now, 40, { seen => !seen.is_empty() })
+    assert up == [InitiatorEvent.PeerInitialized(test_peer(1), 13, mainnet_data())]
+    // Only the peer it may have shared is heard of after that, and leaves the same way.
+    for e in run_initiator(mut m, mut now, 40, { _ => false }) { assert e is .PeerInitialized(p, _, _) && p != test_peer(1) }
+    for s in m.behavior.peers.values_view() { assert s.connection == ConnectionState.New }
+    assert !m.behavior.promotion.tracks(test_peer(1))
+}
+
+test "emulation: the same seed gives the same run" {
+    let runs: Vec<Vec<InitiatorEvent>> = []
+    for _ in 0..2 {
+        let m = happy_manager(11, 10, 15)
+        let now: u64 = 0
+        for i in 1..=5 { m.behavior.execute(InitiatorCommand.IncludePeer(test_peer(i)), now) }
+        runs.push(run_initiator(mut m, mut now, 50, { _ => false }))
+    }
+    assert runs[0].len() > 10 && runs[0] == runs[1]
+}
+
+/// Rules that turn every connection away.
+priv struct ClosedRules {}
+
+impl Rules<AnyMessage> for ClosedRules {
+    fn reply_to(mut r: Self, pid: PeerId, msg: AnyMessage, jitter_ns: u64, mut queue: ReplyQueue<AnyMessage>) {}
+    fn should_connect(mut r: Self, pid: PeerId) -> bool { false }
+    fn jitter_ns(mut r: Self) -> u64 { 0 }
+}
+
+test "emulation: a refused connection is an error, and twice bans the peer" {
+    let m: Manager<Emulator<AnyMessage, ClosedRules>, InitiatorBehavior> = Manager { interface: Emulator.new(ClosedRules {}), behavior: InitiatorBehavior.new() }
+    let pid = test_peer(1)
+    for _ in 0..2 {
+        // Including it anew would forget the error, so connect through the state.
+        if !m.behavior.peers.contains(pid) { m.behavior.execute(InitiatorCommand.IncludePeer(pid.clone()), 0) } else { m.interface.dispatch(.Connect(pid.clone())) }
+        m.behavior.execute(InitiatorCommand.Housekeeping, 0)
+        assert m.poll_next(0) is .None
+    }
+    m.behavior.execute(InitiatorCommand.Housekeeping, 0)
+    assert m.behavior.promotion.banned_peers.contains(pid)
+}
+
+test "emulation: events come in the order they are due" {
+    let q: ReplyQueue<AnyMessage> = ReplyQueue.new()
+    q.push_jittered_disconnect(test_peer(1), 30)
+    q.push_jittered_disconnect(test_peer(2), 10)
+    q.push_jittered_disconnect(test_peer(3), 10)
+    assert q.next_due() == Option.Some(10) && take_due(mut q) is .None
+    q.now_ns = 10
+    assert take_due(mut q) is .Some(.Disconnected(p)) && p == test_peer(2)
+    assert take_due(mut q) is .Some(.Disconnected(p)) && p == test_peer(3)
+    assert take_due(mut q) is .None && q.len() == 1
+    q.now_ns = 100
+    assert take_due(mut q) is .Some(.Disconnected(p)) && p == test_peer(1)
+}
+
+test "emulation: a responder serves scripted initiators to the end" (seed: u64) {
+    let m = Manager { interface: MockInitiatorInterface.new(4, 3, seed), behavior: ResponderBehavior.new() }
+    let slot: u64 = 0
+    let headers: u64 = 0
+    let batches: u64 = 0
+    let gone: u64 = 0
+    let now: u64 = 0
+    for _ in 0..400 {
+        while move m.poll_next(now) is .Some(event) {
+            match event {
+                .IntersectionRequested(pid, points) => {
+                    assert points == [Point.Origin]
+                    m.behavior.execute(ResponderCommand.ProvideIntersection(pid.clone(), .Origin, mock_tip()), now)
+                }
+                .NextHeaderRequested(pid) => {
+                    slot += 1
+                    headers += 1
+                    m.behavior.execute(ResponderCommand.ProvideHeader(pid.clone(), mock_header(), chainsync.Tip { point: a_point(slot, 1), block_no: slot }), now)
+                }
+                .BlockRangeRequested(pid, r) => {
+                    assert r == BlockRange { from: a_point(1, 0xaa), to: a_point(3, 0xbb) }
+                    batches += 1
+                    m.behavior.execute(ResponderCommand.ProvideBlocks(pid.clone(), [[1], [2]]), now)
+                }
+                .PeersRequested(pid, n) => {
+                    assert n == 3
+                    m.behavior.execute(ResponderCommand.ProvidePeers(pid.clone(), []), now)
+                }
+                .PeerDisconnected(_) => { gone += 1 }
+                .PeerInitialized(_, version, _) => { assert version == 13 }
+                _ => { assert false }
+            }
+        }
+        m.behavior.execute(ResponderCommand.Housekeeping, now)
+        now += SECOND_NS / 20
+    }
+    assert headers == 12 && batches == 4 && gone == 4
+    assert m.behavior.peers.len() == 0 && m.behavior.violations == 0 && m.behavior.keepalive.responses == 4
+}
