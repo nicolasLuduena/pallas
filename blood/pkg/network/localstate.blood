@@ -1,0 +1,268 @@
+/// Local state query (n2c protocol 7), the envelope only: queries and results are whole CBOR items
+/// that this module does not look into.
+namespace pallas.network.localstate
+
+/// The reference bounds node-to-client traffic only by this (`maximumMiniProtocolLimits`).
+pub const INGRESS_LIMIT: u64 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    Acquiring
+    Acquired
+    Querying
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub enum AcquireFailure {
+    PointTooOld
+    PointNotOnChain
+}
+
+/// Which ledger state to query.
+@derive(Eq, Show)
+pub enum Target {
+    /// The state at a point of the last `k` blocks.
+    Specific(pallas.network.Point)
+    /// The state at the tip.
+    VolatileTip
+    /// The state of the last block that can't be rolled back. From node-to-client version 16 on.
+    ImmutableTip
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    Acquire(Target)
+    Failure(AcquireFailure)
+    Acquired
+    Query(pallas.codec.AnyCbor)
+    Result(pallas.codec.AnyCbor)
+    ReAcquire(Target)
+    Release
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle | .Acquired => .Client
+            .Acquiring | .Querying => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { INGRESS_LIMIT }
+    fn time_limit(_s: Self) -> Option<u64> { .None }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle, .Acquire(_)) => .Some(.Acquiring)
+            (.Idle, .Done) => .Some(.Done)
+            (.Acquiring, .Acquired) => .Some(.Acquired)
+            (.Acquiring, .Failure(_)) => .Some(.Idle)
+            (.Acquired, .Query(_)) => .Some(.Querying)
+            (.Acquired, .ReAcquire(_)) => .Some(.Acquiring)
+            (.Acquired, .Release) => .Some(.Idle)
+            (.Querying, .Result(_)) => .Some(.Acquired)
+            _ => .None
+        }
+    }
+}
+
+/// Labels for an acquisition of a point, the volatile tip and the immutable tip.
+priv fn encode_target(mut e: cbor.Encoder, target: Target, point: u64, volatile_tip: u64, immutable_tip: u64) {
+    match target {
+        .Specific(p) => {
+            pallas.network.wire.open_label(mut e, 2, point)
+            pallas.codec.Cbor.encode(p, mut e)
+        }
+        .VolatileTip => pallas.network.wire.open_label(mut e, 1, volatile_tip)
+        .ImmutableTip => pallas.network.wire.open_label(mut e, 1, immutable_tip)
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Acquire(target) => encode_target(mut e, target, 0, 8, 10)
+            .Acquired => pallas.network.wire.open_label(mut e, 1, 1)
+            .Failure(why) => {
+                pallas.network.wire.open_label(mut e, 2, 2)
+                e.u64(if why == .PointTooOld { 0 } else { 1 })
+            }
+            .Query(query) => {
+                pallas.network.wire.open_label(mut e, 2, 3)
+                pallas.codec.Cbor.encode(query, mut e)
+            }
+            .Result(result) => {
+                pallas.network.wire.open_label(mut e, 2, 4)
+                pallas.codec.Cbor.encode(result, mut e)
+            }
+            .Release => pallas.network.wire.open_label(mut e, 1, 5)
+            .ReAcquire(target) => encode_target(mut e, target, 6, 9, 11)
+            .Done => pallas.network.wire.open_label(mut e, 1, 7)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => .Acquire(.Specific(pallas.codec.Cbor.decode(mut d, data)?))
+            (1, 8) => .Acquire(.VolatileTip)
+            (1, 10) => .Acquire(.ImmutableTip)
+            (1, 1) => .Acquired
+            (2, 2) => {
+                let code_at = d
+                match d.u64(data)? {
+                    0 => .Failure(.PointTooOld)
+                    1 => .Failure(.PointNotOnChain)
+                    _ => fail code_at.error("can't infer acquire failure from variant id")
+                }
+            }
+            (2, 3) => .Query(pallas.codec.Cbor.decode(mut d, data)?)
+            (2, 4) => .Result(pallas.codec.Cbor.decode(mut d, data)?)
+            (1, 5) => .Release
+            (2, 6) => .ReAcquire(.Specific(pallas.codec.Cbor.decode(mut d, data)?))
+            (1, 9) => .ReAcquire(.VolatileTip)
+            (1, 11) => .ReAcquire(.ImmutableTip)
+            (1, 7) => .Done
+            _ => fail at.error("unknown variant for localstate message")
+        }
+    }
+}
+
+pub struct Client {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Client.new(mut p: pallas.network.multiplexer.Plexer) -> Client {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2C_STATE_QUERY, INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel) }
+}
+
+pub fn Client.state(c: Client) -> State { c.session.state }
+
+pub fn Client.is_done(c: Client) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency(c: Client) -> bool { c.session.has_agency() }
+
+pub fn Client.send_acquire(mut c: Client, mut p: pallas.network.multiplexer.Plexer, target: Target)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Acquire(target.clone()))?
+}
+
+/// Moves on to another state without letting go of the one held.
+pub fn Client.send_reacquire(mut c: Client, mut p: pallas.network.multiplexer.Plexer, target: Target)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.ReAcquire(target.clone()))?
+}
+
+/// Fails with `AcquirePointTooOld` or `AcquirePointNotFound` when the node doesn't have the state;
+/// the protocol is then idle, and goes on.
+pub fn Client.recv_while_acquiring(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = c.session.recv(mut p)?
+    match m {
+        .Failure(.PointTooOld) => fail .AcquirePointTooOld
+        .Failure(.PointNotOnChain) => fail .AcquirePointNotFound
+        _ => {}
+    }
+}
+
+pub fn Client.acquire(mut c: Client, mut p: pallas.network.multiplexer.Plexer, target: Target)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_acquire(mut p, target)?
+    c.recv_while_acquiring(mut p)?
+}
+
+pub fn Client.send_release(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Release)?
+}
+
+pub fn Client.send_done(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Done)?
+}
+
+pub fn Client.send_query(mut c: Client, mut p: pallas.network.multiplexer.Plexer, request: pallas.codec.AnyCbor)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Query(request.clone()))?
+}
+
+pub fn Client.recv_while_querying(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> pallas.codec.AnyCbor
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = c.session.recv(mut p)?
+    let .Result(result) = m else { fail .InvalidInbound }
+    result.clone()
+}
+
+pub fn Client.query_any(mut c: Client, mut p: pallas.network.multiplexer.Plexer, request: pallas.codec.AnyCbor) -> pallas.codec.AnyCbor
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_query(mut p, request)?
+    c.recv_while_querying(mut p)?
+}
+
+/// Sends the query `request` and reads the result as `R`, which must take up all of it.
+pub fn Client.query<Q: pallas.codec.Cbor, R: pallas.codec.Cbor>(mut c: Client, mut p: pallas.network.multiplexer.Plexer, request: Q) -> R
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let response = c.query_any(mut p, pallas.codec.AnyCbor.of(request))?
+    pallas.codec.decode_full<R>(response.raw) catch { e => fail .InvalidCbor(e) }
+}
+
+/// What a client that holds a state asks of us.
+@derive(Eq, Show)
+pub enum ClientQueryRequest {
+    ReAcquire(Target)
+    Query(pallas.codec.AnyCbor)
+    Release
+}
+
+pub struct Server {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Server.new(mut p: pallas.network.multiplexer.Plexer) -> Server {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2C_STATE_QUERY, INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+pub fn Server.state(s: Server) -> State { s.session.state }
+
+pub fn Server.is_done(s: Server) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency(s: Server) -> bool { s.session.has_agency() }
+
+pub fn Server.send_failure(mut s: Server, mut p: pallas.network.multiplexer.Plexer, why: AcquireFailure)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Failure(why))?
+}
+
+pub fn Server.send_acquired(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Acquired)?
+}
+
+pub fn Server.send_result(mut s: Server, mut p: pallas.network.multiplexer.Plexer, response: pallas.codec.AnyCbor)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Result(response.clone()))?
+}
+
+/// The state the client wants, or `.None` once it is done.
+pub fn Server.recv_while_idle(mut s: Server, mut p: pallas.network.multiplexer.Plexer) -> Option<Target>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    if m is .Acquire(target) { .Some(target.clone()) } else { .None }
+}
+
+pub fn Server.recv_while_acquired(mut s: Server, mut p: pallas.network.multiplexer.Plexer) -> ClientQueryRequest
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    match m {
+        .ReAcquire(target) => .ReAcquire(target.clone())
+        .Query(query) => .Query(query.clone())
+        .Release => .Release
+        _ => fail .InvalidInbound
+    }
+}

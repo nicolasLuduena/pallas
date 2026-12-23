@@ -1,0 +1,423 @@
+/// Handshake (protocol 0): agree on a version and its parameters before anything else runs.
+///
+/// The client proposes a table of versions; the server picks the highest both know, combines the
+/// two sides' parameters and accepts, or says why not. When either side asks for a query, the server
+/// answers with its own table instead and the connection ends.
+namespace pallas.network.handshake
+
+/// Largest message, in either state: four TCP segments (`byteLimitsHandshake`).
+pub const MESSAGE_SIZE_LIMIT: u64 = 5_760
+
+/// How long the peer has for each message (`timeLimitsHandshake`).
+pub const MESSAGE_TIME_LIMIT: u64 = 10 * pallas.network.SECOND
+
+/// The reference reads the handshake straight off the bearer, so nothing queues. We allow one
+/// segment of the largest size.
+pub const INGRESS_LIMIT: u64 = 65_543
+
+pub const MAX_NETWORK_MAGIC: u64 = 0xffff_ffff
+
+/// The parameters of a version, node-to-node or node-to-client.
+pub trait VersionData {
+    /// Whether we know the parameters of `version`.
+    fn knows(version: u64) -> bool;
+    /// Reads the parameters of `version` from `item`, one whole CBOR item, or `.None` when the
+    /// version is not one we know.
+    fn read(version: u64, item: [u8]) -> Option<Self> fails { pallas.codec.Error };
+    /// The parameters both sides end up with, or why the proposal can't be accepted. As in the
+    /// reference node, the network magic must match and the rest is combined.
+    fn negotiate(ours: Self, proposed: Self) -> Result<Self, str>;
+    /// Whether these parameters ask for the version table only.
+    fn is_query(x: Self) -> bool;
+}
+
+// Blood resolves `D.read` only where `D` has a single bound, so functions with more go through these.
+priv fn read_as<D: VersionData>(version: u64, item: [u8]) -> Option<D> fails { pallas.codec.Error } { D.read(version, item)? }
+priv fn negotiate_as<D: VersionData>(ours: D, proposed: D) -> Result<D, str> { D.negotiate(ours, proposed) }
+priv fn asks_query<D: VersionData>(x: D) -> bool { D.is_query(x) }
+
+/// Versions and their parameters, in ascending order.
+@derive(Eq, Show)
+pub struct VersionTable<D> {
+    pub values: Vec<(u64, D)>
+}
+
+pub fn VersionTable.get_view<D>(t: VersionTable<D>, version: u64) -> Option<view D> from { t } {
+    for i in 0..t.values.len() {
+        if t.values[i].0 == version { return .Some(t.values[i].1) }
+    }
+    .None
+}
+
+pub fn VersionTable.contains<D>(t: VersionTable<D>, version: u64) -> bool { t.get_view(version).is_some() }
+
+/// The table with its parameters encoded.
+pub fn VersionTable.to_wire<D: pallas.codec.Cbor>(t: VersionTable<D>) -> VersionTable<pallas.codec.AnyCbor> {
+    VersionTable { values: [(v.0, pallas.codec.AnyCbor.of(v.1)) for v in t.values] }
+}
+
+/// Fails unless the versions of `t` that we know ascend.
+pub fn check_order<D: VersionData>(t: VersionTable<pallas.codec.AnyCbor>) fails { pallas.codec.Error } {
+    let last: Option<u64> = .None
+    for v in t.values {
+        if !D.knows(v.0) { continue }
+        if last is .Some(l) && v.0 <= l { fail pallas.codec.Error { at: 0, msg: "unordered version ${v.0}" } }
+        last = .Some(v.0)
+    }
+}
+
+/// Reads the versions we know from a table off the wire, and drops the rest.
+pub fn VersionTable.from_wire<D: VersionData>(t: VersionTable<pallas.codec.AnyCbor>) -> VersionTable<D> fails { pallas.codec.Error } {
+    check_order<D>(t)?
+    let values: Vec<(u64, D)> = []
+    for v in t.values {
+        if D.read(v.0, v.1.raw)? is .Some(d) { values.push((v.0, move d)) }
+    }
+    VersionTable { values }
+}
+
+/// Reads a definite-length map. Versions that aren't numbers are skipped: the peer may know a
+/// scheme we don't. [[check_order]] is for whoever knows which numbers mean something.
+impl pallas.codec.Cbor for VersionTable<pallas.codec.AnyCbor> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(x.values.len())
+        for v in x.values {
+            e.u64(v.0)
+            pallas.codec.Cbor.encode(v.1, mut e)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let .Some(len) = d.map(data)? else { fail d.error("expected a definite-length version table") }
+        let values: Vec<(u64, pallas.codec.AnyCbor)> = []
+        for _ in 0..len {
+            if !(d.peek(data)? is cbor.Kind.Unsigned) {
+                pallas.network.wire.skip_item(mut d, data)?
+                pallas.network.wire.skip_item(mut d, data)?
+                continue
+            }
+            let version = d.u64(data)?
+            let params: pallas.codec.AnyCbor = pallas.codec.Cbor.decode(mut d, data)?
+            values.push((version, move params))
+        }
+        VersionTable { values }
+    }
+}
+
+@derive(Eq, Show)
+pub enum RefuseReason {
+    /// No version in common; these are the ones we know.
+    VersionMismatch(Vec<u64>)
+    /// The parameters proposed for this version can't be read.
+    HandshakeDecodeError { version: u64, message: str }
+    /// The parameters proposed for this version are not acceptable.
+    Refused { version: u64, message: str }
+}
+
+impl pallas.codec.Cbor for RefuseReason {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .VersionMismatch(versions) => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                pallas.codec.Cbor.encode(versions, mut e)
+            }
+            .HandshakeDecodeError { version, message } => {
+                pallas.network.wire.open_label(mut e, 3, 1)
+                e.u64(version)
+                e.text(message)
+            }
+            .Refused { version, message } => {
+                pallas.network.wire.open_label(mut e, 3, 2)
+                e.u64(version)
+                e.text(message)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => {
+                let versions: Vec<u64> = []
+                for _ in 0..pallas.network.wire.definite_array(mut d, data)? { versions.push(d.u64(data)?) }
+                .VersionMismatch(move versions)
+            }
+            (3, 1) => {
+                let version = d.u64(data)?
+                .HandshakeDecodeError { version, message: pallas.network.wire.text(mut d, data)? }
+            }
+            (3, 2) => {
+                let version = d.u64(data)?
+                .Refused { version, message: pallas.network.wire.text(mut d, data)? }
+            }
+            _ => fail at.error("unknown variant for refusereason")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Propose
+    Confirm
+    Done
+}
+
+/// Parameters stay encoded: only the version chosen has to make sense.
+@derive(Eq, Show)
+pub enum Message {
+    Propose(VersionTable<pallas.codec.AnyCbor>)
+    Accept { version: u64, data: pallas.codec.AnyCbor }
+    Refuse(RefuseReason)
+    QueryReply(VersionTable<pallas.codec.AnyCbor>)
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Propose(table) => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                pallas.codec.Cbor.encode(table, mut e)
+            }
+            .Accept { version, data } => {
+                pallas.network.wire.open_label(mut e, 3, 1)
+                e.u64(version)
+                pallas.codec.Cbor.encode(data, mut e)
+            }
+            .Refuse(reason) => {
+                pallas.network.wire.open_label(mut e, 2, 2)
+                pallas.codec.Cbor.encode(reason, mut e)
+            }
+            .QueryReply(table) => {
+                pallas.network.wire.open_label(mut e, 2, 3)
+                pallas.codec.Cbor.encode(table, mut e)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => .Propose(pallas.codec.Cbor.decode(mut d, data)?)
+            (3, 1) => {
+                let version = d.u64(data)?
+                .Accept { version, data: pallas.codec.Cbor.decode(mut d, data)? }
+            }
+            (2, 2) => .Refuse(pallas.codec.Cbor.decode(mut d, data)?)
+            (2, 3) => .QueryReply(pallas.codec.Cbor.decode(mut d, data)?)
+            _ => fail at.error("unknown variant for handshake message")
+        }
+    }
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Propose => .Client
+            .Confirm => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { MESSAGE_SIZE_LIMIT }
+    fn time_limit(_s: Self) -> Option<u64> { .Some(MESSAGE_TIME_LIMIT) }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Propose, .Propose(_)) => .Some(.Confirm)
+            // Two nodes that dial each other at once each see the other's proposal as the answer.
+            (.Confirm, _) => .Some(.Done)
+            _ => .None
+        }
+    }
+}
+
+/// How the handshake ended, seen from the client.
+@derive(Eq, Show)
+pub enum Confirmation<D> {
+    Accepted { version: u64, data: D }
+    Rejected(RefuseReason)
+    QueryReply(VersionTable<D>)
+}
+
+/// What `ours` makes of a proposal: the highest common version with the combined parameters, or the
+/// reason to refuse.
+pub fn choose<D: VersionData + std.Clone>(ours: VersionTable<D>, proposed: VersionTable<pallas.codec.AnyCbor>) -> Result<(u64, D), RefuseReason> {
+    let best: Option<u64> = .None
+    for v in proposed.values {
+        if ours.contains(v.0) { best = .Some(v.0) }
+    }
+    let .Some(version) = best else { return .Err(.VersionMismatch([v.0 for v in ours.values])) }
+    let .Some(params) = proposed.get_view(version) else { return .Err(.VersionMismatch([])) }
+    let .Some(mine) = ours.get_view(version) else { return .Err(.VersionMismatch([])) }
+    let read = try read_as<D>(version, params.raw)
+    match read {
+        .Ok(.Some(theirs)) => match negotiate_as<D>(mine, theirs) {
+            .Ok(agreed) => .Ok((version, agreed.clone()))
+            .Err(message) => .Err(.Refused { version, message: message.clone() })
+        }
+        .Ok(.None) => .Err(.HandshakeDecodeError { version, message: "unknown version" })
+        .Err(e) => .Err(.HandshakeDecodeError { version, message: std.text.show(e) })
+    }
+}
+
+pub struct Client<D> {
+    pub session: pallas.network.Session<State>
+    /// What we proposed, to hold the server to it.
+    priv proposed: VersionTable<D>
+}
+
+pub fn Client.new<D>(mut p: pallas.network.multiplexer.Plexer) -> Client<D> {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_HANDSHAKE, INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Propose, .Client, channel), proposed: VersionTable { values: [] } }
+}
+
+pub fn Client.state<D>(c: Client<D>) -> State { c.session.state }
+
+pub fn Client.is_done<D>(c: Client<D>) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency<D>(c: Client<D>) -> bool { c.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Client.disable_size_limits<D>(mut c: Client<D>) { c.session.set_size_limit(std.u64.MAX) }
+
+pub fn Client.send_propose<D: pallas.codec.Cbor>(mut c: Client<D>, mut p: pallas.network.multiplexer.Plexer, move versions: VersionTable<D>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Propose(versions.to_wire()))?
+    c.proposed = move versions
+}
+
+/// Receives the server's answer. A version we did not propose, or parameters that don't fit ours,
+/// count as a rejection.
+pub fn Client.recv_while_confirm<D: VersionData + std.Clone>(mut c: Client<D>, mut p: pallas.network.multiplexer.Plexer) -> Confirmation<D>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = c.session.recv(mut p)?
+    match m {
+        .Accept { version, data } => {
+            if !c.proposed.contains(version) { fail .InvalidInbound }
+            confirm(choose(c.proposed, VersionTable { values: [(version, data.clone())] }))
+        }
+        .Refuse(reason) => .Rejected(reason.clone())
+        .QueryReply(table) => {
+            let known: VersionTable<D> = VersionTable.from_wire(table) catch { e => fail .InvalidCbor(e) }
+            .QueryReply(move known)
+        }
+        .Propose(table) => {
+            check_order<D>(table) catch { e => fail .InvalidCbor(e) }
+            confirm(choose(c.proposed, table))
+        }
+    }
+}
+
+priv fn confirm<D: std.Clone>(r: Result<(u64, D), RefuseReason>) -> Confirmation<D> {
+    match r {
+        .Ok(chosen) => .Accepted { version: chosen.0, data: chosen.1.clone() }
+        .Err(reason) => .Rejected(reason.clone())
+    }
+}
+
+pub fn Client.handshake<D: VersionData + pallas.codec.Cbor + std.Clone>(mut c: Client<D>, mut p: pallas.network.multiplexer.Plexer, move versions: VersionTable<D>) -> Confirmation<D>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_propose(mut p, move versions)?
+    c.recv_while_confirm(mut p)?
+}
+
+/// How the handshake ended, seen from the server.
+@derive(Eq, Show)
+pub enum Outcome<D> {
+    Accepted { version: u64, data: D }
+    Refused(RefuseReason)
+    /// The client only asked which versions we know, and has been told.
+    Queried
+}
+
+pub struct Server<D> {
+    pub session: pallas.network.Session<State>
+    priv phantom: Option<D> = .None
+}
+
+pub fn Server.new<D>(mut p: pallas.network.multiplexer.Plexer) -> Server<D> {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_HANDSHAKE, INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Propose, .Server, channel) }
+}
+
+pub fn Server.state<D>(s: Server<D>) -> State { s.session.state }
+
+pub fn Server.is_done<D>(s: Server<D>) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency<D>(s: Server<D>) -> bool { s.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Server.disable_size_limits<D>(mut s: Server<D>) { s.session.set_size_limit(std.u64.MAX) }
+
+/// The versions the client proposes, their parameters still encoded.
+pub fn Server.receive_proposed_versions<D: VersionData>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer) -> VersionTable<pallas.codec.AnyCbor>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    let .Propose(table) = m else { fail .InvalidInbound }
+    check_order<D>(table) catch { e => fail .InvalidCbor(e) }
+    table.clone()
+}
+
+pub fn Server.accept_version<D: pallas.codec.Cbor>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer, version: u64, data: D)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Accept { version, data: pallas.codec.AnyCbor.of(data) })?
+}
+
+pub fn Server.refuse<D>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer, reason: RefuseReason)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Refuse(reason.clone()))?
+}
+
+pub fn Server.send_query_reply<D: pallas.codec.Cbor>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer, versions: VersionTable<D>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.QueryReply(versions.to_wire()))?
+}
+
+/// Runs the handshake requiring the client's parameters to equal ours, so nodes with other
+/// diffusion, peer-sharing or query flags are refused. Kept from Pallas, which deprecates it: use
+/// [[Server.handshake_negotiated]].
+pub fn Server.handshake<D: VersionData + pallas.codec.Cbor + Eq + std.Clone>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer, versions: VersionTable<D>) -> Outcome<D>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let proposed = s.receive_proposed_versions(mut p)?
+    let r = choose(versions, proposed)
+    let exact = if r is .Ok(chosen) { is_same(versions, proposed, chosen.0) } else { true }
+    if !exact && r is .Ok(chosen) {
+        r = .Err(.Refused { version: chosen.0, message: "Proposed extra params don't match" })
+    }
+    s.answer(mut p, versions, r)?
+}
+
+priv fn is_same<D: VersionData + Eq>(ours: VersionTable<D>, proposed: VersionTable<pallas.codec.AnyCbor>, version: u64) -> bool {
+    let .Some(mine) = ours.get_view(version) else { return false }
+    let .Some(params) = proposed.get_view(version) else { return false }
+    let read = try read_as<D>(version, params.raw)
+    match read {
+        .Ok(.Some(theirs)) => theirs == mine
+        _ => false
+    }
+}
+
+/// Runs the handshake as the reference node does: picks the highest common version, combines the
+/// parameters, and answers with that, with our versions if the result asks for a query, or with the
+/// reason to refuse.
+pub fn Server.handshake_negotiated<D: VersionData + pallas.codec.Cbor + std.Clone>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer, versions: VersionTable<D>) -> Outcome<D>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let proposed = s.receive_proposed_versions(mut p)?
+    s.answer(mut p, versions, choose(versions, proposed))?
+}
+
+priv fn Server.answer<D: VersionData + pallas.codec.Cbor + std.Clone>(mut s: Server<D>, mut p: pallas.network.multiplexer.Plexer, versions: VersionTable<D>, r: Result<(u64, D), RefuseReason>) -> Outcome<D>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    match r {
+        .Err(reason) => {
+            s.refuse(mut p, reason)?
+            .Refused(reason.clone())
+        }
+        .Ok(chosen) => {
+            if asks_query(chosen.1) {
+                s.send_query_reply(mut p, versions)?
+                return .Queried
+            }
+            s.accept_version(mut p, chosen.0, chosen.1)?
+            .Accepted { version: chosen.0, data: chosen.1.clone() }
+        }
+    }
+}

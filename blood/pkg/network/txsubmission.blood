@@ -1,0 +1,315 @@
+/// Transaction submission (n2n protocol 4, version 2): the client offers transactions from its
+/// mempool, and the server asks for the ones it wants.
+///
+/// The client sends `Init` once, and from then on only answers: the server asks for transaction ids
+/// (blocking until there are some, or not) and for bodies. `ack` counts the ids, oldest first, the
+/// server is done with. Keeping the two counts within the agreed window is up to the caller.
+namespace pallas.network.txsubmission
+
+/// Size limits per state (`byteLimitsTxSubmission2`).
+pub const INIT_SIZE_LIMIT: u64 = 65_535
+pub const IDLE_SIZE_LIMIT: u64 = 65_535
+pub const TX_IDS_SIZE_LIMIT: u64 = 2_500_000
+pub const TXS_SIZE_LIMIT: u64 = 2_500_000
+
+/// How long the client has to answer a request that doesn't block (`timeLimitsTxSubmission2`).
+pub const REPLY_TIME_LIMIT: u64 = 10 * pallas.network.SECOND
+
+/// Ingress limits (`txSubmissionProtocolLimits`) for a window of ten unacknowledged ids.
+pub const CLIENT_INGRESS_LIMIT: u64 = 101_926
+pub const SERVER_INGRESS_LIMIT: u64 = 722_084
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Init
+    Idle
+    TxIdsNonBlocking
+    TxIdsBlocking
+    Txs
+    Done
+}
+
+/// A transaction id and the index of its era.
+@derive(Eq, Ord, Show)
+pub struct EraTxId {
+    pub era: u16
+    /// In Byron (era 0) the mempool holds more than transactions, and the id says which kind it
+    /// names: 0 is a transaction, 1 a delegation certificate, 2 an update proposal and 3 a vote.
+    /// Ignored in later eras.
+    pub byron_kind: u8 = 0
+    pub id: Vec<u8>
+}
+
+impl pallas.codec.Cbor for EraTxId {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        e.u64(x.era.to_u64())
+        if x.era == 0 { pallas.network.wire.open_label(mut e, 2, x.byron_kind.to_u64()) }
+        e.bytes(x.id)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let era = pallas.network.wire.era(mut d, data)?
+        if era > 0 { return EraTxId { era, id: pallas.network.wire.hash32(mut d, data)? } }
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let at = d
+        let byron_kind = d.u8(data)?
+        if byron_kind > 3 { fail at.error("unknown kind of Byron id") }
+        EraTxId { era, byron_kind, id: pallas.network.wire.hash32(mut d, data)? }
+    }
+}
+
+/// A transaction's CBOR and the index of its era. In Byron (era 0) the CBOR is what the node calls a
+/// mempool payload: `[0, transaction]`, or 1, 2 or 3 and a certificate, an update proposal or a vote.
+@derive(Eq, Show)
+pub struct EraTxBody {
+    pub era: u16
+    pub cbor: Vec<u8>
+}
+
+impl pallas.codec.Cbor for EraTxBody {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        pallas.network.wire.encode_era_tx(mut e, x.era.to_u64(), x.cbor)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let era = pallas.network.wire.era(mut d, data)?
+        EraTxBody { era, cbor: pallas.network.wire.era_tx(mut d, data, era.to_u64())? }
+    }
+}
+
+@derive(Eq, Show)
+pub struct TxIdAndSize<TxId> {
+    pub id: TxId
+    /// Size of the transaction in bytes.
+    pub size: u32
+}
+
+impl<TxId: pallas.codec.Cbor> pallas.codec.Cbor for TxIdAndSize<TxId> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        TxId.encode(x.id, mut e)
+        e.u64(x.size.to_u64())
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let id = TxId.decode(mut d, data)?
+        TxIdAndSize { id: move id, size: d.u32(data)? }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Message<TxId, TxBody> {
+    Init
+    RequestTxIds { blocking: bool, ack: u16, req: u16 }
+    ReplyTxIds(Vec<TxIdAndSize<TxId>>)
+    RequestTxs(Vec<TxId>)
+    ReplyTxs(Vec<TxBody>)
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle => .Server
+            .Init | .TxIdsNonBlocking | .TxIdsBlocking | .Txs => .Client
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(s: Self) -> u64 {
+        match s {
+            .Init => INIT_SIZE_LIMIT
+            .Idle | .Done => IDLE_SIZE_LIMIT
+            .TxIdsNonBlocking | .TxIdsBlocking => TX_IDS_SIZE_LIMIT
+            .Txs => TXS_SIZE_LIMIT
+        }
+    }
+    fn time_limit(s: Self) -> Option<u64> {
+        match s {
+            .TxIdsNonBlocking | .Txs => .Some(REPLY_TIME_LIMIT)
+            .Init | .Idle | .TxIdsBlocking | .Done => .None
+        }
+    }
+}
+
+impl<TxId, TxBody> pallas.network.Step<State> for Message<TxId, TxBody> {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Init, .Init) => .Some(.Idle)
+            (.Idle, .RequestTxIds { blocking, .. }) => .Some(if blocking { .TxIdsBlocking } else { .TxIdsNonBlocking })
+            (.Idle, .RequestTxs(_)) => .Some(.Txs)
+            (.TxIdsNonBlocking, .ReplyTxIds(_)) => .Some(.Idle)
+            // A blocking request waits until there is something to tell.
+            (.TxIdsBlocking, .ReplyTxIds(ids)) => if ids.is_empty() { .None } else { .Some(.Idle) }
+            (.TxIdsBlocking, .Done) => .Some(.Done)
+            (.Txs, .ReplyTxs(_)) => .Some(.Idle)
+            _ => .None
+        }
+    }
+}
+
+impl<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor> pallas.codec.Cbor for Message<TxId, TxBody> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .RequestTxIds { blocking, ack, req } => {
+                pallas.network.wire.open_label(mut e, 4, 0)
+                e.bool(blocking)
+                e.u64(ack.to_u64())
+                e.u64(req.to_u64())
+            }
+            .ReplyTxIds(ids) => {
+                pallas.network.wire.open_label(mut e, 2, 1)
+                pallas.network.wire.encode_indefinite(mut e, ids)
+            }
+            .RequestTxs(ids) => {
+                pallas.network.wire.open_label(mut e, 2, 2)
+                pallas.network.wire.encode_indefinite(mut e, ids)
+            }
+            .ReplyTxs(txs) => {
+                pallas.network.wire.open_label(mut e, 2, 3)
+                pallas.network.wire.encode_indefinite(mut e, txs)
+            }
+            .Done => pallas.network.wire.open_label(mut e, 1, 4)
+            .Init => pallas.network.wire.open_label(mut e, 1, 6)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (4, 0) => {
+                let blocking = d.bool(data)?
+                let ack = d.u16(data)?
+                .RequestTxIds { blocking, ack, req: d.u16(data)? }
+            }
+            (2, 1) => .ReplyTxIds(pallas.network.wire.decode_indefinite(mut d, data)?)
+            (2, 2) => .RequestTxs(pallas.network.wire.decode_indefinite(mut d, data)?)
+            (2, 3) => .ReplyTxs(pallas.network.wire.decode_indefinite(mut d, data)?)
+            (1, 4) => .Done
+            (1, 6) => .Init
+            _ => fail at.error("unknown variant for txsubmission message")
+        }
+    }
+}
+
+/// What the server asks of the client.
+@derive(Eq, Show)
+pub enum Request<TxId> {
+    /// Drop `ack` ids and send up to `req` more, waiting until there is one.
+    TxIds { ack: u16, req: u16 }
+    /// Drop `ack` ids and send up to `req` more, or none.
+    TxIdsNonBlocking { ack: u16, req: u16 }
+    Txs(Vec<TxId>)
+}
+
+/// Offers transactions to a peer. For Cardano, `Client<EraTxId, EraTxBody>`.
+pub struct Client<TxId, TxBody> {
+    pub session: pallas.network.Session<State>
+    priv phantom: Option<(TxId, TxBody)> = .None
+}
+
+pub fn Client.new<TxId, TxBody>(mut p: pallas.network.multiplexer.Plexer) -> Client<TxId, TxBody> {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_TX_SUBMISSION, CLIENT_INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Init, .Client, channel) }
+}
+
+pub fn Client.state<TxId, TxBody>(c: Client<TxId, TxBody>) -> State { c.session.state }
+
+pub fn Client.is_done<TxId, TxBody>(c: Client<TxId, TxBody>) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency<TxId, TxBody>(c: Client<TxId, TxBody>) -> bool { c.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Client.disable_size_limits<TxId, TxBody>(mut c: Client<TxId, TxBody>) { c.session.set_size_limit(std.u64.MAX) }
+
+pub fn Client.send_init<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut c: Client<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = .Init
+    c.session.send(mut p, m)?
+}
+
+/// Answers a request for ids. The answer to a blocking one can't be empty.
+pub fn Client.reply_tx_ids<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut c: Client<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer, move ids: Vec<TxIdAndSize<TxId>>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = .ReplyTxIds(move ids)
+    c.session.send(mut p, m)?
+}
+
+pub fn Client.reply_txs<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut c: Client<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer, move txs: Vec<TxBody>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = .ReplyTxs(move txs)
+    c.session.send(mut p, m)?
+}
+
+pub fn Client.next_request<TxId: pallas.codec.Cbor + std.Clone, TxBody: pallas.codec.Cbor>(mut c: Client<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer) -> Request<TxId>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = c.session.recv(mut p)?
+    match m {
+        .RequestTxIds { blocking, ack, req } => if blocking { .TxIds { ack, req } } else { .TxIdsNonBlocking { ack, req } }
+        .RequestTxs(ids) => .Txs(ids.clone())
+        _ => fail .InvalidInbound
+    }
+}
+
+/// Ends the protocol, in answer to a blocking request for ids.
+pub fn Client.send_done<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut c: Client<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = .Done
+    c.session.send(mut p, m)?
+}
+
+/// The client's answer.
+@derive(Eq, Show)
+pub enum Reply<TxId, TxBody> {
+    TxIds(Vec<TxIdAndSize<TxId>>)
+    Txs(Vec<TxBody>)
+    Done
+}
+
+/// Takes transactions from a peer. For Cardano, `Server<EraTxId, EraTxBody>`.
+pub struct Server<TxId, TxBody> {
+    pub session: pallas.network.Session<State>
+    priv phantom: Option<(TxId, TxBody)> = .None
+}
+
+pub fn Server.new<TxId, TxBody>(mut p: pallas.network.multiplexer.Plexer) -> Server<TxId, TxBody> {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_TX_SUBMISSION, SERVER_INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Init, .Server, channel) }
+}
+
+pub fn Server.state<TxId, TxBody>(s: Server<TxId, TxBody>) -> State { s.session.state }
+
+pub fn Server.is_done<TxId, TxBody>(s: Server<TxId, TxBody>) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency<TxId, TxBody>(s: Server<TxId, TxBody>) -> bool { s.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Server.disable_size_limits<TxId, TxBody>(mut s: Server<TxId, TxBody>) { s.session.set_size_limit(std.u64.MAX) }
+
+pub fn Server.wait_for_init<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut s: Server<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    if s.session.state != .Init { fail .AlreadyInitialized }
+    let _: Message<TxId, TxBody> = s.session.recv(mut p)?
+}
+
+pub fn Server.acknowledge_and_request_tx_ids<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut s: Server<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer, blocking: bool, ack: u16, req: u16)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = .RequestTxIds { blocking, ack, req }
+    s.session.send(mut p, m)?
+}
+
+pub fn Server.request_txs<TxId: pallas.codec.Cbor, TxBody: pallas.codec.Cbor>(mut s: Server<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer, move ids: Vec<TxId>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = .RequestTxs(move ids)
+    s.session.send(mut p, m)?
+}
+
+pub fn Server.receive_next_reply<TxId: pallas.codec.Cbor + std.Clone, TxBody: pallas.codec.Cbor + std.Clone>(mut s: Server<TxId, TxBody>, mut p: pallas.network.multiplexer.Plexer) -> Reply<TxId, TxBody>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message<TxId, TxBody> = s.session.recv(mut p)?
+    match m {
+        .ReplyTxIds(ids) => .TxIds(ids.clone())
+        .ReplyTxs(txs) => .Txs(txs.clone())
+        .Done => .Done
+        _ => fail .InvalidInbound
+    }
+}

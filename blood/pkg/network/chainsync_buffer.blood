@@ -1,0 +1,61 @@
+namespace pallas.network.chainsync
+
+/// A memory buffer to handle chain rollbacks: it holds back blocks until they are deep enough that
+/// a rollback of them is unlikely.
+pub struct RollbackBuffer {
+    priv points: std.VecDeque<pallas.network.Point>
+}
+
+@derive(Copy, Eq, Show)
+pub enum RollbackEffect {
+    /// The point was in the buffer, which now ends with it.
+    Handled
+    /// The point was not in the buffer, which is now empty: undo blocks already taken out.
+    OutOfScope
+}
+
+pub fn RollbackBuffer.new() -> RollbackBuffer { RollbackBuffer { points: std.VecDeque.new() } }
+
+/// Adds a new point to the back of the buffer.
+pub fn RollbackBuffer.roll_forward(mut b: RollbackBuffer, move point: pallas.network.Point) { b.points.push_back(move point) }
+
+/// Takes out every point with at least `min_depth` points after it.
+pub fn RollbackBuffer.pop_with_depth(mut b: RollbackBuffer, min_depth: u64) -> Vec<pallas.network.Point> {
+    let out: Vec<pallas.network.Point> = []
+    while b.points.len() > min_depth {
+        let .Some(p) = b.points.pop_front() else { break }
+        out.push(move p)
+    }
+    out
+}
+
+/// Where `point` is in the buffer, the oldest being 0.
+pub fn RollbackBuffer.position(b: RollbackBuffer, point: pallas.network.Point) -> Option<u64> {
+    for i in 0..b.points.len() {
+        if b.points.get(i) is .Some(p) && p == point { return .Some(i) }
+    }
+    .None
+}
+
+/// The points in the buffer, the oldest first.
+pub fn RollbackBuffer.peek(b: RollbackBuffer) -> Vec<pallas.network.Point> {
+    let out: Vec<pallas.network.Point> = []
+    for i in 0..b.points.len() {
+        if b.points.get(i) is .Some(p) { out.push(p.to_owned()) }
+    }
+    out
+}
+
+pub fn RollbackBuffer.size(b: RollbackBuffer) -> u64 { b.points.len() }
+
+pub fn RollbackBuffer.latest(b: RollbackBuffer) -> Option<view pallas.network.Point> from { b } { b.points.back() }
+
+pub fn RollbackBuffer.oldest(b: RollbackBuffer) -> Option<view pallas.network.Point> from { b } { b.points.front() }
+
+/// Drops the points after `point`, or all of them when it isn't there.
+pub fn RollbackBuffer.roll_back(mut b: RollbackBuffer, point: pallas.network.Point) -> RollbackEffect {
+    let at = b.position(point)
+    let keep = if at is .Some(i) { i + 1 } else { 0 }
+    while b.points.len() > keep { let _ = b.points.pop_back() }
+    if at.is_some() { .Handled } else { .OutOfScope }
+}

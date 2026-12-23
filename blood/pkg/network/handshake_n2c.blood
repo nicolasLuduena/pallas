@@ -1,0 +1,115 @@
+/// Node-to-client versions and their parameters. Version numbers carry bit 15, so a node-to-node
+/// peer has none in common with us.
+namespace pallas.network.handshake.n2c
+
+/// The network magic and, from version 15 on, whether the client only asks for the version table.
+@derive(Copy, Eq, Show)
+pub struct VersionData {
+    pub network_magic: u64
+    pub query: Option<bool> = .None
+}
+
+pub fn VersionData.new(network_magic: u64, query: Option<bool>) -> VersionData { VersionData { network_magic, query } }
+
+/// Marks a version number as node-to-client. Version 1 predates it.
+pub const VERSION_BIT: u64 = 0x8000
+
+/// The version of the Mithril DMQ node's local protocols.
+pub const PROTOCOL_DMQ_V1: u64 = 4_097
+
+priv const NEWEST: u64 = 24
+/// First version with the query flag.
+priv const FLAGGED: u64 = 15
+
+impl pallas.codec.Cbor for VersionData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x.query {
+            .None => e.u64(x.network_magic)
+            .Some(q) => {
+                e.array(2)
+                e.u64(x.network_magic)
+                e.bool(q)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let flagged = !(d.peek(data)? is cbor.Kind.Unsigned)
+        if flagged { pallas.network.wire.array_of(mut d, data, 2)? }
+        let at = d
+        let network_magic = d.u64(data)?
+        if network_magic > pallas.network.handshake.MAX_NETWORK_MAGIC { fail at.error("network magic out of bounds") }
+        VersionData { network_magic, query: if flagged { .Some(d.bool(data)?) } else { .None } }
+    }
+}
+
+/// Whether `version` carries the query flag, or `.None` when we don't know the version.
+priv fn has_query(version: u64) -> Option<bool> {
+    if version == PROTOCOL_DMQ_V1 { return .Some(true) }
+    if version == 1 { return .Some(false) }
+    if version < VERSION_BIT + 2 || version > VERSION_BIT + NEWEST { return .None }
+    .Some(version >= VERSION_BIT + FLAGGED)
+}
+
+impl pallas.network.handshake.VersionData for VersionData {
+    fn knows(version: u64) -> bool { has_query(version).is_some() }
+    fn read(version: u64, item: [u8]) -> Option<Self> fails { pallas.codec.Error } {
+        let .Some(flagged) = has_query(version) else { return .None }
+        let d = pallas.codec.Decoder.new(item)?
+        let x = pallas.codec.decode_full<VersionData>(item)?
+        if x.query.is_some() != flagged { fail d.error("wrong version data for version $version") }
+        .Some(move x)
+    }
+    fn negotiate(ours: Self, proposed: Self) -> Result<Self, str> {
+        if ours.network_magic != proposed.network_magic {
+            return .Err("network magic mismatch: ours ${ours.network_magic}, proposed ${proposed.network_magic}")
+        }
+        match (ours.query, proposed.query) {
+            (.Some(a), .Some(b)) => .Ok(VersionData { network_magic: ours.network_magic, query: .Some(a || b) })
+            (.None, .None) => .Ok(VersionData { network_magic: ours.network_magic })
+            _ => .Err("version data shape mismatch: ours ${std.text.show(ours)}, proposed ${std.text.show(proposed)}")
+        }
+    }
+    fn is_query(x: Self) -> bool { x.query ?? false }
+}
+
+priv fn entry(version: u64, network_magic: u64) -> (u64, VersionData) {
+    let query: Option<bool> = if has_query(version) ?? false { .Some(false) } else { .None }
+    (version, VersionData { network_magic, query })
+}
+
+/// Version 1 and versions 2 to 23.
+pub fn v1_and_above(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    let values: Vec<(u64, VersionData)> = [entry(1, network_magic)]
+    for v in 2..24 { values.push(entry(VERSION_BIT + v, network_magic)) }
+    pallas.network.handshake.VersionTable { values }
+}
+
+pub fn only_v10(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    pallas.network.handshake.VersionTable { values: [entry(VERSION_BIT + 10, network_magic)] }
+}
+
+/// Versions 10 to 23.
+pub fn v10_and_above(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    pallas.network.handshake.VersionTable { values: [entry(VERSION_BIT + v, network_magic) for v in 10..24] }
+}
+
+/// Version 15, asking for the node's version table instead of a connection.
+pub fn v15_with_query(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    pallas.network.handshake.VersionTable { values: [(VERSION_BIT + 15, VersionData.new(network_magic, .Some(true)))] }
+}
+
+/// Versions 15 to 23, asking for the version table. Nodes drop old versions, so a query for 15 alone
+/// is refused by the ones that no longer know it.
+pub fn v15_and_above_with_query(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    pallas.network.handshake.VersionTable { values: [(VERSION_BIT + v, VersionData.new(network_magic, .Some(true))) for v in 15..24] }
+}
+
+/// The DMQ node's only version, asking for the version table.
+pub fn dmq_with_query(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    pallas.network.handshake.VersionTable { values: [(PROTOCOL_DMQ_V1, VersionData.new(network_magic, .Some(true)))] }
+}
+
+/// The DMQ node's only version.
+pub fn dmq(network_magic: u64) -> pallas.network.handshake.VersionTable<VersionData> {
+    pallas.network.handshake.VersionTable { values: [entry(PROTOCOL_DMQ_V1, network_magic)] }
+}

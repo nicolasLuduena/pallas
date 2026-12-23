@@ -1,0 +1,149 @@
+/// Protocol state machines, kept apart from the bytes that drive them.
+///
+/// Each protocol has a `State` that says who may speak (`agency`), what a message does (`step`) and
+/// how long and how large the next message may be. [[Session]] runs one side of it over a channel.
+namespace pallas.network
+
+/// Who may send the next message.
+@derive(Copy, Eq, Show)
+pub enum Agency {
+    Client
+    Server
+    Nobody
+}
+
+/// What a protocol state allows, whatever its messages are.
+pub trait Phase {
+    fn agency(s: Self) -> Agency;
+    /// Largest message, in bytes, that may arrive in this state.
+    fn size_limit(s: Self) -> u64;
+    /// Nanoseconds the peer has to send a message in this state, or `.None` for no limit.
+    fn time_limit(s: Self) -> Option<u64>;
+}
+
+/// How a message moves its protocol from one state `S` to another.
+pub trait Step<S> {
+    /// The state after `m`, or `.None` when `m` is not allowed in `s`.
+    fn step(m: Self, s: S) -> Option<S>;
+}
+
+/// Why an agent stopped.
+@derive(Eq, Show)
+pub enum Error {
+    /// Attempted to receive while agency is ours.
+    AgencyIsOurs
+    /// Attempted to send while agency is theirs.
+    AgencyIsTheirs
+    /// Inbound message is not valid for the current state.
+    InvalidInbound
+    /// Outbound message is not valid for the current state.
+    InvalidOutbound
+    /// Transaction submission is already initialized.
+    AlreadyInitialized
+    /// No intersection point found.
+    IntersectionNotFound
+    /// Requested range doesn't contain any blocks.
+    NoBlocks
+    /// The keep-alive response carried another cookie.
+    KeepAliveCookieMismatch
+    /// More peers were shared than requested.
+    RequestedAmountMismatch
+    /// Failure acquiring point, not found.
+    AcquirePointNotFound
+    /// Failure acquiring point, too old.
+    AcquirePointTooOld
+    /// A payload did not decode as the requested type.
+    InvalidCbor(pallas.codec.Error)
+    /// Error while sending or receiving data through the channel.
+    Plexer(pallas.network.multiplexer.Error)
+}
+
+/// The state after `role` sends `m`.
+pub fn check_outbound<M: Step<S>, S: Phase>(s: S, role: Agency, m: M) -> S fails { Error } {
+    if s.agency() != role { fail .AgencyIsTheirs }
+    let .Some(next) = m.step(s) else { fail .InvalidOutbound }
+    next
+}
+
+/// Fails unless the other side of `role` has agency.
+pub fn check_waiting<S: Phase>(s: S, role: Agency) fails { Error } {
+    if s.agency() == role { fail .AgencyIsOurs }
+    if s.agency() == .Nobody { fail .InvalidInbound }
+}
+
+/// The state after the other side of `role` sends `m`.
+pub fn check_inbound<M: Step<S>, S: Phase>(s: S, role: Agency, m: M) -> S fails { Error } {
+    check_waiting(s, role)?
+    let .Some(next) = m.step(s) else { fail .InvalidInbound }
+    next
+}
+
+/// One side of a protocol over a channel. It refuses to send out of turn, and refuses whatever the
+/// peer sends out of turn, too large or too late.
+pub struct Session<S> {
+    pub state: S
+    priv role: Agency
+    priv channel: pallas.network.multiplexer.AgentChannel
+    /// Replaces the size limit of every state.
+    priv size_limit: Option<u64> = .None
+    /// Replaces the time limit of the current state.
+    priv time_limit: Option<Option<u64>> = .None
+    priv timed: bool = true
+    priv armed: bool = false
+}
+
+pub fn Session.new<S>(move state: S, role: Agency, channel: pallas.network.multiplexer.AgentChannel) -> Session<S> {
+    Session { state, role, channel }
+}
+
+pub fn Session.channel<S>(s: Session<S>) -> pallas.network.multiplexer.AgentChannel { s.channel }
+
+pub fn Session.has_agency<S: Phase>(s: Session<S>) -> bool { s.state.agency() == s.role }
+
+/// Receives messages of up to `limit` bytes in every state.
+pub fn Session.set_size_limit<S>(mut s: Session<S>, limit: u64) { s.size_limit = .Some(limit) }
+
+/// Turns the time limits of every state off.
+pub fn Session.disable_time_limits<S>(mut s: Session<S>) { s.timed = false }
+
+/// Gives the peer `ns` for its next message, or as long as it likes, instead of the state's limit.
+pub fn Session.set_next_time_limit<S>(mut s: Session<S>, ns: Option<u64>) { s.time_limit = .Some(ns) }
+
+/// Tells the plexer what this side now waits for, so [[pallas.network.multiplexer.Plexer.ready]]
+/// can report it and an unread message may use its state's limits.
+pub fn Session.arm<S: Phase>(mut s: Session<S>, mut p: pallas.network.multiplexer.Plexer)
+    needs { Io } fails { Error } {
+    let waits = !s.has_agency() && s.state.agency() != .Nobody
+    let size: Option<u64> = if waits { .Some(s.size_limit ?? s.state.size_limit()) } else { .None }
+    let time: Option<u64> = if waits && s.timed { s.time_limit ?? s.state.time_limit() } else { .None }
+    p.expect(s.channel, size, time) catch { e => fail .Plexer(e) }
+    s.time_limit = .None
+    s.armed = true
+}
+
+/// Waits for the first message of a protocol the peer starts when it likes, which no time limit
+/// bounds.
+pub fn Session.listen<S: Phase>(mut s: Session<S>, mut p: pallas.network.multiplexer.Plexer)
+    needs { Io } fails { Error } {
+    s.time_limit = .Some(.None)
+    s.arm(mut p)?
+}
+
+pub fn Session.send<S: Phase, M: pallas.codec.Cbor + Step<S>>(mut s: Session<S>, mut p: pallas.network.multiplexer.Plexer, m: M)
+    needs { Io } fails { Error } {
+    let next = check_outbound(s.state, s.role, m)?
+    p.send(s.channel, pallas.codec.to_vec(m)) catch { e => fail .Plexer(e) }
+    s.state = next
+    s.arm(mut p)?
+}
+
+pub fn Session.recv<S: Phase, M: pallas.codec.Cbor + Step<S>>(mut s: Session<S>, mut p: pallas.network.multiplexer.Plexer) -> M
+    needs { Io } fails { Error } {
+    check_waiting(s.state, s.role)?
+    if !s.armed { s.arm(mut p)? }
+    let m: M = p.recv<M>(s.channel) catch { e => fail .Plexer(e) }
+    s.armed = false
+    s.state = check_inbound(s.state, s.role, m)?
+    s.arm(mut p)?
+    m
+}

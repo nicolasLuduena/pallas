@@ -1,0 +1,152 @@
+/// The size limit of every protocol state, against a real message just within it and one just past
+/// it, with limits on and off: the ones of `tests/message_size_limits.rs`.
+namespace pallas.network
+
+priv fn is_too_large(e: Error, limit: u64) -> bool { e is .Plexer(.MessageTooLarge { limit: l, .. }) && l == limit }
+
+/// A message `[label, bytes]` of exactly `len` bytes for a label below 24, which no protocol can make sense of.
+priv fn blob(label: u64, len: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(label)
+    let head: u64 = if len - 2 <= 24 { 1 } else if len - 2 <= 257 { 2 } else if len - 2 <= 65_538 { 3 } else { 5 }
+    e.bytes(Vec.filled(len - 2 - head, 0u8))
+    cbor.Encoder.finish(move e)
+}
+
+test "a blob has the length asked for" {
+    for len in [10u64, 26, 259, 65_535, 65_536, 2_500_001] { assert blob(3, len).len() == len }
+}
+
+/// Feeds `[label, bytes]` messages around `limit` to a session in `state`, and checks which ones are
+/// refused for their size and which for making no sense.
+priv fn check_limit<S: Phase + Eq + std.Show + std.Clone, M: pallas.codec.Cbor + Step<S>>(state: S, role: Agency, limit: u64, like: M)
+    needs { Io, std.test.Asserts } fails { pallas.network.multiplexer.Error } {
+    let _ = like
+    for extra in [0u64, 1] {
+        for off in [false, true] {
+            let (ours, theirs) = pallas.network.multiplexer.sim_pair()?
+            defer ours.close()
+            defer theirs.close()
+            // Queues wide open, so that only the message limit is in play.
+            let as_client = role == .Client
+            let channel = if as_client { ours.subscribe_client(2, 100_000_000) } else { ours.subscribe_server(2, 100_000_000) }
+            let peer = if as_client { theirs.subscribe_server(2, 0) } else { theirs.subscribe_client(2, 0) }
+            let session: Session<S> = Session.new(state.clone(), role, channel)
+            if off { session.set_size_limit(std.u64.MAX) }
+            theirs.send(peer, blob(23, limit + extra))?
+            let r: Result<M, Error> = try session.recv(mut ours)
+            let .Err(e) = r else { return assert false }
+            if extra == 1 && !off {
+                assert is_too_large(e, limit)
+            } else {
+                assert e is .Plexer(.Decoding(_))
+            }
+        }
+    }
+}
+
+test "every state refuses messages past its limit and nothing before" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let hs = pallas.network.handshake.Message.Refuse(.VersionMismatch([]))
+        check_limit(pallas.network.handshake.State.Propose, .Server, 5_760, hs)?
+        check_limit(pallas.network.handshake.State.Confirm, .Client, 5_760, hs)?
+
+        let cs: pallas.network.chainsync.Message<pallas.network.chainsync.HeaderContent> = .Done
+        check_limit(pallas.network.chainsync.State.Idle, .Server, 65_535, cs)?
+        for s in [pallas.network.chainsync.State.CanAwait, .MustReply, .Intersect] { check_limit(s, .Client, 65_535, cs)? }
+
+        let bf = pallas.network.blockfetch.Message.ClientDone
+        check_limit(pallas.network.blockfetch.State.Idle, .Server, 65_535, bf)?
+        check_limit(pallas.network.blockfetch.State.Busy, .Client, 65_535, bf)?
+        check_limit(pallas.network.blockfetch.State.Streaming, .Client, 2_500_000, bf)?
+
+        let ts: pallas.network.txsubmission.Message<u64, u64> = .Done
+        check_limit(pallas.network.txsubmission.State.Init, .Server, 65_535, ts)?
+        check_limit(pallas.network.txsubmission.State.Idle, .Client, 65_535, ts)?
+        for s in [pallas.network.txsubmission.State.TxIdsBlocking, .TxIdsNonBlocking, .Txs] { check_limit(s, .Server, 2_500_000, ts)? }
+
+        let ka = pallas.network.keepalive.Message.Done
+        check_limit(pallas.network.keepalive.State.Client, .Server, 65_535, ka)?
+        check_limit(pallas.network.keepalive.State.Server(1), .Client, 65_535, ka)?
+
+        let ps = pallas.network.peersharing.Message.Done
+        check_limit(pallas.network.peersharing.State.Idle, .Server, 5_752, ps)?
+        check_limit(pallas.network.peersharing.State.Busy(1), .Client, 5_752, ps)?
+    }
+}
+
+test "the agents let go of their limits when told" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for off in [false, true] {
+            let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+            defer cp.close()
+            defer sp.close()
+            let c = pallas.network.blockfetch.Client.new(mut cp)
+            let s = pallas.network.blockfetch.Server.new(mut sp)
+            if off { c.disable_size_limits() }
+            c.send_request_range(mut cp, pallas.network.blockfetch.Range { first: .Origin, last: .Origin })?
+            let _ = s.recv_while_idle(mut sp)?
+            s.send_start_batch(mut sp)?
+            assert c.recv_while_busy(mut cp)?
+            // 2,500,000 bytes of message are a body of 2,499,991.
+            s.send_block(mut sp, Vec.filled(2_499_991, 0u8))?
+            assert c.recv_while_streaming(mut cp)? is .Some(body) && body.len() == 2_499_991
+            s.send_block(mut sp, Vec.filled(2_499_992, 0u8))?
+            let r = try c.recv_while_streaming(mut cp)
+            if off {
+                assert r is .Ok(.Some(body)) && body.len() == 2_499_992
+            } else {
+                assert r is .Err(e) && is_too_large(e, 2_500_000)
+            }
+        }
+    }
+}
+
+test "a server stops buffering a proposal that never ends" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c: pallas.network.handshake.Client<pallas.network.handshake.n2n.VersionData> = pallas.network.handshake.Client.new(mut cp)
+        let s: pallas.network.handshake.Server<pallas.network.handshake.n2n.VersionData> = pallas.network.handshake.Server.new(mut sp)
+        // `[0, {_ 0: 0, 0: 0, ...`
+        cp.send(c.session.channel(), b"\x82\x00\xbf")?
+        for _ in 0..200 { cp.send(c.session.channel(), Vec.filled(1_000, 0u8))? }
+        let r = try s.receive_proposed_versions(mut sp)
+        assert r is .Err(e) && is_too_large(e, 5_760)
+        // One read off the socket at most lies around, on top of what was allowed.
+        assert sp.buffered() <= 5_760 + 2 * 65_536
+    }
+}
+
+priv fn nested(prefix: [u8], opener: u8, depth: u64, closed: bool) -> Vec<u8> {
+    let out = prefix.to_vec()
+    out.append_copy(Vec.filled(depth, opener))
+    if opener != 0x9f { out.push(0x00) }
+    if opener == 0x9f && closed { out.append_copy(Vec.filled(depth, 0xffu8)) }
+    out
+}
+
+priv fn reads<M: pallas.codec.Cbor>(bytes: [u8]) -> bool { (try pallas.codec.decode_full<M>(bytes)).is_ok() }
+
+test "nesting never traps, wherever a message has room for any CBOR" {
+    // A million arrays of one, open arrays, and tags.
+    for opener in [0x81u8, 0x9f, 0xc1] {
+        for closed in [false, true] {
+            // Query, result, version data, an unknown version and its data, a Byron transaction and
+            // a rejection.
+            for depth in [100u64, 1_000_000] {
+                let fine = depth == 100 && (closed || opener != 0x9f)
+                assert reads<pallas.network.localstate.Message>(nested(b"\x82\x03", opener, depth, closed)) == fine
+                assert reads<pallas.network.localstate.Message>(nested(b"\x82\x04", opener, depth, closed)) == fine
+                assert reads<pallas.network.handshake.Message>(nested(b"\x83\x01\x0e", opener, depth, closed)) == fine
+                assert reads<pallas.network.handshake.Message>(nested(b"\x82\x00\xa1\x18\x63", opener, depth, closed)) == fine
+                assert reads<pallas.network.handshake.Message>(nested(b"\x82\x00\xa1\x60", opener, depth, closed)) == fine
+                assert reads<pallas.network.localtxsubmission.Message<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>>(nested(b"\x82\x00\x82\x00", opener, depth, closed)) == fine
+                assert reads<pallas.network.localtxsubmission.Message<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>>(nested(b"\x82\x02", opener, depth, closed)) == fine
+                assert reads<pallas.network.txsubmission.Message<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>>(nested(b"\x82\x03\x9f\x82\x00", opener, depth, closed)) == false
+            }
+        }
+    }
+}

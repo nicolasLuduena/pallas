@@ -1,0 +1,374 @@
+/// The plexer over in-memory sockets on a virtual clock, where a wait with nothing to come jumps
+/// straight to its deadline.
+namespace pallas.network.multiplexer
+
+priv fn open(move fd: std.os.Fd) -> Plexer needs { pallas.network.Io } fails { Error } {
+    Plexer.new(Bearer.from_fd(move fd)?)?
+}
+
+/// A client plexer and a server plexer joined by an in-memory socket.
+pub fn sim_pair() -> (Plexer, Plexer) needs { pallas.network.Io } fails { Error } {
+    let (a, b) = std.sim.SimNet.pair() catch { e => fail .BearerIo(e) }
+    let left = try open(move a)
+    match move left {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move b)
+            fail e
+        }
+        .Ok(l) => {
+            let right = try open(move b)
+            match move right {
+                .Ok(r) => (move l, move r)
+                .Err(e) => {
+                    l.close()
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+/// A plexer against a peer that writes raw bytes.
+pub fn sim_raw() -> (Plexer, std.os.Fd) needs { pallas.network.Io } fails { Error } {
+    let (a, b) = std.sim.SimNet.pair() catch { e => fail .BearerIo(e) }
+    let left = try open(move a)
+    match move left {
+        .Ok(l) => (move l, move b)
+        .Err(e) => {
+            std.sys.Net.close_quiet(move b)
+            fail e
+        }
+    }
+}
+
+test "sequences of payloads arrive in order" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let cc = c.subscribe_client(3, 1_000_000)
+        let sc = s.subscribe_server(3, 1_000_000)
+        for size in [50u64, 100, 400, 1_500, 12_288, 65_535, 200_000] {
+            let bytes: Vec<u8> = [(i * size).to_u8() for i in 0..size]
+            let msg = pallas.codec.Bytes.of(bytes)
+            c.send(cc, pallas.codec.to_vec(msg))?
+            s.expect(sc, .Some(250_000), .None)?
+            let got: pallas.codec.Bytes = s.recv(sc)?
+            assert got == msg
+        }
+    }
+}
+
+test "both ends may speak the same protocol to each other" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (a, b) = sim_pair()?
+        defer a.close()
+        defer b.close()
+        let ac = a.subscribe_client(3, 1_000)
+        let asv = a.subscribe_server(3, 1_000)
+        let bc = b.subscribe_client(3, 1_000)
+        let bs = b.subscribe_server(3, 1_000)
+        a.send(ac, b"\x01")?
+        a.send(asv, b"\x02")?
+        b.expect(bs, .Some(10), .None)?
+        b.expect(bc, .Some(10), .None)?
+        assert b.recv<u64>(bs)? == 1
+        assert b.recv<u64>(bc)? == 2
+    }
+}
+
+test "messages for other protocols wait their turn" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let c2 = c.subscribe_client(2, 1_000)
+        let c3 = c.subscribe_client(3, 1_000)
+        let s2 = s.subscribe_server(2, 1_000)
+        let s3 = s.subscribe_server(3, 1_000)
+        c.send(c2, b"\x82\x01\x02")?
+        c.send(c3, b"\x05")?
+        s.expect(s3, .Some(10), .None)?
+        assert s.recv<u64>(s3)? == 5
+        assert s.buffered() == 3
+        s.expect(s2, .Some(10), .None)?
+        assert s.recv<Vec<u64>>(s2)? == [1, 2]
+    }
+}
+
+test "ready names channels in turn" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let c2 = c.subscribe_client(2, 1_000)
+        let c3 = c.subscribe_client(3, 1_000)
+        let s2 = s.subscribe_server(2, 1_000)
+        let s3 = s.subscribe_server(3, 1_000)
+        s.expect(s2, .Some(10), .None)?
+        s.expect(s3, .Some(10), .None)?
+        assert s.ready(.Some(1_000))? == .None
+        for i in 0..6 { c.send(if i < 4 { c2 } else { c3 }, b"\x01")? }
+        assert s.ready(.None)? == .Some(s2)
+        let _: u64 = s.recv(s2)?
+        s.expect(s2, .Some(10), .None)?
+        // Protocol 2 has more waiting, but 3 is next.
+        assert s.ready(.None)? == .Some(s3)
+    }
+}
+
+test "ready fails when an awaited message is overdue" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let s2 = s.subscribe_server(2, 1_000)
+        s.expect(s2, .Some(10), .Some(5_000))?
+        assert s.ready(.Some(1_000))? == .None
+        let r = try s.ready(.Some(10_000))
+        assert r is .Err(.Timeout)
+    }
+}
+
+test "a message has until its deadline and no longer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let cc = c.subscribe_client(2, 1_000)
+        let sc = s.subscribe_server(2, 1_000)
+        s.expect(sc, .Some(10), .Some(10 * pallas.network.SECOND))?
+        let start = std.sys.Clock.now()
+        let r = try s.recv<u64>(sc)
+        assert r is .Err(.Timeout)
+        assert std.sys.Clock.now() - start == 10 * pallas.network.SECOND
+
+        // One that arrived in time counts even when it is read late.
+        s.expect(sc, .Some(10), .Some(5))?
+        c.send(cc, b"\x07")?
+        std.sim.Env.advance_ns(1_000)
+        assert s.recv<u64>(sc)? == 7
+    }
+}
+
+test "a peer that trickles a message runs out of time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (s, raw) = sim_raw()?
+        defer s.close()
+        defer std.sys.Net.close_quiet(move raw)
+        let sc = s.subscribe_server(2, 1_000)
+        s.expect(sc, .Some(1_000), .Some(10))?
+        // A whole segment each time, with one byte of a message that needs 200.
+        std.sys.Net.send(raw, segment(2, b"\x58\xc8"))?
+        let end: Option<Error> = .None
+        let rounds: u64 = 0
+        while end.is_none() && rounds < 100 {
+            std.sys.Net.send(raw, segment(2, b"\x00"))?
+            std.sim.Env.advance_ns(1)
+            end = one_round(mut s, sc)
+            rounds += 1
+        }
+        assert end == .Some(.Timeout)
+        assert rounds < 20
+    }
+}
+
+/// One pass of the receive loop, which reads what is there and checks the clock.
+priv fn one_round(mut p: Plexer, c: AgentChannel) -> Option<Error> needs { pallas.network.Io } {
+    try {
+        wait_for_peer(mut p, c.index)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "a segment must be complete within the segment time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        // Whether the header or the payload is what never ends.
+        for sent in [1u64, 7, 8, 9, 10] {
+            let (s, raw) = sim_raw()?
+            defer s.close()
+            defer std.sys.Net.close_quiet(move raw)
+            let sc = s.subscribe_server(2, 1_000)
+            s.expect(sc, .Some(100), .None)?
+            let start = std.sys.Clock.now()
+            std.sys.Net.send(raw, segment(2, b"\x82\x01\x02").view_of()[..sent])?
+            let r = try s.recv<Vec<u64>>(sc)
+            assert r is .Err(.SegmentTimeout)
+            assert std.sys.Clock.now() - start == SEGMENT_TIME_LIMIT
+        }
+    }
+}
+
+test "a peer that leaves midway is noticed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let whole = joined([segment(2, b"\x82\x01"), segment(2, b"\x02")])
+        for sent in 0..whole.len() + 1 {
+            let (s, raw) = sim_raw()?
+            defer s.close()
+            {
+                defer std.sys.Net.close_quiet(move raw)
+                if sent > 0 { std.sys.Net.send(raw, whole.view_of()[..sent])? }
+            }
+            let sc = s.subscribe_server(2, 1_000)
+            s.expect(sc, .Some(100), .Some(pallas.network.SECOND))?
+            let r = try s.recv<Vec<u64>>(sc)
+            if sent == whole.len() {
+                assert r is .Ok(v) && v == [1, 2]
+                s.expect(sc, .Some(100), .None)?
+                assert (try s.recv<u64>(sc)) is .Err(.EmptyBearer)
+            } else {
+                assert r is .Err(.EmptyBearer)
+            }
+        }
+    }
+}
+
+test "a hostile segment ends the connection from any wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cases: Vec<(Vec<u8>, Error)> = [
+            (segment(2, b""), .ShortSegment)
+            (segment(9, b"\x01"), .UnknownProtocol(9))
+            (segment(3, Vec.filled(1_000, 0x00u8)), .IngressOverrun(3))
+            (segment(2, Vec.filled(101, 0x81u8)), .MessageTooLarge { limit: 100, seen: 101 })
+        ]
+        for case in cases {
+            let (s, raw) = sim_raw()?
+            defer s.close()
+            defer std.sys.Net.close_quiet(move raw)
+            let s2 = s.subscribe_server(2, 1_000)
+            let _ = s.subscribe_server(3, 1_000)
+            s.expect(s2, .Some(100), .None)?
+            std.sys.Net.send(raw, case.0)?
+            let r = try s.recv<u64>(s2)
+            assert r is .Err(e) && e == case.1
+        }
+    }
+}
+
+test "a peer may speak on a protocol before we have set it up" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for is_known in [true, false] {
+            let (s, raw) = sim_raw()?
+            defer s.close()
+            defer std.sys.Net.close_quiet(move raw)
+            let s0 = s.subscribe_server(0, 1_000)
+            s.expect(s0, .Some(100), .None)?
+            // One read finds the end of the handshake and what the peer sent on the strength of it.
+            std.sys.Net.send(raw, segment(0, b"\x05"))?
+            std.sys.Net.send(raw, segment(2, b"\x07"))?
+            assert s.recv<u64>(s0)? == 5
+            s.send(s0, b"\x06")?
+            assert sent_by(raw)? == segment_at(RESPONDER, 0, b"\x06")
+            if is_known {
+                let s2 = s.subscribe_server(2, 1_000)
+                s.expect(s2, .Some(100), .Some(5))?
+                assert s.recv<u64>(s2)? == 7
+                // Reading goes on as before.
+                std.sys.Net.send(raw, segment(2, b"\x08"))?
+                s.expect(s2, .Some(100), .Some(5))?
+                assert s.ready(.Some(5))? == .Some(s2)
+                assert s.recv<u64>(s2)? == 8
+            } else {
+                assert (try s.ready(.Some(5))) is .Err(.UnknownProtocol(2))
+                assert (try s.recv<u64>(s0)) is .Err(.UnknownProtocol(2))
+            }
+        }
+    }
+}
+
+test "keep-alive runs beside a long wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, raw) = sim_raw()?
+        defer c.close()
+        defer std.sys.Net.close_quiet(move raw)
+        let cc = c.subscribe_client(2, 1_000)
+        c.expect(cc, .Some(100), .Some(5))?
+        c.start_keepalive(20 * pallas.network.SECOND, 0xffff)
+        assert (try c.recv<u64>(cc)) is .Err(.Timeout)
+        assert sent_by(raw)? == segment_at(8, 0, b"\x82\x00\x19\xff\xff")
+
+        // The answer lets the next one go out 20 seconds after the first, with the next cookie.
+        std.sys.Net.send(raw, segment(8 | RESPONDER, b"\x82\x01\x19\xff\xff"))?
+        c.expect(cc, .Some(100), .Some(30 * pallas.network.SECOND))?
+        assert (try c.recv<u64>(cc)) is .Err(.Timeout)
+        assert sent_by(raw)? == segment_at(8, 20_000_000, b"\x82\x00\x00")
+
+        // The second goes unanswered.
+        c.expect(cc, .Some(100), .Some(600 * pallas.network.SECOND))?
+        assert (try c.recv<u64>(cc)) is .Err(.KeepAlive(_))
+    }
+}
+
+priv fn segment_at(protocol: u16, timestamp: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let _ = push_segments(mut out, protocol, timestamp, payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sent_by(raw: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(raw, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a keep-alive answer with another cookie ends the connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, raw) = sim_raw()?
+        defer c.close()
+        defer std.sys.Net.close_quiet(move raw)
+        let cc = c.subscribe_client(2, 1_000)
+        c.start_keepalive(20 * pallas.network.SECOND, 5)
+        c.expect(cc, .Some(100), .Some(5))?
+        assert (try c.recv<u64>(cc)) is .Err(.Timeout)
+        std.sys.Net.send(raw, segment(8 | RESPONDER, b"\x82\x01\x06"))?
+        c.expect(cc, .Some(100), .Some(5))?
+        assert (try c.recv<u64>(cc)) is .Err(.KeepAlive(_))
+    }
+}
+
+test "keep-alive requests are answered during another wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (s, raw) = sim_raw()?
+        defer s.close()
+        defer std.sys.Net.close_quiet(move raw)
+        let sc = s.subscribe_server(2, 1_000)
+        s.answer_keepalive()?
+        s.expect(sc, .Some(100), .Some(5))?
+        std.sys.Net.send(raw, joined([segment(8, b"\x82\x00\x07"), segment(8, b"\x82\x00\x08")]))?
+        assert (try s.recv<u64>(sc)) is .Err(.Timeout)
+        let answers = sent_by(raw)?
+        assert answers == joined([segment_at(8 | RESPONDER, 0, b"\x82\x01\x07"), segment_at(8 | RESPONDER, 0, b"\x82\x01\x08")])
+
+        // From the first answer on, the client must keep asking.
+        s.expect(sc, .Some(100), .None)?
+        assert (try s.recv<u64>(sc)) is .Err(.KeepAlive(_))
+        assert std.sys.Clock.now() >= pallas.network.keepalive.CLIENT_TIME_LIMIT
+    }
+}
+
+test "conversations survive short reads and writes, delays and spurious wake-ups" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3, base_delay_ns: 1_000, max_jitter_ns: 50_000 })
+        let (c, s) = sim_pair()?
+        defer c.close()
+        defer s.close()
+        let c2 = c.subscribe_client(2, 100_000)
+        let c3 = c.subscribe_client(3, 100_000)
+        let s2 = s.subscribe_server(2, 100_000)
+        let s3 = s.subscribe_server(3, 100_000)
+        for i in 0..5u64 {
+            let two = [i; 40].to_vec()
+            let three = pallas.codec.Bytes.of(Vec.filled(3_000, i.to_u8()))
+            c.send(c2, pallas.codec.to_vec(two))?
+            c.send(c3, pallas.codec.to_vec(three))?
+            s.expect(s3, .Some(4_000), .Some(pallas.network.SECOND))?
+            assert s.recv<pallas.codec.Bytes>(s3)? == three
+            s.expect(s2, .Some(4_000), .Some(pallas.network.SECOND))?
+            assert s.recv<Vec<u64>>(s2)? == two
+            s.send(s2, b"\x01")?
+            c.expect(c2, .Some(10), .Some(pallas.network.SECOND))?
+            assert c.recv<u64>(c2)? == 1
+        }
+    }
+}

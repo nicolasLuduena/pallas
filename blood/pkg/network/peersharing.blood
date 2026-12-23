@@ -1,0 +1,187 @@
+/// Peer sharing (n2n protocol 10): ask a peer for addresses of others.
+namespace pallas.network.peersharing
+
+/// Largest message, in either state: with its segment header it fills four TCP segments
+/// (`byteLimitsPeerSharing`).
+pub const MESSAGE_SIZE_LIMIT: u64 = 5_752
+
+/// How long the server has to reply (`timeLimitsPeerSharing`).
+pub const REPLY_TIME_LIMIT: u64 = 60 * pallas.network.SECOND
+
+/// Ingress limits (`peerSharingProtocolLimits`).
+pub const CLIENT_INGRESS_LIMIT: u64 = 5_760
+pub const SERVER_INGRESS_LIMIT: u64 = 1_584
+
+/// The state; `Busy` holds the number of peers asked for.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    Busy(u8)
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub enum PeerAddress {
+    V4 { ip: std.sys.Ipv4Addr, port: u16 }
+    V6 { ip: std.sys.Ipv6Addr, port: u16 }
+}
+
+/// The IPv4 word is the address's network-order bytes read as little-endian, as nodes on common
+/// hardware send it: 127.0.0.1 is `0x0100007f`. The IPv6 words are plain big-endian values.
+impl pallas.codec.Cbor for PeerAddress {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .V4 { ip, port } => {
+                pallas.network.wire.open_label(mut e, 3, 0)
+                e.u64(ip.bits().swap_bytes().to_u64())
+                e.u64(port.to_u64())
+            }
+            .V6 { ip, port } => {
+                pallas.network.wire.open_label(mut e, 6, 1)
+                e.u64(ip.hi >> 32)
+                e.u64(ip.hi & 0xffff_ffff)
+                e.u64(ip.lo >> 32)
+                e.u64(ip.lo & 0xffff_ffff)
+                e.u64(port.to_u64())
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (3, 0) => {
+                let ip = std.sys.Ipv4Addr.from_bits(d.u32(data)?.swap_bytes())
+                .V4 { ip, port: d.u16(data)? }
+            }
+            (6, 1) => {
+                let hi = (d.u32(data)?.to_u64() << 32) | d.u32(data)?.to_u64()
+                let lo = (d.u32(data)?.to_u64() << 32) | d.u32(data)?.to_u64()
+                .V6 { ip: std.sys.Ipv6Addr { hi, lo }, port: d.u16(data)? }
+            }
+            _ => fail at.error("can't decode PeerAddress")
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    ShareRequest(u8)
+    SharePeers(Vec<PeerAddress>)
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle => .Client
+            .Busy(_) => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { MESSAGE_SIZE_LIMIT }
+    fn time_limit(s: Self) -> Option<u64> { if s is .Busy(_) { .Some(REPLY_TIME_LIMIT) } else { .None } }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle, .ShareRequest(amount)) => .Some(.Busy(amount))
+            (.Idle, .Done) => .Some(.Done)
+            (.Busy(_), .SharePeers(_)) => .Some(.Idle)
+            _ => .None
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .ShareRequest(amount) => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                e.u64(amount.to_u64())
+            }
+            .SharePeers(peers) => {
+                pallas.network.wire.open_label(mut e, 2, 1)
+                pallas.network.wire.encode_list(mut e, peers)
+            }
+            .Done => pallas.network.wire.open_label(mut e, 1, 2)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => .ShareRequest(d.u8(data)?)
+            (2, 1) => .SharePeers(pallas.codec.Cbor.decode(mut d, data)?)
+            (1, 2) => .Done
+            _ => fail at.error("unknown variant for peersharing message")
+        }
+    }
+}
+
+pub struct Client {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Client.new(mut p: pallas.network.multiplexer.Plexer) -> Client {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_PEER_SHARING, CLIENT_INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel) }
+}
+
+pub fn Client.state(c: Client) -> State { c.session.state }
+
+pub fn Client.is_done(c: Client) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency(c: Client) -> bool { c.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Client.disable_size_limits(mut c: Client) { c.session.set_size_limit(std.u64.MAX) }
+
+pub fn Client.send_share_request(mut c: Client, mut p: pallas.network.multiplexer.Plexer, amount: u8)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.ShareRequest(amount))?
+}
+
+/// Fails with `RequestedAmountMismatch` when the server shares more peers than we asked for.
+pub fn Client.recv_peer_addresses(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> Vec<PeerAddress>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let asked: u8 = if c.session.state is .Busy(n) { n } else { 0 }
+    let m: Message = c.session.recv(mut p)?
+    let .SharePeers(peers) = m else { fail .InvalidInbound }
+    if peers.len() > asked { fail .RequestedAmountMismatch }
+    peers.clone()
+}
+
+pub fn Client.send_done(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Done)?
+}
+
+pub struct Server {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Server.new(mut p: pallas.network.multiplexer.Plexer) -> Server {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_PEER_SHARING, SERVER_INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+pub fn Server.state(s: Server) -> State { s.session.state }
+
+pub fn Server.is_done(s: Server) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency(s: Server) -> bool { s.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Server.disable_size_limits(mut s: Server) { s.session.set_size_limit(std.u64.MAX) }
+
+/// How many peers the client asks for at most, or `.None` once it is done.
+pub fn Server.recv_share_request(mut s: Server, mut p: pallas.network.multiplexer.Plexer) -> Option<u8>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    if m is .ShareRequest(amount) { .Some(amount) } else { .None }
+}
+
+pub fn Server.send_peer_addresses(mut s: Server, mut p: pallas.network.multiplexer.Plexer, peers: Vec<PeerAddress>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.SharePeers(peers.clone()))?
+}

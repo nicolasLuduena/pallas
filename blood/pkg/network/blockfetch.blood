@@ -1,0 +1,240 @@
+/// Block-fetch (n2n protocol 3): download ranges of blocks.
+namespace pallas.network.blockfetch
+
+/// Size limits per state (`byteLimitsBlockFetch`).
+pub const IDLE_SIZE_LIMIT: u64 = 65_535
+pub const BUSY_SIZE_LIMIT: u64 = 65_535
+pub const STREAMING_SIZE_LIMIT: u64 = 2_500_000
+
+/// How long the server has for each message of a batch (`timeLimitsBlockFetch`).
+pub const BATCH_TIME_LIMIT: u64 = 60 * pallas.network.SECOND
+
+/// Ingress limits (`blockFetchProtocolLimits`): ten 2 MiB blocks for the client, a window of range
+/// requests for the server.
+pub const CLIENT_INGRESS_LIMIT: u64 = 23_083_962
+pub const SERVER_INGRESS_LIMIT: u64 = 78_586
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    Busy
+    Streaming
+    Done
+}
+
+/// First and last block of a range, both included.
+@derive(Eq, Show)
+pub struct Range {
+    pub first: pallas.network.Point
+    pub last: pallas.network.Point
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    RequestRange(Range)
+    ClientDone
+    StartBatch
+    NoBlocks
+    /// A block with its era wrapper.
+    Block(Vec<u8>)
+    BatchDone
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle => .Client
+            .Busy | .Streaming => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(s: Self) -> u64 {
+        match s {
+            .Idle | .Done => IDLE_SIZE_LIMIT
+            .Busy => BUSY_SIZE_LIMIT
+            .Streaming => STREAMING_SIZE_LIMIT
+        }
+    }
+    fn time_limit(s: Self) -> Option<u64> {
+        match s {
+            .Idle | .Done => .None
+            .Busy | .Streaming => .Some(BATCH_TIME_LIMIT)
+        }
+    }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle, .RequestRange(_)) => .Some(.Busy)
+            (.Idle, .ClientDone) => .Some(.Done)
+            (.Busy, .StartBatch) => .Some(.Streaming)
+            (.Busy, .NoBlocks) => .Some(.Idle)
+            (.Streaming, .Block(_)) => .Some(.Streaming)
+            (.Streaming, .BatchDone) => .Some(.Idle)
+            _ => .None
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .RequestRange(range) => {
+                pallas.network.wire.open_label(mut e, 3, 0)
+                pallas.codec.Cbor.encode(range.first, mut e)
+                pallas.codec.Cbor.encode(range.last, mut e)
+            }
+            .ClientDone => pallas.network.wire.open_label(mut e, 1, 1)
+            .StartBatch => pallas.network.wire.open_label(mut e, 1, 2)
+            .NoBlocks => pallas.network.wire.open_label(mut e, 1, 3)
+            .Block(body) => {
+                pallas.network.wire.open_label(mut e, 2, 4)
+                pallas.network.wire.encode_wrapped(mut e, body)
+            }
+            .BatchDone => pallas.network.wire.open_label(mut e, 1, 5)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (3, 0) => {
+                let first: pallas.network.Point = pallas.codec.Cbor.decode(mut d, data)?
+                .RequestRange(Range { first, last: pallas.codec.Cbor.decode(mut d, data)? })
+            }
+            (1, 1) => .ClientDone
+            (1, 2) => .StartBatch
+            (1, 3) => .NoBlocks
+            (2, 4) => .Block(pallas.network.wire.wrapped_cbor(mut d, data)?)
+            (1, 5) => .BatchDone
+            _ => fail at.error("unknown variant for blockfetch message")
+        }
+    }
+}
+
+pub struct Client {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Client.new(mut p: pallas.network.multiplexer.Plexer) -> Client {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_BLOCK_FETCH, CLIENT_INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel) }
+}
+
+pub fn Client.state(c: Client) -> State { c.session.state }
+
+pub fn Client.is_done(c: Client) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency(c: Client) -> bool { c.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Client.disable_size_limits(mut c: Client) { c.session.set_size_limit(std.u64.MAX) }
+
+pub fn Client.send_request_range(mut c: Client, mut p: pallas.network.multiplexer.Plexer, range: Range)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestRange(range.clone()))?
+}
+
+/// Whether the server has the range. When it does, blocks follow.
+pub fn Client.recv_while_busy(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> bool
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = c.session.recv(mut p)?
+    m is .StartBatch
+}
+
+pub fn Client.request_range(mut c: Client, mut p: pallas.network.multiplexer.Plexer, range: Range) -> bool
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.send_request_range(mut p, range)?
+    c.recv_while_busy(mut p)?
+}
+
+/// The next block of the batch, or `.None` at its end.
+pub fn Client.recv_while_streaming(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> Option<Vec<u8>>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = c.session.recv(mut p)?
+    match move m {
+        .Block(body) => .Some(move body)
+        _ => .None
+    }
+}
+
+/// Fetches one block. Fails if the server sends none, or more than one.
+pub fn Client.fetch_single(mut c: Client, mut p: pallas.network.multiplexer.Plexer, point: pallas.network.Point) -> Vec<u8>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    if !c.request_range(mut p, Range { first: point.clone(), last: point.clone() })? { fail .NoBlocks }
+    let .Some(body) = c.recv_while_streaming(mut p)? else { fail .InvalidInbound }
+    if c.recv_while_streaming(mut p)?.is_some() { fail .InvalidInbound }
+    body
+}
+
+/// Fetches a whole range into memory. For a long one from a peer you don't trust, take the blocks
+/// one at a time with [[Client.recv_while_streaming]]: nothing bounds how many it sends.
+pub fn Client.fetch_range(mut c: Client, mut p: pallas.network.multiplexer.Plexer, range: Range) -> Vec<Vec<u8>>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    if !c.request_range(mut p, range)? { fail .NoBlocks }
+    let all: Vec<Vec<u8>> = []
+    while c.recv_while_streaming(mut p)? is .Some(body) { all.push(move body) }
+    all
+}
+
+pub fn Client.send_done(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.ClientDone)?
+}
+
+pub struct Server {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Server.new(mut p: pallas.network.multiplexer.Plexer) -> Server {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_BLOCK_FETCH, SERVER_INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+pub fn Server.state(s: Server) -> State { s.session.state }
+
+pub fn Server.is_done(s: Server) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency(s: Server) -> bool { s.session.has_agency() }
+
+/// Receives messages of any size from now on.
+pub fn Server.disable_size_limits(mut s: Server) { s.session.set_size_limit(std.u64.MAX) }
+
+/// The next range the client asks for, or `.None` once it is done.
+pub fn Server.recv_while_idle(mut s: Server, mut p: pallas.network.multiplexer.Plexer) -> Option<Range>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    match move m {
+        .RequestRange(range) => .Some(move range)
+        _ => .None
+    }
+}
+
+pub fn Server.send_start_batch(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.StartBatch)?
+}
+
+pub fn Server.send_no_blocks(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.NoBlocks)?
+}
+
+pub fn Server.send_block(mut s: Server, mut p: pallas.network.multiplexer.Plexer, move body: Vec<u8>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Block(move body))?
+}
+
+pub fn Server.send_batch_done(mut s: Server, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.BatchDone)?
+}
+
+/// Answers a request with `blocks`, or says there are none.
+pub fn Server.send_block_range(mut s: Server, mut p: pallas.network.multiplexer.Plexer, move blocks: Vec<Vec<u8>>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    if blocks.is_empty() { return s.send_no_blocks(mut p)? }
+    s.send_start_batch(mut p)?
+    for body in move blocks { s.send_block(mut p, move body)? }
+    s.send_batch_done(mut p)?
+}

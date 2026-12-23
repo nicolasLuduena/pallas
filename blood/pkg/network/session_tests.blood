@@ -1,0 +1,269 @@
+/// Every state of every protocol against every message: who may speak, and where it leads. The
+/// tables are the transition tables of the network specification and of CIP-137.
+namespace pallas.network
+
+/// Checks who has agency in `s`, and that exactly the messages in `moves`, by their place in `all`,
+/// lead on, each to the state next to it.
+priv fn check_steps<M: Step<S>, S: Phase + Eq + std.Show + std.Clone>(all: Vec<M>, s: S, agency: Agency, moves: Vec<(u64, S)>) needs { std.test.Asserts } {
+    assert s.agency() == agency
+    for i in 0..all.len() {
+        let expected: Option<S> = .None
+        for k in 0..moves.len() {
+            if moves[k].0 == i { expected = .Some(moves[k].1.clone()) }
+        }
+        std.test.assert_eq("${std.text.show(s)} on message $i", std.text.show(all[i].step(s)), std.text.show(expected))
+    }
+}
+
+priv fn at(slot: u64) -> Point { Point.new(slot, Vec.filled(32, 7u8)) }
+
+test "chain-sync transitions" {
+    let tip = pallas.network.chainsync.Tip { point: at(9), block_number: 3 }
+    let all: Vec<pallas.network.chainsync.Message<u64>> = [
+        .RequestNext
+        .AwaitReply
+        .RollForward { content: 1, tip: tip.clone() }
+        .RollBackward { point: at(1), tip: tip.clone() }
+        .FindIntersect([at(1)])
+        .IntersectFound { point: at(1), tip: tip.clone() }
+        .IntersectNotFound(tip.clone())
+        .Done
+    ]
+    check_steps(all, pallas.network.chainsync.State.Idle, .Client, [(0, .CanAwait), (4, .Intersect), (7, .Done)])
+    check_steps(all, pallas.network.chainsync.State.CanAwait, .Server, [(1, .MustReply), (2, .Idle), (3, .Idle)])
+    check_steps(all, pallas.network.chainsync.State.MustReply, .Server, [(2, .Idle), (3, .Idle)])
+    check_steps(all, pallas.network.chainsync.State.Intersect, .Server, [(5, .Idle), (6, .Idle)])
+    check_steps(all, pallas.network.chainsync.State.Done, .Nobody, [])
+}
+
+test "block-fetch transitions" {
+    let all: Vec<pallas.network.blockfetch.Message> = [
+        .RequestRange(pallas.network.blockfetch.Range { first: at(1), last: at(2) })
+        .ClientDone
+        .StartBatch
+        .NoBlocks
+        .Block([1])
+        .BatchDone
+    ]
+    check_steps(all, pallas.network.blockfetch.State.Idle, .Client, [(0, .Busy), (1, .Done)])
+    check_steps(all, pallas.network.blockfetch.State.Busy, .Server, [(2, .Streaming), (3, .Idle)])
+    check_steps(all, pallas.network.blockfetch.State.Streaming, .Server, [(4, .Streaming), (5, .Idle)])
+    check_steps(all, pallas.network.blockfetch.State.Done, .Nobody, [])
+}
+
+test "keep-alive transitions" {
+    let all: Vec<pallas.network.keepalive.Message> = [.KeepAlive(5), .ResponseKeepAlive(5), .Done]
+    check_steps(all, pallas.network.keepalive.State.Client, .Client, [(0, .Server(5)), (2, .Done)])
+    check_steps(all, pallas.network.keepalive.State.Server(5), .Server, [(1, .Client)])
+    check_steps(all, pallas.network.keepalive.State.Done, .Nobody, [])
+}
+
+test "peer-sharing transitions" {
+    let all: Vec<pallas.network.peersharing.Message> = [.ShareRequest(3), .SharePeers([]), .Done]
+    check_steps(all, pallas.network.peersharing.State.Idle, .Client, [(0, .Busy(3)), (2, .Done)])
+    check_steps(all, pallas.network.peersharing.State.Busy(3), .Server, [(1, .Idle)])
+    check_steps(all, pallas.network.peersharing.State.Done, .Nobody, [])
+}
+
+test "tx-submission transitions" {
+    let one = pallas.network.txsubmission.TxIdAndSize<u64> { id: 1, size: 2 }
+    let all: Vec<pallas.network.txsubmission.Message<u64, u64>> = [
+        .Init
+        .RequestTxIds { blocking: true, ack: 0, req: 1 }
+        .RequestTxIds { blocking: false, ack: 0, req: 1 }
+        .ReplyTxIds([one])
+        .ReplyTxIds([])
+        .RequestTxs([1])
+        .ReplyTxs([])
+        .Done
+    ]
+    check_steps(all, pallas.network.txsubmission.State.Init, .Client, [(0, .Idle)])
+    check_steps(all, pallas.network.txsubmission.State.Idle, .Server, [(1, .TxIdsBlocking), (2, .TxIdsNonBlocking), (5, .Txs)])
+    check_steps(all, pallas.network.txsubmission.State.TxIdsBlocking, .Client, [(3, .Idle), (7, .Done)])
+    check_steps(all, pallas.network.txsubmission.State.TxIdsNonBlocking, .Client, [(3, .Idle), (4, .Idle)])
+    check_steps(all, pallas.network.txsubmission.State.Txs, .Client, [(6, .Idle)])
+    check_steps(all, pallas.network.txsubmission.State.Done, .Nobody, [])
+}
+
+test "tx-monitor transitions" {
+    let sizes = pallas.network.txmonitor.MempoolSizeAndCapacity { capacity_in_bytes: 1, size_in_bytes: 1, number_of_txs: 1 }
+    let all: Vec<pallas.network.txmonitor.Message> = [
+        .Done
+        .Acquire
+        .Acquired(1)
+        .Release
+        .RequestNextTx
+        .ResponseNextTx(.None)
+        .RequestHasTx(pallas.network.txsubmission.EraTxId { era: 6, id: [1] })
+        .ResponseHasTx(true)
+        .RequestSizeAndCapacity
+        .ResponseSizeAndCapacity(sizes)
+        .RequestMeasures
+        .ResponseMeasures(pallas.network.txmonitor.MempoolMeasures { number_of_txs: 0, measures: [] })
+    ]
+    check_steps(all, pallas.network.txmonitor.State.Idle, .Client, [(0, .Done), (1, .Acquiring)])
+    check_steps(all, pallas.network.txmonitor.State.Acquiring, .Server, [(2, .Acquired)])
+    check_steps(all, pallas.network.txmonitor.State.Acquired, .Client,
+        [(1, .Acquiring), (3, .Idle), (4, .Busy(.NextTx)), (6, .Busy(.HasTx)), (8, .Busy(.Sizes)), (10, .Busy(.Measures))])
+    check_steps(all, pallas.network.txmonitor.State.Busy(.NextTx), .Server, [(5, .Acquired)])
+    check_steps(all, pallas.network.txmonitor.State.Busy(.HasTx), .Server, [(7, .Acquired)])
+    check_steps(all, pallas.network.txmonitor.State.Busy(.Sizes), .Server, [(9, .Acquired)])
+    check_steps(all, pallas.network.txmonitor.State.Busy(.Measures), .Server, [(11, .Acquired)])
+    check_steps(all, pallas.network.txmonitor.State.Done, .Nobody, [])
+}
+
+test "local state query transitions" {
+    let one = pallas.codec.AnyCbor.of(1u64)
+    let all: Vec<pallas.network.localstate.Message> = [
+        .Acquire(.VolatileTip)
+        .Failure(.PointTooOld)
+        .Acquired
+        .Query(one.clone())
+        .Result(one.clone())
+        .ReAcquire(.ImmutableTip)
+        .Release
+        .Done
+    ]
+    check_steps(all, pallas.network.localstate.State.Idle, .Client, [(0, .Acquiring), (7, .Done)])
+    check_steps(all, pallas.network.localstate.State.Acquiring, .Server, [(1, .Idle), (2, .Acquired)])
+    check_steps(all, pallas.network.localstate.State.Acquired, .Client, [(3, .Querying), (5, .Acquiring), (6, .Idle)])
+    check_steps(all, pallas.network.localstate.State.Querying, .Server, [(4, .Acquired)])
+    check_steps(all, pallas.network.localstate.State.Done, .Nobody, [])
+}
+
+test "local tx-submission transitions" {
+    let all: Vec<pallas.network.localtxsubmission.Message<u64, u64>> = [.SubmitTx(1), .AcceptTx, .RejectTx(2), .Done]
+    check_steps(all, pallas.network.localtxsubmission.State.Idle, .Client, [(0, .Busy), (3, .Done)])
+    check_steps(all, pallas.network.localtxsubmission.State.Busy, .Server, [(1, .Idle), (2, .Idle)])
+    check_steps(all, pallas.network.localtxsubmission.State.Done, .Nobody, [])
+}
+
+test "local message notification transitions" {
+    let msg = pallas.network.localmsgsubmission.fake_msg(1)
+    let all: Vec<pallas.network.localmsgnotification.Message> = [
+        .RequestMessagesNonBlocking
+        .RequestMessagesBlocking
+        .ReplyMessagesNonBlocking { msgs: [], has_more: false }
+        .ReplyMessagesBlocking([msg.clone()])
+        .ReplyMessagesBlocking([])
+        .ClientDone
+    ]
+    check_steps(all, pallas.network.localmsgnotification.State.Idle, .Client, [(0, .BusyNonBlocking), (1, .BusyBlocking), (5, .Done)])
+    check_steps(all, pallas.network.localmsgnotification.State.BusyNonBlocking, .Server, [(2, .Idle)])
+    check_steps(all, pallas.network.localmsgnotification.State.BusyBlocking, .Server, [(3, .Idle)])
+    check_steps(all, pallas.network.localmsgnotification.State.Done, .Nobody, [])
+}
+
+test "handshake transitions" {
+    let all: Vec<pallas.network.handshake.Message> = [
+        .Propose(pallas.network.handshake.VersionTable { values: [] })
+        .Accept { version: 14, data: pallas.codec.AnyCbor.of(1u64) }
+        .Refuse(.VersionMismatch([]))
+        .QueryReply(pallas.network.handshake.VersionTable { values: [] })
+    ]
+    check_steps(all, pallas.network.handshake.State.Propose, .Client, [(0, .Confirm)])
+    check_steps(all, pallas.network.handshake.State.Confirm, .Server, [(0, .Done), (1, .Done), (2, .Done), (3, .Done)])
+    check_steps(all, pallas.network.handshake.State.Done, .Nobody, [])
+}
+
+test "speaking or listening out of turn is refused before anything moves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = pallas.network.multiplexer.sim_pair()?
+        defer c.close()
+        defer s.close()
+        let client = pallas.network.keepalive.Client.new(mut c, 1)
+        let server = pallas.network.keepalive.Server.new(mut s)
+        assert (try client.recv_keepalive_response(mut c)) is .Err(.AgencyIsOurs)
+        assert (try server.session.send(mut s, pallas.network.keepalive.Message.ResponseKeepAlive(1))) is .Err(.AgencyIsTheirs)
+        assert (try client.session.send(mut c, pallas.network.keepalive.Message.ResponseKeepAlive(1))) is .Err(.InvalidOutbound)
+        client.send_done(mut c)?
+        assert client.is_done()
+        assert (try client.send_keepalive_request(mut c)) is .Err(.AgencyIsTheirs)
+        assert (try client.recv_keepalive_response(mut c)) is .Err(.InvalidInbound)
+        server.recv_keepalive_request(mut s)?
+        assert server.is_done()
+    }
+}
+
+test "a message its state doesn't allow is refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (c, s) = pallas.network.multiplexer.sim_pair()?
+        defer c.close()
+        defer s.close()
+        let client = pallas.network.keepalive.Client.new(mut c, 1)
+        let server = pallas.network.keepalive.Server.new(mut s)
+        // A server's message sent by a client.
+        c.send(client.session.channel(), b"\x82\x01\x05")?
+        assert (try server.recv_keepalive_request(mut s)) is .Err(.InvalidInbound)
+    }
+}
+
+/// The size and time limits of the reference's codecs, in the order of its tables.
+test "limits match the network specification" {
+    assert pallas.network.handshake.MESSAGE_SIZE_LIMIT == 5_760
+    assert pallas.network.handshake.State.Propose.time_limit() == .Some(10 * SECOND)
+    assert pallas.network.handshake.State.Confirm.time_limit() == .Some(10 * SECOND)
+
+    assert pallas.network.chainsync.MESSAGE_SIZE_LIMIT == 65_535
+    assert pallas.network.chainsync.State.Idle.time_limit() == .Some(3_373 * SECOND)
+    assert pallas.network.chainsync.State.CanAwait.time_limit() == .Some(10 * SECOND)
+    assert pallas.network.chainsync.State.Intersect.time_limit() == .Some(10 * SECOND)
+    assert pallas.network.chainsync.State.MustReply.time_limit() == .Some(911 * SECOND)
+    assert pallas.network.chainsync.must_reply_time_limit(0) == 601 * SECOND
+    assert pallas.network.chainsync.must_reply_time_limit(310 * SECOND) == 911 * SECOND
+    assert pallas.network.chainsync.must_reply_time_limit(std.u64.MAX) <= 911 * SECOND
+
+    assert pallas.network.blockfetch.State.Idle.size_limit() == 65_535
+    assert pallas.network.blockfetch.State.Busy.size_limit() == 65_535
+    assert pallas.network.blockfetch.State.Streaming.size_limit() == 2_500_000
+    assert pallas.network.blockfetch.State.Idle.time_limit() == .None
+    assert pallas.network.blockfetch.State.Busy.time_limit() == .Some(60 * SECOND)
+    assert pallas.network.blockfetch.State.Streaming.time_limit() == .Some(60 * SECOND)
+
+    assert pallas.network.txsubmission.State.Init.size_limit() == 65_535
+    assert pallas.network.txsubmission.State.Idle.size_limit() == 65_535
+    assert pallas.network.txsubmission.State.TxIdsBlocking.size_limit() == 2_500_000
+    assert pallas.network.txsubmission.State.TxIdsNonBlocking.size_limit() == 2_500_000
+    assert pallas.network.txsubmission.State.Txs.size_limit() == 2_500_000
+    assert pallas.network.txsubmission.State.Init.time_limit() == .None
+    assert pallas.network.txsubmission.State.Idle.time_limit() == .None
+    assert pallas.network.txsubmission.State.TxIdsBlocking.time_limit() == .None
+    assert pallas.network.txsubmission.State.TxIdsNonBlocking.time_limit() == .Some(10 * SECOND)
+    assert pallas.network.txsubmission.State.Txs.time_limit() == .Some(10 * SECOND)
+
+    assert pallas.network.keepalive.State.Client.size_limit() == 65_535
+    assert pallas.network.keepalive.State.Client.time_limit() == .Some(97 * SECOND)
+    assert pallas.network.keepalive.State.Server(1).time_limit() == .Some(60 * SECOND)
+
+    assert pallas.network.peersharing.State.Idle.size_limit() == 4 * 1_440 - 8
+    assert pallas.network.peersharing.State.Idle.time_limit() == .None
+    assert pallas.network.peersharing.State.Busy(1).time_limit() == .Some(60 * SECOND)
+}
+
+/// `framedSize`, `ingressLimitWithMargin` and `divRoundUp` of `Cardano.Network.NodeToNode`.
+priv fn divided_up(n: u64, d: u64) -> u64 { (n + d - 1) / d }
+priv fn framed(payload: u64) -> u64 { payload + divided_up(payload, 12_288) * 8 }
+priv fn with_margin(bytes: u64) -> u64 { bytes + bytes / 10 }
+
+test "ingress limits match the reference node's" {
+    assert pallas.network.chainsync.CLIENT_INGRESS_LIMIT == with_margin(300 * framed(1_400))
+    assert pallas.network.chainsync.SERVER_INGRESS_LIMIT == with_margin(framed(65_535))
+
+    let block = framed(2) + framed(2_097_154) + framed(2)
+    let small_block = framed(2) + framed(90_112) + framed(2)
+    assert pallas.network.blockfetch.CLIENT_INGRESS_LIMIT == with_margin(std.num.max(10 * block, 100 * small_block))
+    assert pallas.network.blockfetch.SERVER_INGRESS_LIMIT == with_margin(std.num.max(divided_up(65_535, 90), 100) * framed(90))
+
+    let per_id = 4 + 44 + 5 + 5
+    let framed_per_id = framed(4 + 44) + framed(5) + framed(5)
+    assert pallas.network.txsubmission.CLIENT_INGRESS_LIMIT == with_margin(std.num.max(divided_up(65_535, per_id), 10) * framed_per_id)
+    assert pallas.network.txsubmission.SERVER_INGRESS_LIMIT == with_margin(10 * (framed(48) + framed(65_540)))
+
+    assert pallas.network.keepalive.INGRESS_LIMIT == with_margin(framed(1_280))
+    assert pallas.network.peersharing.CLIENT_INGRESS_LIMIT == 4 * 1_440
+    assert pallas.network.peersharing.SERVER_INGRESS_LIMIT == with_margin(1_440)
+    for limit in [pallas.network.chainsync.LOCAL_INGRESS_LIMIT, pallas.network.localstate.INGRESS_LIMIT, pallas.network.txmonitor.INGRESS_LIMIT,
+        pallas.network.localtxsubmission.INGRESS_LIMIT, pallas.network.localmsgnotification.INGRESS_LIMIT] {
+        assert limit == 0xffff_ffff
+    }
+}

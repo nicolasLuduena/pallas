@@ -1,0 +1,119 @@
+/// Decoding helpers for mini-protocol messages.
+///
+/// Every message is one definite-length array whose first item is its label. The reference codecs
+/// match the length too, so a message with items missing or to spare is refused.
+namespace pallas.network.wire
+
+/// Opens a message: its array length and its label.
+pub fn open_message(mut d: pallas.codec.Decoder, data: [u8]) -> (u64, u64) fails { pallas.codec.Error } {
+    let len = definite_array(mut d, data)?
+    (len, d.u64(data)?)
+}
+
+/// Opens a definite-length array and returns its length.
+pub fn definite_array(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { pallas.codec.Error } {
+    let .Some(len) = d.array(data)? else { fail d.error("expected a definite-length array") }
+    len
+}
+
+/// Opens an array of exactly `want` items.
+pub fn array_of(mut d: pallas.codec.Decoder, data: [u8], want: u64) fails { pallas.codec.Error } {
+    let at = d
+    if definite_array(mut d, data)? != want { fail at.error("unexpected array length") }
+}
+
+/// Opens a list the reference codec only reads with indefinite length.
+pub fn indefinite_array(mut d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    let at = d
+    if d.array(data)?.is_some() { fail at.error("expected an indefinite-length array") }
+}
+
+/// True at the break that ends an indefinite array, which it steps over.
+pub fn at_break(mut d: pallas.codec.Decoder, data: [u8]) -> bool fails { pallas.codec.Error } {
+    if !(d.peek(data)? is cbor.Kind.Break) { return false }
+    d.skip(data)?
+    true
+}
+
+/// Steps over one item. A break is not one, though `Decoder.skip` takes it, as minicbor does.
+pub fn skip_item(mut d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    if d.peek(data)? is cbor.Kind.Break { fail d.error("unexpected break") }
+    d.skip(data)?
+}
+
+/// Bytes wrapped as `#6.24(bytes .cbor any)`.
+pub fn wrapped_cbor(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let at = d
+    if d.tag(data)? != cbor.TAG_ENCODED_CBOR { fail at.error("expected encoded CBOR data item") }
+    bytes(mut d, data)?
+}
+
+/// A byte string of definite length, the only form the reference codecs read.
+pub fn bytes(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    std.slice.to_vec(d.definite_bytes(data)?)
+}
+
+/// A block or transaction hash. The reference node refuses any other size.
+pub fn hash32(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let at = d
+    let b = bytes(mut d, data)?
+    if b.len() != 32 { fail at.error("a hash must have 32 bytes") }
+    b
+}
+
+/// The index of an era, which the reference node reads as one byte.
+pub fn era(mut d: pallas.codec.Decoder, data: [u8]) -> u16 fails { pallas.codec.Error } { d.u8(data)?.to_u16() }
+
+/// A text string of definite length, the only form the reference codecs read.
+pub fn text(mut d: pallas.codec.Decoder, data: [u8]) -> str fails { pallas.codec.Error } {
+    if d.at() < data.len() && data[d.at()] == 0x7f { fail d.error("expected a definite-length text string") }
+    d.text(data)?
+}
+
+/// Writes `bytes` as `#6.24(bytes)`.
+pub fn encode_wrapped(mut e: cbor.Encoder, bytes: [u8]) {
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(bytes)
+}
+
+/// Starts a message of `len` items, label included.
+pub fn open_label(mut e: cbor.Encoder, len: u64, label: u64) {
+    e.array(len)
+    e.u64(label)
+}
+
+/// Writes a list as the reference encoders do: empty as a definite array, otherwise indefinite.
+pub fn encode_list<T: pallas.codec.Cbor>(mut e: cbor.Encoder, xs: Vec<T>) {
+    if xs.is_empty() { return e.array(0) }
+    encode_indefinite(mut e, xs)
+}
+
+/// Writes a list with indefinite length, even when empty.
+pub fn encode_indefinite<T: pallas.codec.Cbor>(mut e: cbor.Encoder, xs: Vec<T>) {
+    e.begin_array()
+    for x in xs { T.encode(x, mut e) }
+    e.end_indef()
+}
+
+/// Reads a list the reference codec only takes with indefinite length.
+pub fn decode_indefinite<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<T> fails { pallas.codec.Error } {
+    indefinite_array(mut d, data)?
+    let out: Vec<T> = []
+    while !at_break(mut d, data)? { out.push(T.decode(mut d, data)?) }
+    out
+}
+
+/// Writes `[era, transaction]`. A Byron transaction (era 0) is written as it is, and later ones as
+/// `#6.24(bytes)`.
+pub fn encode_era_tx(mut e: cbor.Encoder, era: u64, tx: [u8]) {
+    e.array(2)
+    e.u64(era)
+    if era == 0 { e.raw(tx) } else { encode_wrapped(mut e, tx) }
+}
+
+/// Reads the transaction of an `[era, transaction]` pair, whose era has been read already.
+pub fn era_tx(mut d: pallas.codec.Decoder, data: [u8], era: u64) -> Vec<u8> fails { pallas.codec.Error } {
+    if era > 0 { return wrapped_cbor(mut d, data)? }
+    let item: pallas.codec.AnyCbor = pallas.codec.Cbor.decode(mut d, data)?
+    item.raw.clone()
+}

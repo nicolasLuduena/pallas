@@ -1,0 +1,248 @@
+/// Segment framing, and reassembly of mini-protocol messages from segments. Nothing here does I/O:
+/// [[Plexer]] feeds a [[Demuxer]] the bytes it reads.
+///
+/// A segment is an 8-byte big-endian header (transmission time in microseconds, direction bit and
+/// protocol number, payload length) and up to 65,535 bytes of payload. A message is one CBOR item
+/// that may span segments, and a segment may hold several messages.
+///
+/// The bytes a peer can make us hold are bounded per protocol, as in the reference multiplexer: a
+/// protocol nobody is waiting on may queue up to its ingress limit (headers included), and the one
+/// message an agent waits for may grow up to that state's size limit.
+namespace pallas.network.multiplexer
+
+pub const HEADER_LEN: u64 = 8
+
+/// Largest payload a header can declare.
+pub const MAX_SEGMENT_PAYLOAD_LENGTH: u64 = 65_535
+
+/// Payload bytes we put in one segment, as the reference socket bearer does.
+pub const SEGMENT_PAYLOAD_LENGTH: u64 = 12_288
+
+/// Direction bit: set on every segment the responder sends.
+pub const RESPONDER: u16 = 0x8000
+
+/// Why the multiplexer stopped. Every one of these is final for the connection.
+@derive(Eq, Show)
+pub enum Error {
+    /// The peer closed before a whole message arrived.
+    EmptyBearer
+    BearerIo(std.sys.IoError)
+    /// The bytes received are not the message that was expected.
+    Decoding(str)
+    /// The message being received is larger than its protocol state allows.
+    MessageTooLarge { limit: u64, seen: u64 }
+    /// A segment with no payload.
+    ShortSegment
+    /// A segment for a protocol nobody subscribed to.
+    UnknownProtocol(u16)
+    /// The peer sent more than a protocol nobody is reading may queue.
+    IngressOverrun(u16)
+    /// A segment was not received, or not taken by the peer, within the segment timeout.
+    SegmentTimeout
+    /// The peer did not send the message its protocol state calls for in time.
+    Timeout
+    /// The keep-alive agent running beside the others failed.
+    KeepAlive(str)
+    /// The wait was ended from outside, by a cancelled task scope.
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    /// Protocol number, with [[RESPONDER]] set when the responder sent it.
+    pub protocol: u16
+    /// Low 32 bits of the sender's clock, in microseconds.
+    pub timestamp: u32
+    pub payload_len: u16
+}
+
+/// Reads a header from the first [[HEADER_LEN]] bytes, or `.None` when there are fewer.
+pub fn Header.from_bytes(b: [u8]) -> Option<Header> {
+    if b.len() < HEADER_LEN { return .None }
+    .Some(Header {
+        timestamp: (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+        protocol: (b[4].to_u16() << 8) | b[5].to_u16()
+        payload_len: (b[6].to_u16() << 8) | b[7].to_u16()
+    })
+}
+
+pub fn Header.push(h: Header, mut out: std.bytes.Bytes) {
+    out.push_u32_be(h.timestamp)
+    out.push_u16_be(h.protocol)
+    out.push_u16_be(h.payload_len)
+}
+
+/// Appends `payload` to `out` as segments of at most [[SEGMENT_PAYLOAD_LENGTH]] bytes, and returns
+/// how many. An empty payload is no segment at all.
+pub fn push_segments(mut out: std.bytes.Bytes, protocol: u16, timestamp: u32, payload: [u8]) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < payload.len() {
+        let end = std.num.min(payload.len(), at + SEGMENT_PAYLOAD_LENGTH)
+        (Header { protocol, timestamp, payload_len: (end - at).to_u16() }).push(mut out)
+        out.push_bytes(payload[at..end])
+        at = end
+        count += 1
+    }
+    count
+}
+
+/// One protocol's inbound bytes: those of `buf` from `at` on.
+priv struct Ingress {
+    protocol: u16
+    /// Most bytes, headers included, that may queue while nobody waits.
+    max_queue: u64
+    queued: u64 = 0
+    /// Bytes from `at` on that agents have taken off the queue, so they no longer count in `queued`.
+    drained: u64 = 0
+    buf: std.bytes.Bytes
+    at: u64 = 0
+    scanner: pallas.codec.scan.Scanner
+    /// Length of the first message, once all of it is here.
+    end: Option<u64> = .None
+    /// Size limit of the message an agent waits for, or `.None` while none does.
+    awaiting: Option<u64> = .None
+}
+
+/// Splits a byte stream into segments and hands their payloads to the subscribed protocols.
+pub struct Demuxer {
+    priv rx: std.bytes.Bytes
+    priv ingress: Vec<Ingress>
+    priv stray: Option<u16>
+}
+
+pub fn Demuxer.new() -> Demuxer { Demuxer { rx: std.bytes.Bytes.new(), ingress: [], stray: .None } }
+
+/// Opens a queue for segments that carry `protocol`, direction bit included, and returns its index.
+/// A second subscription to the same protocol never receives anything.
+pub fn Demuxer.subscribe(mut d: Demuxer, protocol: u16, max_queue: u64) -> u64 {
+    d.ingress.push(Ingress { protocol, max_queue, buf: std.bytes.Bytes.new(), scanner: pallas.codec.scan.Scanner.new() })
+    d.ingress.len() - 1
+}
+
+/// True while the bytes received end inside a segment.
+pub fn Demuxer.is_mid_segment(d: Demuxer) -> bool { !d.rx.is_empty() }
+
+/// Bytes held for all protocols and for the segment being received.
+pub fn Demuxer.buffered(d: Demuxer) -> u64 {
+    let total = d.rx.len()
+    for c in d.ingress { total += c.buf.len() - c.at }
+    total
+}
+
+/// The protocol number our own segments carry on queue `index`.
+pub fn Demuxer.outbound(d: Demuxer, index: u64) -> u16 { d.ingress[index].protocol ^ RESPONDER }
+
+/// Takes in `bytes` as they came off the bearer, hands out every whole segment and keeps what
+/// follows them. Returns how many segments that completed.
+///
+/// It stops at a segment for a protocol nobody subscribed to, which may merely be early: a peer
+/// that reads our handshake answer can speak before we have set up the protocols agreed on. While
+/// [[Demuxer.stray]] names one, push nothing but `[]`, which tries again.
+pub fn Demuxer.push(mut d: Demuxer, bytes: [u8]) -> u64 fails { Error } {
+    d.rx.push_bytes(bytes)
+    let count: u64 = 0
+    let at: u64 = 0
+    d.stray = .None
+    while Header.from_bytes(d.rx.view_range(at, d.rx.len())) is .Some(h) {
+        if h.payload_len == 0 { fail .ShortSegment }
+        // Refused before its payload is awaited, so an unwanted segment is never buffered whole.
+        let .Some(index) = d.index_of(h.protocol) else {
+            d.stray = .Some(h.protocol)
+            break
+        }
+        let from = at + HEADER_LEN
+        if d.rx.len() - from < h.payload_len.to_u64() { break }
+        let to = from + h.payload_len.to_u64()
+        deliver(mut d.ingress[index], d.rx.view_range(from, to))?
+        at = to
+        count += 1
+    }
+    d.rx.consume(at)
+    count
+}
+
+/// The protocol of the next segment, as received, when nobody subscribed to it.
+pub fn Demuxer.stray(d: Demuxer) -> Option<u16> { d.stray }
+
+priv fn Demuxer.index_of(d: Demuxer, protocol: u16) -> Option<u64> {
+    for i in 0..d.ingress.len() {
+        if d.ingress[i].protocol == protocol { return .Some(i) }
+    }
+    .None
+}
+
+priv fn deliver(mut c: Ingress, payload: [u8]) fails { Error } {
+    if c.awaiting is .Some(limit) && c.end.is_none() {
+        c.buf.push_bytes(payload)
+        scan(mut c, limit)?
+        return
+    }
+    let queued = c.queued + HEADER_LEN + payload.len()
+    if queued > c.max_queue { fail .IngressOverrun(c.protocol) }
+    c.buf.push_bytes(payload)
+    c.queued = queued
+}
+
+/// Looks for the end of the first message, which may have at most `limit` bytes.
+priv fn scan(mut c: Ingress, limit: u64) fails { Error } {
+    let have = c.buf.len() - c.at
+    let found = c.end
+    // The scanner starts on the next item when asked again after it found an end.
+    if found.is_none() {
+        found = c.scanner.scan(c.buf.view_range(c.at, c.buf.len())) catch { e => fail .Decoding(std.text.show(e)) }
+    }
+    let seen = found ?? have
+    if seen > limit { fail .MessageTooLarge { limit, seen } }
+    c.end = found
+    // An agent empties the queue whenever what it took before does not complete its message.
+    if (found ?? std.u64.MAX) > c.drained {
+        c.drained = have
+        c.queued = 0
+    }
+}
+
+/// An agent now waits on queue `index` for a message of at most `limit` bytes; `.None` when it
+/// has agency itself, or is done.
+pub fn Demuxer.expect(mut d: Demuxer, index: u64, limit: Option<u64>) fails { Error } {
+    d.ingress[index].awaiting = limit
+    if limit is .Some(n) { scan(mut d.ingress[index], n)? }
+}
+
+/// Whether queue `index` starts with a whole message an agent waits for.
+pub fn Demuxer.has_message(d: Demuxer, index: u64) -> bool { d.ingress[index].end.is_some() }
+
+/// Takes the message at the front of queue `index`, or `.None` until all of it is here.
+pub fn Demuxer.take<M: pallas.codec.Cbor>(mut d: Demuxer, index: u64) -> Option<M> fails { Error } {
+    let .Some(end) = d.ingress[index].end else { return .None }
+    let from = d.ingress[index].at
+    let msg = decode_whole<M>(d.ingress[index].buf.view_range(from, from + end))?
+    release(mut d.ingress[index], end)
+    .Some(move msg)
+}
+
+/// Decodes a message that must fill `item`.
+priv fn decode_whole<M: pallas.codec.Cbor>(item: [u8]) -> M fails { Error } {
+    try {
+        let d = pallas.codec.Decoder.new(item)?
+        let msg = M.decode(mut d, item)?
+        if d.at() != item.len() { fail d.error("message ends inside its CBOR item") }
+        move msg
+    } catch {
+        e => fail .Decoding("${e.msg} at ${e.at}")
+    }
+}
+
+/// Drops the first `n` bytes. The tail moves only once it is the smaller half, so taking many small
+/// messages from one large buffer stays linear.
+priv fn release(mut c: Ingress, n: u64) {
+    c.at += n
+    c.drained = c.drained - std.num.min(n, c.drained)
+    if c.at * 2 >= c.buf.len() {
+        c.buf.consume(c.at)
+        c.at = 0
+    }
+    c.end = .None
+    c.awaiting = .None
+    c.scanner = pallas.codec.scan.Scanner.new()
+}

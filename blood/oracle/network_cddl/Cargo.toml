@@ -1,0 +1,12 @@
+# See ../network/run.sh. Set CARGO_TARGET_DIR to a folder outside the repository.
+[package]
+name = "network-cddl"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hex = "0.4"
+cddl = "=0.10.7"
+
+[workspace]

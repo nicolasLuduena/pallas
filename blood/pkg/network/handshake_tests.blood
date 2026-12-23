@@ -1,0 +1,335 @@
+namespace pallas.network.handshake
+
+priv const MAINNET: u64 = pallas.network.MAINNET_MAGIC
+
+priv fn peer(magic: u64, initiator_only: bool, peer_sharing: Option<u8>, query: Option<bool>) -> pallas.network.handshake.n2n.VersionData {
+    pallas.network.handshake.n2n.VersionData.new(magic, initiator_only, peer_sharing, query)
+}
+
+priv fn local(magic: u64, query: Option<bool>) -> pallas.network.handshake.n2c.VersionData {
+    pallas.network.handshake.n2c.VersionData.new(magic, query)
+}
+
+/// The refusal both sides see, or `.None` when they agree.
+priv fn agree<D: VersionData>(ours: D, theirs: D) -> Option<D> {
+    match D.negotiate(ours, theirs) {
+        .Ok(x) => .Some(move x)
+        .Err(_) => .None
+    }
+}
+
+test "blueprint handshake messages round-trip" {
+    // cardano-blueprint src/network/node-to-node/handshake/test-data, test-0 to test-4.
+    for hex in ["8200a0", "820283020d617b", "8200a10e8400f401f4", "8200a20d8401f501f40e8402f501f4", "83010e8401f401f4"] {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        let m = pallas.codec.decode_full<Message>(bytes)?
+        assert pallas.codec.to_vec(m) == bytes
+    }
+    let refusal = pallas.codec.decode_full<Message>(std.enc.hex_decode_vec("820283020d617b")?)?
+    assert refusal == .Refuse(.Refused { version: 13, message: "{" })
+}
+
+test "accepts a duplex peer sharing node as initiator only" {
+    let node = peer(MAINNET, false, .Some(1), .Some(false))
+    let ours = peer(MAINNET, true, .Some(0), .Some(false))
+    assert agree(ours, node) == .Some(peer(MAINNET, true, .Some(0), .Some(false)))
+}
+
+test "keeps duplex and peer sharing when both sides offer them" {
+    let node = peer(MAINNET, false, .Some(1), .Some(false))
+    assert agree(node, node) == .Some(node.clone())
+}
+
+test "initiator only if either side asks" {
+    let ours = peer(MAINNET, false, .Some(0), .Some(false))
+    let theirs = peer(MAINNET, true, .Some(0), .Some(false))
+    assert agree(ours, theirs) == .Some(theirs.clone())
+    assert agree(theirs, ours) == .Some(theirs.clone())
+}
+
+test "query if either side asks" {
+    let ours = peer(MAINNET, true, .Some(0), .Some(false))
+    let theirs = peer(MAINNET, true, .Some(0), .Some(true))
+    assert agree(ours, theirs) == .Some(theirs.clone())
+    assert agree(theirs, ours) == .Some(theirs.clone())
+    assert agree(local(2, .Some(false)), local(2, .Some(true))) == .Some(local(2, .Some(true)))
+    assert agree(local(2, .Some(true)), local(2, .Some(false))) == .Some(local(2, .Some(true)))
+}
+
+test "Peras only if both sides support it" {
+    for a in [false, true] {
+        for b in [false, true] {
+            let ours = pallas.network.handshake.n2n.VersionData { peras_support: .Some(a), ..peer(1, false, .Some(0), .Some(false)) }
+            let theirs = pallas.network.handshake.n2n.VersionData { peras_support: .Some(b), ..peer(1, false, .Some(0), .Some(false)) }
+            let agreed = agree(ours, theirs)
+            assert agreed is .Some(x) && x.peras_support == .Some(a && b)
+        }
+    }
+}
+
+test "versions without flags stay without them" {
+    let ours = peer(MAINNET, true, .None, .None)
+    assert agree(ours, peer(MAINNET, false, .None, .None)) == .Some(ours.clone())
+    assert agree(local(2, .None), local(2, .None)) == .Some(local(2, .None))
+}
+
+test "refuses parameters of another shape" {
+    let modern = peer(MAINNET, true, .Some(0), .Some(false))
+    let legacy = peer(MAINNET, false, .None, .None)
+    let partial = peer(MAINNET, false, .Some(1), .None)
+    assert agree(modern, legacy) == .None
+    assert agree(legacy, modern) == .None
+    assert agree(modern, partial) == .None
+    assert agree(partial, partial) == .None
+    assert agree(local(2, .Some(false)), local(2, .None)) == .None
+    assert agree(local(2, .None), local(2, .Some(false))) == .None
+}
+
+test "refuses a different network magic" {
+    assert agree(peer(MAINNET, true, .Some(0), .Some(false)), peer(1, false, .Some(1), .Some(false))) == .None
+    assert agree(local(2, .Some(false)), local(1, .Some(false))) == .None
+}
+
+priv fn reads<D: VersionData>(version: u64, hex: str) -> Option<D> fails { pallas.codec.Error } {
+    let bytes = std.enc.hex_decode_vec(hex) catch { _ => fail pallas.codec.Error { at: 0, msg: "bad hex in a test" } }
+    D.read(version, bytes)?
+}
+
+test "node-to-node parameters have the shape of their version" {
+    let plain = "821a2d964a09f5"
+    let flagged = "841a2d964a09f500f4"
+    let peras = "851a2d964a09f500f4f5"
+    for version in 0..20u64 {
+        for shape in [plain.clone(), flagged.clone(), peras.clone()] {
+            let r = try reads<pallas.network.handshake.n2n.VersionData>(version, shape)
+            let wanted: view str = if version >= 17 { peras } else if version >= 11 { flagged } else { plain }
+            if version < 7 || version > 17 {
+                assert r is .Ok(.None)
+            } else if shape == wanted {
+                assert r is .Ok(.Some(x)) && x.network_magic == MAINNET && x.initiator_only_diffusion_mode
+            } else {
+                assert r.is_err()
+            }
+        }
+    }
+}
+
+test "node-to-node parameters stay within their ranges" {
+    // Peer sharing goes up to 2 in versions 11 and 12, and up to 1 from 13 on.
+    assert (try reads<pallas.network.handshake.n2n.VersionData>(12, "8401f502f4")).is_ok()
+    assert (try reads<pallas.network.handshake.n2n.VersionData>(12, "8401f503f4")).is_err()
+    assert (try reads<pallas.network.handshake.n2n.VersionData>(13, "8401f501f4")).is_ok()
+    assert (try reads<pallas.network.handshake.n2n.VersionData>(13, "8401f502f4")).is_err()
+    assert (try reads<pallas.network.handshake.n2n.VersionData>(14, "841afffffffff500f4")).is_ok()
+    for bad in ["841b0000000100000000f500f4", "8420f500f4", "840100f500", "9f01f500f4ff", "8301f500", "8401f500f400", "8401f500", "8401f5f5f4", "01", ""] {
+        assert (try reads<pallas.network.handshake.n2n.VersionData>(14, bad)).is_err()
+    }
+}
+
+test "node-to-client parameters have the shape of their version" {
+    for version in [1u64, 32_770, 32_782] {
+        assert reads<pallas.network.handshake.n2c.VersionData>(version, "02")? == .Some(local(2, .None))
+        assert (try reads<pallas.network.handshake.n2c.VersionData>(version, "8202f4")).is_err()
+    }
+    for version in [32_783u64, 32_791, 32_792, 4_097] {
+        assert reads<pallas.network.handshake.n2c.VersionData>(version, "8202f5")? == .Some(local(2, .Some(true)))
+        assert (try reads<pallas.network.handshake.n2c.VersionData>(version, "02")).is_err()
+    }
+    for version in [0u64, 2, 14, 32_768, 32_769, 32_793, 65_535] {
+        assert reads<pallas.network.handshake.n2c.VersionData>(version, "8202f4")? == .None
+    }
+    for bad in ["821b0000000100000000f4", "8102", "8302f4f4", "9f02f4ff", "8202", "820200", "20"] {
+        assert (try reads<pallas.network.handshake.n2c.VersionData>(32_791, bad)).is_err()
+    }
+}
+
+priv fn numbers<D>(t: VersionTable<D>) -> Vec<u64> { [v.0 for v in t.values] }
+
+test "version tables propose what Pallas proposes" {
+    assert numbers(pallas.network.handshake.n2n.v7_and_above(1)) == [7, 8, 9, 10, 11, 12, 13, 14]
+    assert pallas.network.handshake.n2n.v4_and_above(1) == pallas.network.handshake.n2n.v7_and_above(1)
+    assert pallas.network.handshake.n2n.v6_and_above(1) == pallas.network.handshake.n2n.v7_and_above(1)
+    assert numbers(pallas.network.handshake.n2n.v7_to_v10(1)) == [7, 8, 9, 10]
+    assert numbers(pallas.network.handshake.n2n.v11_and_above(1)) == [11, 12, 13, 14]
+    for v in pallas.network.handshake.n2n.v7_and_above_with_query(9, true).values {
+        assert v.1 == if v.0 < 11 { peer(9, true, .None, .None) } else { peer(9, true, .Some(0), .Some(true)) }
+    }
+    for v in pallas.network.handshake.n2n.v11_and_above_with_query(9, true).values { assert v.1 == peer(9, true, .Some(0), .Some(true)) }
+    for v in pallas.network.handshake.n2n.v7_to_v10(9).values { assert v.1 == peer(9, true, .None, .None) }
+
+    let all = pallas.network.handshake.n2c.v1_and_above(9)
+    assert all.values.len() == 23
+    assert all.values[0].0 == 1 && all.values[1].0 == 32_770 && all.values[22].0 == 32_791
+    for v in all.values { assert v.1 == local(9, if v.0 >= 32_783 { .Some(false) } else { .None }) }
+    assert numbers(pallas.network.handshake.n2c.only_v10(1)) == [32_778]
+    assert numbers(pallas.network.handshake.n2c.v10_and_above(1)) == [32_778 + i for i in 0..14u64]
+    assert pallas.network.handshake.n2c.v15_with_query(9).values == [(32_783, local(9, .Some(true)))]
+    assert pallas.network.handshake.n2c.dmq(9).values == [(4_097, local(9, .Some(false)))]
+    assert pallas.network.handshake.n2c.dmq_with_query(9).values == [(4_097, local(9, .Some(true)))]
+    for v in pallas.network.handshake.n2c.v15_and_above_with_query(9).values { assert v.1 == local(9, .Some(true)) }
+}
+
+test "known versions must ascend, unknown ones don't matter" {
+    let cases: Vec<(str, bool)> = [
+        ("a20d000e00", true)
+        ("a20e000d00", false)
+        ("a20e000e00", false)
+        ("a31863000d000e00", true)
+        ("a30d0001000e00", true)
+        ("a30d006161000e00", true)
+    ]
+    for c in cases {
+        let t: VersionTable<pallas.codec.AnyCbor> = pallas.codec.decode_full(std.enc.hex_decode_vec(c.0)?)?
+        assert (try check_order<pallas.network.handshake.n2n.VersionData>(t)).is_ok() == c.1
+    }
+}
+
+/// Runs the server's side against a proposal, and returns what each side made of it.
+priv fn answer<D: VersionData + pallas.codec.Cbor + Eq + std.Clone>(ours: VersionTable<D>, theirs: VersionTable<D>, legacy: bool) -> (Outcome<D>, Confirmation<D>)
+    needs { pallas.network.Io } fails { pallas.network.multiplexer.Error, pallas.network.Error } {
+    let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+    defer cp.close()
+    defer sp.close()
+    let c: Client<D> = Client.new(mut cp)
+    let s: Server<D> = Server.new(mut sp)
+    c.send_propose(mut cp, theirs.clone())?
+    let outcome = if legacy { s.handshake(mut sp, ours)? } else { s.handshake_negotiated(mut sp, ours)? }
+    (move outcome, c.recv_while_confirm(mut cp)?)
+}
+
+priv fn one<D>(version: u64, move data: D) -> VersionTable<D> { VersionTable { values: [(version, move data)] } }
+
+test "the highest common version is negotiated" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        // What cardano-node proposes on mainnet: duplex diffusion, peer sharing on.
+        let node = peer(MAINNET, false, .Some(1), .Some(false))
+        let r = answer(pallas.network.handshake.n2n.v7_and_above(MAINNET), VersionTable { values: [(13, node.clone()), (14, node.clone())] }, false)?
+        let agreed = peer(MAINNET, true, .Some(0), .Some(false))
+        assert r.0 == .Accepted { version: 14, data: agreed.clone() }
+        // The client combines the answer with what it proposed itself.
+        assert r.1 == .Accepted { version: 14, data: agreed }
+
+        let old = answer(pallas.network.handshake.n2n.v7_and_above(MAINNET), one(10, peer(MAINNET, false, .None, .None)), false)?
+        assert old.0 == .Accepted { version: 10, data: peer(MAINNET, true, .None, .None) }
+        assert old.1 == .Accepted { version: 10, data: peer(MAINNET, true, .None, .None) }
+    }
+}
+
+test "the legacy method refuses differing version data, the negotiated one combines it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ours = pallas.network.handshake.n2n.v7_and_above(MAINNET)
+        let theirs = one(14, peer(MAINNET, true, .Some(1), .Some(false)))
+        let refusal = RefuseReason.Refused { version: 14, message: "Proposed extra params don't match" }
+        let legacy = answer(ours, theirs, true)?
+        assert legacy.0 == .Refused(refusal.clone())
+        assert legacy.1 == .Rejected(refusal)
+        let negotiated = answer(ours, theirs, false)?
+        assert negotiated.0 == .Accepted { version: 14, data: peer(MAINNET, true, .Some(0), .Some(false)) }
+        let same = answer(ours, one(14, peer(MAINNET, true, .Some(0), .Some(false))), true)?
+        assert same.0 == .Accepted { version: 14, data: peer(MAINNET, true, .Some(0), .Some(false)) }
+    }
+}
+
+test "a server refuses what it can't agree to, and says why" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ours = pallas.network.handshake.n2n.v7_and_above(MAINNET)
+        let other_network = answer(ours, VersionTable { values: [(13, peer(1, false, .Some(1), .Some(false))), (14, peer(1, false, .Some(1), .Some(false)))] }, false)?
+        assert other_network.0 is .Refused(.Refused { version, .. }) && version == 14
+        assert other_network.1 is .Rejected(.Refused { version, .. }) && version == 14
+
+        let bad_shape = answer(ours, one(14, peer(MAINNET, false, .None, .None)), false)?
+        assert bad_shape.0 is .Refused(.HandshakeDecodeError { version, .. }) && version == 14
+
+        let too_new = answer(ours, one(17, pallas.network.handshake.n2n.VersionData { peras_support: .Some(true), ..peer(MAINNET, false, .Some(1), .Some(false)) }), false)?
+        assert too_new.0 == .Refused(.VersionMismatch([7, 8, 9, 10, 11, 12, 13, 14]))
+        assert too_new.1 == .Rejected(.VersionMismatch([7, 8, 9, 10, 11, 12, 13, 14]))
+
+        let local_shape = answer(pallas.network.handshake.n2c.v10_and_above(MAINNET), one(32_784, local(MAINNET, .None)), false)?
+        assert local_shape.0 is .Refused(.HandshakeDecodeError { version, .. }) && version == 32_784
+    }
+}
+
+test "a query is answered with the server's own table" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let ours = pallas.network.handshake.n2n.v11_and_above(MAINNET)
+        let r = answer(ours, pallas.network.handshake.n2n.v7_and_above_with_query(MAINNET, true), false)?
+        assert r.0 == .Queried
+        assert r.1 == .QueryReply(ours.clone())
+        // A query for another network is refused like any other proposal.
+        let wrong = answer(ours, pallas.network.handshake.n2n.v7_and_above_with_query(1, true), false)?
+        assert wrong.0 is .Refused(_)
+    }
+}
+
+/// What a client that proposed versions 13 and 14 makes of `reply`.
+priv fn read_reply(reply: [u8]) -> Result<Confirmation<pallas.network.handshake.n2n.VersionData>, pallas.network.Error>
+    needs { pallas.network.Io } fails { pallas.network.multiplexer.Error } {
+    let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+    defer cp.close()
+    defer sp.close()
+    let c: Client<pallas.network.handshake.n2n.VersionData> = Client.new(mut cp)
+    let s: Server<pallas.network.handshake.n2n.VersionData> = Server.new(mut sp)
+    sp.send(s.session.channel(), reply)?
+    let mine = peer(MAINNET, false, .Some(1), .Some(false))
+    try c.handshake(mut cp, VersionTable { values: [(13, mine.clone()), (14, mine.clone())] })
+}
+
+test "a client holds the server to its proposal" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        assert read_reply(accepting(13, peer(MAINNET, true, .Some(0), .Some(false))))? == .Ok(.Accepted { version: 13, data: peer(MAINNET, true, .Some(0), .Some(false)) })
+        assert read_reply(accepting(12, peer(MAINNET, true, .Some(0), .Some(false))))? == .Err(.InvalidInbound)
+        assert read_reply(accepting(14, peer(1, true, .Some(0), .Some(false))))? is .Ok(.Rejected(.Refused { .. }))
+        assert read_reply(accepting(14, peer(MAINNET, true, .None, .None)))? is .Ok(.Rejected(.HandshakeDecodeError { .. }))
+    }
+}
+
+priv fn accepting(version: u64, data: pallas.network.handshake.n2n.VersionData) -> Vec<u8> {
+    pallas.codec.to_vec(Message.Accept { version, data: pallas.codec.AnyCbor.of(data) })
+}
+
+/// Versions 14 to 17 on mainnet, with the extra field of version 17's data.
+priv fn table_with_extra_field() -> str {
+    "a40e841a2d964a09f401f40f841a2d964a09f401f410841a2d964a09f401f411851a2d964a09f401f4f4"
+}
+
+test "handshake accepts version data with extra fields" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let r = read_reply(std.enc.hex_decode_vec("8203${table_with_extra_field()}")?)?
+        let .Ok(.QueryReply(table)) = r else { return assert false }
+        assert numbers(table) == [14, 15, 16, 17]
+
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c: Client<pallas.network.handshake.n2n.VersionData> = Client.new(mut cp)
+        let s: Server<pallas.network.handshake.n2n.VersionData> = Server.new(mut sp)
+        cp.send(c.session.channel(), std.enc.hex_decode_vec("8200${table_with_extra_field()}")?)?
+        assert numbers(s.receive_proposed_versions(mut sp)?) == [14, 15, 16, 17]
+    }
+}
+
+test "two nodes that dial each other at once settle on the same version" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        // Each sees the other's proposal in place of an answer.
+        let theirs: VersionTable<pallas.network.handshake.n2n.VersionData> = VersionTable { values: [(12, peer(MAINNET, false, .Some(1), .Some(false))), (13, peer(MAINNET, false, .Some(1), .Some(false)))] }
+        let r = read_reply(pallas.codec.to_vec(Message.Propose(theirs.to_wire())))?
+        assert r == .Ok(.Accepted { version: 13, data: peer(MAINNET, false, .Some(1), .Some(false)) })
+        // Unordered versions are a violation here too.
+        assert read_reply(b"\x82\x00\xa2\x0e\x00\x0d\x00")? is .Err(.InvalidCbor(_))
+    }
+}
+
+test "a silent peer has ten seconds for the handshake" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let start = std.sys.Clock.now()
+        let s: Server<pallas.network.handshake.n2n.VersionData> = Server.new(mut sp)
+        assert (try s.receive_proposed_versions(mut sp)) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 10 * pallas.network.SECOND
+        let c: Client<pallas.network.handshake.n2n.VersionData> = Client.new(mut cp)
+        assert (try c.handshake(mut cp, pallas.network.handshake.n2n.v7_and_above(1))) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 20 * pallas.network.SECOND
+    }
+}

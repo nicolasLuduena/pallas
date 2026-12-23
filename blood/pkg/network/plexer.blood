@@ -1,0 +1,428 @@
+/// The multiplexer over a socket.
+///
+/// Pallas spawns a muxer and a demuxer task per connection and connects them to the agents with
+/// queues. Here one task owns the whole connection and every agent on it: a call that sends or
+/// receives moves bytes both ways until it is satisfied, and feeds the other protocols' queues
+/// meanwhile. Run each connection in its own `fork` to serve many peers.
+namespace pallas.network.multiplexer
+
+/// How long a segment, once begun, may take to arrive or to be taken (`sduTimeout`).
+pub const SEGMENT_TIME_LIMIT: u64 = 30 * pallas.network.SECOND
+
+priv const READ_CHUNK: u64 = 65_536
+priv const BEARER_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// A connected stream socket: TCP for node-to-node, Unix-domain for node-to-client.
+pub linear struct Bearer {
+    priv fd: std.os.Fd
+}
+
+/// Wraps a connected stream socket, which switches to non-blocking.
+pub fn Bearer.from_fd(move fd: std.os.Fd) -> Bearer needs { std.sys.Net } fails { Error } {
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .BearerIo(e)
+    }
+    Bearer { fd }
+}
+
+/// Connects to `addr`, waiting at most `timeout_ns` when given.
+pub fn Bearer.connect_tcp(addr: std.sys.SocketAddr, timeout_ns: Option<u64>) -> Bearer needs { std.sys.Net } fails { Error } {
+    let timeout: Option<std.os.Timespec> = match timeout_ns {
+        .Some(ns) => .Some(std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() })
+        .None => .None
+    }
+    let fd = std.sys.Net.connect(addr, timeout) catch { e => fail .BearerIo(e) }
+    Bearer.from_fd(move fd)?
+}
+
+/// Resolves `host` and connects to the first of its addresses that accepts.
+pub fn Bearer.connect_host(host: str, port: u16, timeout_ns: Option<u64>) -> Bearer
+    needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let names = std.sys.Dns.resolve(host) catch { e => fail .BearerIo(std.sys.io(.NotFound, std.text.show(e))) }
+    let addrs = std.sys.SocketAddr.from_dns(names, port) catch { _ => fail .BearerIo(std.sys.io(.Invalid, host)) }
+    let last = Error.BearerIo(std.sys.io(.NotFound, host))
+    for addr in addrs {
+        let r = try Bearer.connect_tcp(addr, timeout_ns)
+        match move r {
+            .Ok(b) => return move b
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
+
+/// Takes the next connection on `listener`, waiting for one.
+pub fn Bearer.accept_tcp(listener: std.os.Fd) -> Bearer needs { std.sys.Net } fails { Error } {
+    let fd = std.sys.Net.accept(listener) catch { e => fail .BearerIo(e) }
+    Bearer.from_fd(move fd)?
+}
+
+/// Connects to the Unix-domain socket at `path`.
+pub fn Bearer.connect_unix(path: str) -> Bearer needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    let fd = std.sys.Unix.connect(path) catch { e => fail .BearerIo(e) }
+    Bearer.from_fd(move fd)?
+}
+
+/// Takes the next connection on the Unix-domain `listener`, waiting for one.
+pub fn Bearer.accept_unix(listener: std.os.Fd) -> Bearer needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    let fd = std.sys.Unix.accept(listener) catch { e => fail .BearerIo(e) }
+    Bearer.from_fd(move fd)?
+}
+
+pub fn Bearer.close(move b: Bearer) needs { std.sys.Net } {
+    let Bearer { fd } = move b
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// An agent's end of one protocol on a [[Plexer]].
+@derive(Copy, Eq, Show)
+pub struct AgentChannel {
+    priv index: u64
+    /// Protocol number as our segments carry it.
+    priv outbound: u16
+}
+
+priv struct Beat {
+    channel: AgentChannel
+    heart: pallas.network.keepalive.Heartbeat
+}
+
+pub linear struct Plexer {
+    priv fd: std.os.Fd
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv inbox: std.bytes.Bytes
+    priv demux: Demuxer
+    /// Segments not yet taken by the socket: those of `out` from `out_at` on.
+    priv out: std.bytes.Bytes
+    priv out_at: u64
+    priv write_by: Option<u64>
+    /// When the segment being received must be complete.
+    priv segment_by: Option<u64>
+    priv segment_limit: u64
+    /// When each protocol's awaited message is due.
+    priv due: Vec<Option<u64>>
+    priv beats: Vec<Beat>
+    priv started: u64
+    priv watching_writes: bool
+    priv ignoring_reads: bool
+    priv ended: bool
+    priv first_served: u64
+}
+
+/// Starts multiplexing over `b`. Closes it on failure.
+pub fn Plexer.new(move b: Bearer) -> Plexer needs { pallas.network.Io } fails { Error } {
+    let Bearer { fd } = move b
+    let opened = try {
+        let poll = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), BEARER_TOKEN, std.sys.Interest.of(.Readable))?
+        move poll
+    }
+    match move opened {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .BearerIo(e)
+        }
+        .Ok(poll) => Plexer {
+            fd
+            poll
+            events: []
+            inbox: std.bytes.Bytes.new()
+            demux: Demuxer.new()
+            out: std.bytes.Bytes.new()
+            out_at: 0
+            write_by: .None
+            segment_by: .None
+            segment_limit: SEGMENT_TIME_LIMIT
+            due: []
+            beats: []
+            started: std.sys.Clock.now()
+            watching_writes: false
+            ignoring_reads: false
+            ended: false
+            first_served: 0
+        }
+    }
+}
+
+/// Ends our side, so the peer reads all we sent before the end of the stream, and closes.
+pub fn Plexer.close(move p: Plexer) needs { pallas.network.Io } {
+    let Plexer { fd, poll, .. } = move p
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = try std.sys.Poll.close(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Opens the client side of `protocol`. `max_queue` bounds the bytes that may wait unread.
+pub fn Plexer.subscribe_client(mut p: Plexer, protocol: u16, max_queue: u64) -> AgentChannel {
+    p.subscribe(protocol | RESPONDER, protocol, max_queue)
+}
+
+/// Opens the server side of `protocol`. `max_queue` bounds the bytes that may wait unread.
+pub fn Plexer.subscribe_server(mut p: Plexer, protocol: u16, max_queue: u64) -> AgentChannel {
+    p.subscribe(protocol, protocol | RESPONDER, max_queue)
+}
+
+priv fn Plexer.subscribe(mut p: Plexer, inbound: u16, outbound: u16, max_queue: u64) -> AgentChannel {
+    p.due.push(.None)
+    AgentChannel { index: p.demux.subscribe(inbound, max_queue), outbound }
+}
+
+/// Runs a keep-alive client beside the other protocols, sending every `interval_ns`. It only makes
+/// progress while some other call sends, receives or waits.
+pub fn Plexer.start_keepalive(mut p: Plexer, interval_ns: u64, cookie: u16) needs { pallas.network.Io } {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2N_KEEP_ALIVE, pallas.network.keepalive.INGRESS_LIMIT)
+    let heart = pallas.network.keepalive.Heartbeat.client(interval_ns, cookie, std.sys.Clock.now())
+    p.beats.push(Beat { channel, heart })
+}
+
+/// Answers keep-alive requests beside the other protocols, under the same terms.
+pub fn Plexer.answer_keepalive(mut p: Plexer) fails { Error } {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2N_KEEP_ALIVE, pallas.network.keepalive.INGRESS_LIMIT)
+    p.beats.push(Beat { channel, heart: pallas.network.keepalive.Heartbeat.server() })
+    p.demux.expect(channel.index, .Some(pallas.network.keepalive.MESSAGE_SIZE_LIMIT))?
+}
+
+/// Limits how long one segment may take in either direction, from the next segment on.
+pub fn Plexer.set_segment_time_limit(mut p: Plexer, ns: u64) { p.segment_limit = ns }
+
+/// Bytes received and not yet read by any agent.
+pub fn Plexer.buffered(p: Plexer) -> u64 { p.demux.buffered() }
+
+/// Says what agent `c` waits for: a message of at most `size` bytes within `time` ns. Without a
+/// `size`, that it waits for nothing.
+pub fn Plexer.expect(mut p: Plexer, c: AgentChannel, size: Option<u64>, time: Option<u64>)
+    needs { pallas.network.Io } fails { Error } {
+    p.due[c.index] = match time {
+        .Some(ns) => .Some(std.u64.saturating_add(std.sys.Clock.now(), ns))
+        .None => .None
+    }
+    p.demux.expect(c.index, size)?
+}
+
+/// Sends `payload` and returns once the socket has all of it.
+pub fn Plexer.send(mut p: Plexer, c: AgentChannel, payload: [u8]) needs { pallas.network.Io } fails { Error } {
+    p.queue(c, payload, std.sys.Clock.now())
+    while p.is_sending() {
+        let _ = p.pump(.None)?
+    }
+}
+
+/// Receives the message agent `c` waits for, as [[Plexer.expect]] announced it.
+pub fn Plexer.recv<M: pallas.codec.Cbor>(mut p: Plexer, c: AgentChannel) -> M needs { pallas.network.Io } fails { Error } {
+    while true {
+        if p.demux.take<M>(c.index)? is .Some(m) { return m }
+        wait_for_peer(mut p, c.index)?
+    }
+    fail .EmptyBearer
+}
+
+/// Waits until some agent's message is here, and returns its channel. `.None` once `timeout_ns` have
+/// passed. Channels take turns, so a busy one can't starve the others.
+pub fn Plexer.ready(mut p: Plexer, timeout_ns: Option<u64>) -> Option<AgentChannel> needs { pallas.network.Io } fails { Error } {
+    let until: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(std.u64.saturating_add(std.sys.Clock.now(), ns))
+        .None => .None
+    }
+    let seen_late = false
+    while true {
+        for k in 0..p.due.len() {
+            let i = (p.first_served + k) % p.due.len()
+            if p.demux.has_message(i) && !p.is_beat(i) {
+                p.first_served = i + 1
+                return .Some(AgentChannel { index: i, outbound: p.demux.outbound(i) })
+            }
+        }
+        if p.demux.stray().is_some() {
+            refuse_stray(mut p)?
+            continue
+        }
+        if p.ended { fail .EmptyBearer }
+        let due: Option<u64> = .None
+        for d in p.due { due = earlier(due, d) }
+        let now = std.sys.Clock.now()
+        if seen_late {
+            if due is .Some(t) && now >= t { fail .Timeout }
+            return .None
+        }
+        let stop = earlier(due, until)
+        // Whatever arrived before the deadline still counts, so read once more after it.
+        seen_late = stop is .Some(t) && now >= t
+        let _ = p.pump(stop)?
+    }
+    .None
+}
+
+priv fn Plexer.is_beat(p: Plexer, index: u64) -> bool {
+    for b in p.beats {
+        if b.channel.index == index { return true }
+    }
+    false
+}
+
+/// One round of waiting for a message on `index`; fails once it is overdue.
+priv fn wait_for_peer(mut p: Plexer, index: u64) needs { pallas.network.Io } fails { Error } {
+    if p.demux.stray().is_some() {
+        refuse_stray(mut p)?
+        return
+    }
+    if p.ended { fail .EmptyBearer }
+    let by = p.due[index]
+    let is_late = by is .Some(t) && std.sys.Clock.now() >= t
+    let _ = p.pump(by)?
+    // Whatever arrived before the deadline still counts, so it is checked after one more read.
+    if is_late && !p.demux.has_message(index) { fail .Timeout }
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, _) => b
+    }
+}
+
+priv fn Plexer.is_sending(p: Plexer) -> bool { p.out_at < p.out.len() }
+
+priv fn Plexer.queue(mut p: Plexer, c: AgentChannel, payload: [u8], now: u64) {
+    let clock = ((now - std.num.min(now, p.started)) / 1000).to_u32()
+    let segments = push_segments(mut p.out, c.outbound, clock, payload)
+    let limit = std.u64.saturating_mul(p.segment_limit, segments)
+    p.write_by = .Some(std.u64.saturating_add(now, limit))
+}
+
+/// Moves whatever bytes can move, in both directions. When none can, waits until some can or
+/// `until`. Returns whether any did.
+priv fn Plexer.pump(mut p: Plexer, until: Option<u64>) -> bool needs { pallas.network.Io } fails { Error } {
+    let wrote = p.write_some()?
+    let read = p.read_some()?
+    let now = std.sys.Clock.now()
+    if p.is_sending() && (p.write_by is .Some(t) && now >= t) { fail .SegmentTimeout }
+    if p.segment_by is .Some(t) && now >= t { fail .SegmentTimeout }
+    p.beat(now)?
+    // Replies go out at once: the caller may be satisfied and not come back for a while.
+    if !wrote { wrote = p.write_some()? }
+    if wrote || read { return true }
+    if p.ended && !p.is_sending() { return false }
+
+    let wake = earlier(until, p.segment_by)
+    if p.is_sending() {
+        wake = earlier(wake, p.write_by)
+    } else {
+        for b in p.beats { wake = earlier(wake, b.heart.due()) }
+    }
+    let timeout: Option<u64> = match wake {
+        .Some(t) => .Some(t - std.num.min(t, now))
+        .None => .None
+    }
+    if !(timeout is .Some(0)) { p.wait(timeout)? }
+    false
+}
+
+priv fn Plexer.write_some(mut p: Plexer) -> bool needs { pallas.network.Io } fails { Error } {
+    if !p.is_sending() { return false }
+    let sent = std.sys.Net.send_from(p.fd, p.out, p.out_at) catch {
+        e => {
+            if is_not_ready(e) { return false }
+            fail .BearerIo(e)
+        }
+    }
+    p.out_at += sent
+    if !p.is_sending() {
+        p.out.clear()
+        p.out_at = 0
+        p.write_by = .None
+    }
+    sent > 0
+}
+
+priv fn Plexer.read_some(mut p: Plexer) -> bool needs { pallas.network.Io } fails { Error } {
+    if p.demux.stray().is_some() {
+        // Perhaps the protocol has been subscribed to since. Until then nothing more is read.
+        if digest(mut p.demux, mut p.segment_by, p.segment_limit, [])? > 0 { return true }
+        if p.demux.stray().is_some() { return false }
+    }
+    if p.ended { return false }
+    p.inbox.clear()
+    let got = std.sys.Net.recv_upto(p.fd, mut p.inbox, READ_CHUNK) catch {
+        e => {
+            if is_not_ready(e) { return false }
+            fail .BearerIo(e)
+        }
+    }
+    if got == 0 {
+        p.ended = true
+        return false
+    }
+    let _ = digest(mut p.demux, mut p.segment_by, p.segment_limit, p.inbox)?
+    true
+}
+
+/// Hands `bytes` to the queues, and starts or ends the time limit of the segment they end in.
+priv fn digest(mut demux: Demuxer, mut by: Option<u64>, limit: u64, bytes: [u8]) -> u64 needs { std.sys.Clock } fails { Error } {
+    let completed = demux.push(bytes)?
+    if !demux.is_mid_segment() || demux.stray().is_some() {
+        by = .None
+    } else if completed > 0 || by.is_none() {
+        by = .Some(std.u64.saturating_add(std.sys.Clock.now(), limit))
+    }
+    completed
+}
+
+/// Fails if the next segment is for a protocol still not subscribed to, now that somebody waits
+/// for what comes after it.
+priv fn refuse_stray(mut p: Plexer) needs { pallas.network.Io } fails { Error } {
+    if p.demux.stray().is_none() { return }
+    let _ = digest(mut p.demux, mut p.segment_by, p.segment_limit, [])?
+    if p.demux.stray() is .Some(protocol) { fail .UnknownProtocol(protocol) }
+}
+
+priv fn is_not_ready(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.is_interrupted() }
+
+/// Lets the keep-alive agents act. They hold back while segments wait for the socket, so a peer
+/// that asks without reading cannot make replies pile up.
+priv fn Plexer.beat(mut p: Plexer, now: u64) needs { pallas.network.Io } fails { Error } {
+    for i in 0..p.beats.len() {
+        if p.is_sending() { return }
+        let c = p.beats[i].channel
+        let was_waiting = p.beats[i].heart.is_waiting()
+        let reply: Option<pallas.network.keepalive.Message> = .None
+        if p.demux.take<pallas.network.keepalive.Message>(c.index)? is .Some(m) {
+            reply = p.beats[i].heart.receive(m, now) catch { e => fail .KeepAlive(std.text.show(e)) }
+            was_waiting = false
+        } else {
+            reply = p.beats[i].heart.tick(now) catch { e => fail .KeepAlive(std.text.show(e)) }
+        }
+        if reply is .Some(m) { p.queue(c, pallas.codec.to_vec(m), now) }
+        if p.beats[i].heart.is_waiting() && !was_waiting {
+            p.demux.expect(c.index, .Some(pallas.network.keepalive.MESSAGE_SIZE_LIMIT))?
+        }
+    }
+}
+
+priv fn Plexer.wait(mut p: Plexer, timeout_ns: Option<u64>) needs { pallas.network.Io } fails { Error } {
+    let want_writes = p.is_sending()
+    // Nothing more is read while a segment waits for its protocol.
+    let writes_only = p.ended || p.demux.stray().is_some()
+    if want_writes != p.watching_writes || writes_only != p.ignoring_reads {
+        let interest = if writes_only { std.sys.Interest.of(.Writable) }
+            else if want_writes { std.sys.Interest.of(.Readable).with(.Writable) }
+            else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify_fd(mut p.poll, p.fd.borrow(), BEARER_TOKEN, interest) catch { e => fail .BearerIo(e) }
+        p.watching_writes = want_writes
+        p.ignoring_reads = writes_only
+    }
+    let n = std.sys.Poll.wait(mut p.poll, mut p.events, timeout_ns) catch {
+        e => {
+            if e.is_interrupted() { return }
+            fail .BearerIo(e)
+        }
+    }
+    // A wait without a timeout only comes back empty when it was ended for us.
+    if n == 0 && (timeout_ns.is_none() || std.tasks.scope_cancelled()) { fail .Cancelled }
+}

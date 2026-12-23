@@ -1,0 +1,101 @@
+/// Codec and buffer tests of Rust Pallas that fit nowhere else, with its vectors.
+namespace pallas.network
+
+priv const NEXT_TX: str = "82068205d81859013184a5008282582003e4aea27ebacf5f50b10ac60cc84deba96569ce8a47fdf9199998d1fd16ec0601825820eebf8249544b7eefa7839510dfd58a7ed420f2254bd3bf632baea8cd0928b00102018182583901b98f57f569aba4cffc4d9c791f099374e9403ed5e2cb614eab25b78278b1312c2c271d260db425b8b9847ab142b395b4598d3c0b383aa696821a00924172a1581c09f2d4e4a5c3662f4c1e6a7d9600e9605279dbdcedb22d4507cb6e75a1435350461a0422bb35021a00029f3d031a063ec6470800a100818258208293ac2260e28a07657f77087d1d7ff5e3ced29ff4385abf60a9546e2bcbc04a5840d69ce3a8f9713513a9baf473c1be08fd17d1a85df2881dc107fb1f68ce02c8e7adcf1c91bce7fb58868908f7ac47310a8e97d95780beadcfd8493bebbb914d0df5f6"
+
+/// A message with 13 bytes of body and a real KES signature. Its id is `010203`.
+priv const DMQ_MSG: str = "8543010203834d64756d6d79206d657373616765001a68e3f4e35901c01b8a57a008a8c6d86e26c71dd519794186daff1139e4ac3cba809d28bc387ae83be1be0d722ac578cb47f881b6ab0a024fc3b2c31f76ef9c382603f0c5da410643c551c18b517a34ead170ac1e9980d39470be547e06fd7b9cfd244c175e8bd71d0c9bac03b3063ec451b03ab06506746ea3096c04c7839056d749aa42b51b6d0032950ef774177c629da44f2ffe9c27bcc899427d0d578073c5dfb539926517371dff9579f204aa3f9fc67624a00ac9a54a8af3812c126ac24586941a6c5eabe3babb5b916f50c316e31d45619813c23104f0a6283f850dca7ad40a0ac1c7f278e03b67852a1ffd1b3f1264a8711dbb7924e2eb137e4166433d32c92190ba57531b09334728af5d4af2c0626fce594455b6adeeb9552a7c5aaff141bf0be1d51e6f8cab09bef68194786079831ca25db58701e6f9a21f00656c7c44b91450c4a7d8113d9c03925a60f7fac732d4340fc6affc533e598ff7b8da66299f746af062982db08574fd67c6938846953e074d8cfe6037b5b45e8ba2502fb0aff68f5ee068fff082b1f2720caffe174fc28120c445c962910be06bd58b4a1cd67c3f5450cecf92af362eb057b085c1057d2b2ad963747ed2fa1df46aec935c8b23b055845820322da02a504eb814d24d8c983f31a5a8058365986ef2909db0d2050aa65bc4a800005840cf8790a8ee29b3d8f54aa4e7049eea8d0513a60b4e22d2d3b7487f53b99c6b37a0be49fbcc2fc556aee70d310753adb11b35d14218cbe298035b4238f4ce4f0058204d4b18062f8502598de045ca7b69f067f59f93b16e3af8733a988adc2341f5c8"
+
+test "next tx response" {
+    let bytes = std.enc.hex_decode_vec(NEXT_TX)?
+    let m: pallas.network.txmonitor.Message = pallas.codec.decode_full(bytes)?
+    assert m is .ResponseNextTx(.Some(tx)) && tx.era == 5 && tx.cbor.len() == 305
+    assert pallas.codec.to_vec(m) == bytes
+}
+
+test "empty next tx response" {
+    let m: pallas.network.txmonitor.Message = pallas.codec.decode_full(b"\x81\x06")?
+    assert m == .ResponseNextTx(.None)
+}
+
+test "blueprint local state examples round-trip" {
+    // `getSystemStart/query.cbor` and `result.cbor`.
+    for hex in ["82038101", "820483c2581e65fea62360470c59141d0ba6cc897f99e050184606937264a1f8c5026abc3b3a5d754770442481c3581e50670ee65e805e3cc5aadf6619e791db8b1c2237dd918ba3b6818e7c258a"] {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        let m: pallas.network.localstate.Message = pallas.codec.decode_full(bytes)?
+        assert m is .Query(_) || m is .Result(_)
+        assert pallas.codec.to_vec(m) == bytes
+    }
+}
+
+test "dmq msg encode decode real bytes" {
+    let bytes = std.enc.hex_decode_vec(DMQ_MSG)?
+    // CIP-137 has ids of 32 bytes, so this is refused for its id, and only for that.
+    assert (try pallas.codec.decode_full<pallas.network.localmsgsubmission.DmqMsg>(bytes)) is .Err(e) && e.at == 1
+    let id = Vec.filled(32, 1u8)
+    let fixed: Vec<u8> = [0x85, 0x58, 32]
+    fixed.append_copy(id)
+    fixed.append_copy(bytes.view_of()[5..].to_vec())
+    let m: pallas.network.localmsgsubmission.DmqMsg = pallas.codec.decode_full(fixed)?
+    assert pallas.codec.to_vec(m) == fixed
+    m.msg_id = [1, 2, 3]
+    assert pallas.codec.to_vec(m) == bytes
+    assert m.msg_payload.msg_body == b"dummy message"
+    assert m.msg_payload.kes_period == 0 && m.msg_payload.expires_at == 1_759_769_827
+    assert m.kes_signature.len() == 448 && m.kes_signature[0] == 27 && m.kes_signature[447] == 85
+    assert m.operational_certificate.issue_number == 0 && m.operational_certificate.start_kes_period == 0
+    assert m.operational_certificate.kes_vk[0] == 50 && m.operational_certificate.cert_sig[63] == 0
+    assert m.cold_verification_key[0] == 77 && m.cold_verification_key[31] == 200
+}
+
+priv fn dummy_point(i: u64) -> Point {
+    let hash: Vec<u8> = [(i >> (8 * k)).to_u8() for k in 0..8]
+    Point.new(i, hash)
+}
+
+priv fn filled(n: u64) -> pallas.network.chainsync.RollbackBuffer {
+    let b = pallas.network.chainsync.RollbackBuffer.new()
+    for i in 0..n { b.roll_forward(dummy_point(i)) }
+    b
+}
+
+priv fn ends(b: pallas.network.chainsync.RollbackBuffer) -> Option<(Point, Point)> {
+    match (b.oldest(), b.latest()) {
+        (.Some(x), .Some(y)) => .Some((x.to_owned(), y.to_owned()))
+        _ => .None
+    }
+}
+
+test "roll forward accumulates points" {
+    let b = filled(3)
+    for i in 0..3 { assert b.position(dummy_point(i)) == .Some(i) }
+    assert b.position(dummy_point(3)).is_none()
+    assert ends(b) == .Some((dummy_point(0), dummy_point(2)))
+    assert b.peek() == [dummy_point(0), dummy_point(1), dummy_point(2)]
+}
+
+test "pop from valid depth works" {
+    let b = filled(5)
+    assert b.pop_with_depth(2) == [dummy_point(0), dummy_point(1), dummy_point(2)]
+    assert ends(b) == .Some((dummy_point(3), dummy_point(4)))
+}
+
+test "pop from excessive depth returns empty" {
+    let b = filled(6)
+    assert b.pop_with_depth(10).is_empty()
+    assert ends(b) == .Some((dummy_point(0), dummy_point(5)))
+}
+
+test "roll back within scope works" {
+    let b = filled(6)
+    assert b.roll_back(dummy_point(2)) == .Handled
+    assert b.size() == 3
+    assert ends(b) == .Some((dummy_point(0), dummy_point(2)))
+    assert b.pop_with_depth(0) == [dummy_point(0), dummy_point(1), dummy_point(2)]
+}
+
+test "roll back outside scope works" {
+    let b = filled(6)
+    assert b.roll_back(dummy_point(100)) == .OutOfScope
+    assert b.size() == 0 && ends(b).is_none()
+}

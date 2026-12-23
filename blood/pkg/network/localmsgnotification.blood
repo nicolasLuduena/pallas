@@ -1,0 +1,181 @@
+/// Local message notification (n2c protocol 15 of a DMQ node, CIP-137): receive the messages the
+/// node has diffused.
+namespace pallas.network.localmsgnotification
+
+/// As for the other node-to-client protocols.
+pub const INGRESS_LIMIT: u64 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    BusyBlocking
+    BusyNonBlocking
+    Done
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    RequestMessagesNonBlocking
+    ReplyMessagesNonBlocking { msgs: Vec<pallas.network.localmsgsubmission.DmqMsg>, has_more: bool }
+    RequestMessagesBlocking
+    ReplyMessagesBlocking(Vec<pallas.network.localmsgsubmission.DmqMsg>)
+    ClientDone
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle => .Client
+            .BusyBlocking | .BusyNonBlocking => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { INGRESS_LIMIT }
+    fn time_limit(_s: Self) -> Option<u64> { .None }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle, .RequestMessagesNonBlocking) => .Some(.BusyNonBlocking)
+            (.Idle, .RequestMessagesBlocking) => .Some(.BusyBlocking)
+            (.Idle, .ClientDone) => .Some(.Done)
+            (.BusyNonBlocking, .ReplyMessagesNonBlocking { .. }) => .Some(.Idle)
+            // A blocking request waits until there is something to tell.
+            (.BusyBlocking, .ReplyMessagesBlocking(msgs)) => if msgs.is_empty() { .None } else { .Some(.Idle) }
+            _ => .None
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .RequestMessagesNonBlocking => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                e.bool(false)
+            }
+            .RequestMessagesBlocking => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                e.bool(true)
+            }
+            .ReplyMessagesNonBlocking { msgs, has_more } => {
+                pallas.network.wire.open_label(mut e, 3, 1)
+                pallas.network.wire.encode_indefinite(mut e, msgs)
+                e.bool(has_more)
+            }
+            .ReplyMessagesBlocking(msgs) => {
+                pallas.network.wire.open_label(mut e, 2, 2)
+                pallas.network.wire.encode_indefinite(mut e, msgs)
+            }
+            .ClientDone => pallas.network.wire.open_label(mut e, 1, 3)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => if d.bool(data)? { .RequestMessagesBlocking } else { .RequestMessagesNonBlocking }
+            (3, 1) => {
+                let msgs: Vec<pallas.network.localmsgsubmission.DmqMsg> = pallas.codec.Cbor.decode(mut d, data)?
+                .ReplyMessagesNonBlocking { msgs, has_more: d.bool(data)? }
+            }
+            (2, 2) => .ReplyMessagesBlocking(pallas.codec.Cbor.decode(mut d, data)?)
+            (1, 3) => .ClientDone
+            _ => fail at.error("unknown variant for localmsgnotification message")
+        }
+    }
+}
+
+/// Messages from the node, and whether it has more right now.
+@derive(Eq, Show)
+pub struct Reply {
+    pub msgs: Vec<pallas.network.localmsgsubmission.DmqMsg>
+    pub has_more: bool
+}
+
+pub struct Client {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Client.new(mut p: pallas.network.multiplexer.Plexer) -> Client {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2C_MSG_NOTIFICATION, INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel) }
+}
+
+pub fn Client.state(c: Client) -> State { c.session.state }
+
+pub fn Client.is_done(c: Client) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency(c: Client) -> bool { c.session.has_agency() }
+
+/// Asks for the messages the node has now.
+pub fn Client.send_request_messages_non_blocking(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestMessagesNonBlocking)?
+}
+
+/// Asks for messages once the node has some.
+pub fn Client.send_request_messages_blocking(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestMessagesBlocking)?
+}
+
+pub fn Client.recv_next_reply(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> Reply
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = c.session.recv(mut p)?
+    match m {
+        .ReplyMessagesNonBlocking { msgs, has_more } => Reply { msgs: msgs.clone(), has_more }
+        .ReplyMessagesBlocking(msgs) => Reply { msgs: msgs.clone(), has_more: false }
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Client.send_done(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.ClientDone)?
+}
+
+/// What a client asks of us.
+@derive(Copy, Eq, Show)
+pub enum Request {
+    NonBlocking
+    Blocking
+    Done
+}
+
+pub struct Server {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Server.new(mut p: pallas.network.multiplexer.Plexer) -> Server {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2C_MSG_NOTIFICATION, INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+pub fn Server.state(s: Server) -> State { s.session.state }
+
+pub fn Server.is_done(s: Server) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency(s: Server) -> bool { s.session.has_agency() }
+
+pub fn Server.recv_next_request(mut s: Server, mut p: pallas.network.multiplexer.Plexer) -> Request
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    match m {
+        .RequestMessagesNonBlocking => .NonBlocking
+        .RequestMessagesBlocking => .Blocking
+        .ClientDone => .Done
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Server.send_reply_messages_non_blocking(mut s: Server, mut p: pallas.network.multiplexer.Plexer, move msgs: Vec<pallas.network.localmsgsubmission.DmqMsg>, has_more: bool)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.ReplyMessagesNonBlocking { msgs: move msgs, has_more })?
+}
+
+/// Answers a blocking request, with at least one message.
+pub fn Server.send_reply_messages_blocking(mut s: Server, mut p: pallas.network.multiplexer.Plexer, move msgs: Vec<pallas.network.localmsgsubmission.DmqMsg>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.ReplyMessagesBlocking(move msgs))?
+}

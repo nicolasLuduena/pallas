@@ -1,0 +1,344 @@
+/// Local transaction monitor (n2c protocol 9): look into a node's mempool.
+///
+/// `acquire` takes a snapshot, which the queries read; acquiring again waits for the mempool to
+/// change.
+namespace pallas.network.txmonitor
+
+/// The reference bounds node-to-client traffic only by this (`maximumMiniProtocolLimits`).
+pub const INGRESS_LIMIT: u64 = 0xffff_ffff
+
+/// What the server is busy with, so that only the matching reply is accepted.
+@derive(Copy, Eq, Show)
+pub enum Query {
+    NextTx
+    HasTx
+    Sizes
+    Measures
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle
+    Acquiring
+    Acquired
+    Busy(Query)
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub struct MempoolSizeAndCapacity {
+    pub capacity_in_bytes: u32
+    pub size_in_bytes: u32
+    pub number_of_txs: u32
+}
+
+impl pallas.codec.Cbor for MempoolSizeAndCapacity {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        e.u64(x.capacity_in_bytes.to_u64())
+        e.u64(x.size_in_bytes.to_u64())
+        e.u64(x.number_of_txs.to_u64())
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 3)?
+        let capacity_in_bytes = d.u32(data)?
+        let size_in_bytes = d.u32(data)?
+        MempoolSizeAndCapacity { capacity_in_bytes, size_in_bytes, number_of_txs: d.u32(data)? }
+    }
+}
+
+/// How full the mempool is by one measure, such as `transaction_bytes`.
+@derive(Eq, Show)
+pub struct Measure {
+    pub name: str
+    pub size: pallas.codec.Int
+    pub capacity: pallas.codec.Int
+}
+
+@derive(Eq, Show)
+pub struct MempoolMeasures {
+    pub number_of_txs: u32
+    pub measures: Vec<Measure>
+}
+
+/// A transaction's CBOR and the index of its era.
+@derive(Eq, Show)
+pub struct Tx {
+    pub era: u8
+    pub cbor: Vec<u8>
+}
+
+impl pallas.codec.Cbor for Tx {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        pallas.network.wire.encode_era_tx(mut e, x.era.to_u64(), x.cbor)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 2)?
+        let era = d.u8(data)?
+        Tx { era, cbor: pallas.network.wire.era_tx(mut d, data, era.to_u64())? }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    /// Take a snapshot. Sent with a snapshot in hand, wait for one that differs.
+    Acquire
+    /// The slot the snapshot was made for.
+    Acquired(u64)
+    RequestHasTx(pallas.network.txsubmission.EraTxId)
+    RequestNextTx
+    RequestSizeAndCapacity
+    /// From node-to-client version 20 on.
+    RequestMeasures
+    ResponseHasTx(bool)
+    ResponseNextTx(Option<Tx>)
+    ResponseSizeAndCapacity(MempoolSizeAndCapacity)
+    ResponseMeasures(MempoolMeasures)
+    Release
+    Done
+}
+
+impl pallas.network.Phase for State {
+    fn agency(s: Self) -> pallas.network.Agency {
+        match s {
+            .Idle | .Acquired => .Client
+            .Acquiring | .Busy(_) => .Server
+            .Done => .Nobody
+        }
+    }
+    fn size_limit(_s: Self) -> u64 { INGRESS_LIMIT }
+    fn time_limit(_s: Self) -> Option<u64> { .None }
+}
+
+impl pallas.network.Step<State> for Message {
+    fn step(m: Self, s: State) -> Option<State> {
+        match (s, m) {
+            (.Idle | .Acquired, .Acquire) => .Some(.Acquiring)
+            (.Idle, .Done) => .Some(.Done)
+            (.Acquiring, .Acquired(_)) => .Some(.Acquired)
+            (.Acquired, .RequestHasTx(_)) => .Some(.Busy(.HasTx))
+            (.Acquired, .RequestNextTx) => .Some(.Busy(.NextTx))
+            (.Acquired, .RequestSizeAndCapacity) => .Some(.Busy(.Sizes))
+            (.Acquired, .RequestMeasures) => .Some(.Busy(.Measures))
+            (.Acquired, .Release) => .Some(.Idle)
+            (.Busy(.HasTx), .ResponseHasTx(_)) => .Some(.Acquired)
+            (.Busy(.NextTx), .ResponseNextTx(_)) => .Some(.Acquired)
+            (.Busy(.Sizes), .ResponseSizeAndCapacity(_)) => .Some(.Acquired)
+            (.Busy(.Measures), .ResponseMeasures(_)) => .Some(.Acquired)
+            _ => .None
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Message {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Done => pallas.network.wire.open_label(mut e, 1, 0)
+            .Acquire => pallas.network.wire.open_label(mut e, 1, 1)
+            .Acquired(slot) => {
+                pallas.network.wire.open_label(mut e, 2, 2)
+                e.u64(slot)
+            }
+            .Release => pallas.network.wire.open_label(mut e, 1, 3)
+            .RequestNextTx => pallas.network.wire.open_label(mut e, 1, 5)
+            .ResponseNextTx(.None) => pallas.network.wire.open_label(mut e, 1, 6)
+            .ResponseNextTx(.Some(tx)) => {
+                pallas.network.wire.open_label(mut e, 2, 6)
+                pallas.codec.Cbor.encode(tx, mut e)
+            }
+            .RequestHasTx(id) => {
+                pallas.network.wire.open_label(mut e, 2, 7)
+                pallas.codec.Cbor.encode(id, mut e)
+            }
+            .ResponseHasTx(has) => {
+                pallas.network.wire.open_label(mut e, 2, 8)
+                e.bool(has)
+            }
+            .RequestSizeAndCapacity => pallas.network.wire.open_label(mut e, 1, 9)
+            .ResponseSizeAndCapacity(sizes) => {
+                pallas.network.wire.open_label(mut e, 2, 10)
+                pallas.codec.Cbor.encode(sizes, mut e)
+            }
+            .RequestMeasures => pallas.network.wire.open_label(mut e, 1, 11)
+            .ResponseMeasures(all) => {
+                pallas.network.wire.open_label(mut e, 3, 12)
+                e.u64(all.number_of_txs.to_u64())
+                e.map(all.measures.len())
+                for m in all.measures {
+                    e.text(m.name)
+                    e.array(2)
+                    pallas.codec.Cbor.encode(m.size, mut e)
+                    pallas.codec.Cbor.encode(m.capacity, mut e)
+                }
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (1, 0) => .Done
+            (1, 1) => .Acquire
+            (2, 2) => .Acquired(d.u64(data)?)
+            (1, 3) => .Release
+            (1, 5) => .RequestNextTx
+            (1, 6) => .ResponseNextTx(.None)
+            (2, 6) => .ResponseNextTx(.Some(pallas.codec.Cbor.decode(mut d, data)?))
+            (2, 7) => .RequestHasTx(pallas.codec.Cbor.decode(mut d, data)?)
+            (2, 8) => .ResponseHasTx(d.bool(data)?)
+            (1, 9) => .RequestSizeAndCapacity
+            (2, 10) => .ResponseSizeAndCapacity(pallas.codec.Cbor.decode(mut d, data)?)
+            (1, 11) => .RequestMeasures
+            (3, 12) => {
+                let number_of_txs = d.u32(data)?
+                let .Some(len) = d.map(data)? else { fail d.error("expected a definite-length map") }
+                let measures: Vec<Measure> = []
+                for _ in 0..len {
+                    let name = pallas.network.wire.text(mut d, data)?
+                    pallas.network.wire.array_of(mut d, data, 2)?
+                    let size = d.int(data)?
+                    measures.push(Measure { name, size, capacity: d.int(data)? })
+                }
+                .ResponseMeasures(MempoolMeasures { number_of_txs, measures })
+            }
+            _ => fail at.error("unknown variant for txmonitor message")
+        }
+    }
+}
+
+pub struct Client {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Client.new(mut p: pallas.network.multiplexer.Plexer) -> Client {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2C_TX_MONITOR, INGRESS_LIMIT)
+    Client { session: pallas.network.Session.new(State.Idle, .Client, channel) }
+}
+
+pub fn Client.state(c: Client) -> State { c.session.state }
+
+pub fn Client.is_done(c: Client) -> bool { c.session.state == .Done }
+
+pub fn Client.has_agency(c: Client) -> bool { c.session.has_agency() }
+
+/// Takes a snapshot, or waits for a new one when it holds one, and returns its slot.
+pub fn Client.acquire(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> u64
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Acquire)?
+    let m: Message = c.session.recv(mut p)?
+    let .Acquired(slot) = m else { fail .InvalidInbound }
+    slot
+}
+
+/// Whether the snapshot holds a transaction.
+pub fn Client.query_has_tx(mut c: Client, mut p: pallas.network.multiplexer.Plexer, id: pallas.network.txsubmission.EraTxId) -> bool
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestHasTx(id.clone()))?
+    let m: Message = c.session.recv(mut p)?
+    let .ResponseHasTx(has) = m else { fail .InvalidInbound }
+    has
+}
+
+/// The next transaction of the snapshot, or `.None` past the last.
+pub fn Client.query_next_tx(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> Option<Tx>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestNextTx)?
+    let m: Message = c.session.recv(mut p)?
+    let .ResponseNextTx(tx) = m else { fail .InvalidInbound }
+    tx.clone()
+}
+
+pub fn Client.query_size_and_capacity(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> MempoolSizeAndCapacity
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestSizeAndCapacity)?
+    let m: Message = c.session.recv(mut p)?
+    let .ResponseSizeAndCapacity(sizes) = m else { fail .InvalidInbound }
+    sizes
+}
+
+/// Every measure of the mempool. Only nodes that negotiated version 20 or later know this query.
+pub fn Client.query_measures(mut c: Client, mut p: pallas.network.multiplexer.Plexer) -> MempoolMeasures
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.RequestMeasures)?
+    let m: Message = c.session.recv(mut p)?
+    let .ResponseMeasures(all) = m else { fail .InvalidInbound }
+    all.clone()
+}
+
+/// Gives the snapshot up.
+pub fn Client.release(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Release)?
+}
+
+pub fn Client.send_done(mut c: Client, mut p: pallas.network.multiplexer.Plexer)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    c.session.send(mut p, Message.Done)?
+}
+
+/// What a client asks of us.
+@derive(Eq, Show)
+pub enum ClientRequest {
+    /// Send a snapshot's slot; one that differs from the last if it holds one.
+    Acquire
+    HasTx(pallas.network.txsubmission.EraTxId)
+    NextTx
+    SizeAndCapacity
+    Measures
+    Release
+    Done
+}
+
+pub struct Server {
+    pub session: pallas.network.Session<State>
+}
+
+pub fn Server.new(mut p: pallas.network.multiplexer.Plexer) -> Server {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2C_TX_MONITOR, INGRESS_LIMIT)
+    Server { session: pallas.network.Session.new(State.Idle, .Server, channel) }
+}
+
+pub fn Server.state(s: Server) -> State { s.session.state }
+
+pub fn Server.is_done(s: Server) -> bool { s.session.state == .Done }
+
+pub fn Server.has_agency(s: Server) -> bool { s.session.has_agency() }
+
+pub fn Server.recv_next_request(mut s: Server, mut p: pallas.network.multiplexer.Plexer) -> ClientRequest
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let m: Message = s.session.recv(mut p)?
+    match m {
+        .Acquire => .Acquire
+        .RequestHasTx(id) => .HasTx(id.clone())
+        .RequestNextTx => .NextTx
+        .RequestSizeAndCapacity => .SizeAndCapacity
+        .RequestMeasures => .Measures
+        .Release => .Release
+        .Done => .Done
+        _ => fail .InvalidInbound
+    }
+}
+
+pub fn Server.send_acquired(mut s: Server, mut p: pallas.network.multiplexer.Plexer, slot: u64)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.Acquired(slot))?
+}
+
+pub fn Server.send_has_tx(mut s: Server, mut p: pallas.network.multiplexer.Plexer, has: bool)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.ResponseHasTx(has))?
+}
+
+pub fn Server.send_next_tx(mut s: Server, mut p: pallas.network.multiplexer.Plexer, move tx: Option<Tx>)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.ResponseNextTx(move tx))?
+}
+
+pub fn Server.send_size_and_capacity(mut s: Server, mut p: pallas.network.multiplexer.Plexer, sizes: MempoolSizeAndCapacity)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.ResponseSizeAndCapacity(sizes))?
+}
+
+pub fn Server.send_measures(mut s: Server, mut p: pallas.network.multiplexer.Plexer, move all: MempoolMeasures)
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    s.session.send(mut p, Message.ResponseMeasures(move all))?
+}

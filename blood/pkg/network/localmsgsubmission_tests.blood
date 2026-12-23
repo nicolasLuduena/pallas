@@ -1,0 +1,79 @@
+namespace pallas.network.localmsgsubmission
+
+/// A message of the sizes CIP-137 asks for, with bytes that depend on `n`.
+pub fn fake_msg(n: u8) -> DmqMsg {
+    DmqMsg {
+        msg_id: Vec.filled(MSG_ID_SIZE, n)
+        msg_payload: DmqMsgPayload { msg_body: [0, 1, n], kes_period: 10, expires_at: 100 }
+        kes_signature: Vec.filled(KES_SIGNATURE_SIZE, n)
+        operational_certificate: DmqMsgOperationalCertificate {
+            kes_vk: Vec.filled(KES_VK_SIZE, n)
+            issue_number: 4
+            start_kes_period: 5
+            cert_sig: Vec.filled(CERT_SIGNATURE_SIZE, n)
+        }
+        cold_verification_key: Vec.filled(COLD_VK_SIZE, n)
+    }
+}
+
+/// The one Rust Pallas tests with, whose fields are shorter than CIP-137 allows.
+priv fn short_msg() -> DmqMsg {
+    DmqMsg {
+        msg_id: [1, 2, 3]
+        msg_payload: DmqMsgPayload { msg_body: [4, 5, 6], kes_period: 7, expires_at: 8 }
+        kes_signature: [9, 10, 11]
+        operational_certificate: DmqMsgOperationalCertificate { kes_vk: [12, 13, 14], issue_number: 15, start_kes_period: 16, cert_sig: [17] }
+        cold_verification_key: [18, 19, 20]
+    }
+}
+
+test "dmq msg encodes to the expected bytes" {
+    let expected: Vec<u8> = [133, 67, 1, 2, 3, 131, 67, 4, 5, 6, 7, 8, 67, 9, 10, 11, 132, 67, 12, 13, 14, 15, 16, 65, 17, 67, 18, 19, 20]
+    assert pallas.codec.to_vec(short_msg()) == expected
+}
+
+test "dmq msg payload bytes to sign golden" {
+    let p = DmqMsgPayload { msg_body: [4, 5, 6], kes_period: 7, expires_at: 14 }
+    assert p.bytes_to_sign() == [131, 67, 4, 5, 6, 7, 14]
+}
+
+test "message ids match the CIP's golden vector" {
+    let p = DmqMsgPayload { msg_body: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], kes_period: 123, expires_at: 123_456 }
+    let expected: Vec<u8> = [202, 230, 133, 93, 29, 204, 161, 252, 87, 183, 156, 101, 193, 251, 172, 245, 171, 98, 179, 213, 232, 216, 239, 9, 94, 155, 194, 226, 246, 17, 50, 185]
+    assert std.slice.to_vec(p.id().bytes) == expected
+    let m = DmqMsg { msg_payload: p.clone(), msg_id: expected.clone(), ..fake_msg(1) }
+    assert m.has_valid_id()
+    m.msg_payload.kes_period = 124
+    assert !m.has_valid_id()
+}
+
+test "every field of a fixed size is checked" {
+    assert pallas.codec.decode_full<DmqMsg>(pallas.codec.to_vec(fake_msg(1)))? == fake_msg(1)
+    let a = fake_msg(1)
+    a.msg_id.push(0)
+    let b = fake_msg(1)
+    b.kes_signature.push(0)
+    let c = fake_msg(1)
+    c.operational_certificate.kes_vk = []
+    let d = fake_msg(1)
+    d.operational_certificate.cert_sig.push(0)
+    let e = fake_msg(1)
+    e.cold_verification_key = Vec.filled(31, 1u8)
+    for m in [move a, move b, move c, move d, move e, short_msg()] {
+        assert (try pallas.codec.decode_full<DmqMsg>(pallas.codec.to_vec(m))).is_err()
+    }
+}
+
+test "reject reasons round-trip and read as Pallas prints them" {
+    let all: Vec<(DmqMsgRejectReason, Vec<u8>, str)> = [
+        (.Invalid("InvalidKESSignature (KESPeriod 0) (KESPeriod 0)"), b"\x82\x00\x78\x2fInvalidKESSignature (KESPeriod 0) (KESPeriod 0)", "Invalid: InvalidKESSignature (KESPeriod 0) (KESPeriod 0)")
+        (.AlreadyReceived, b"\x81\x01", "Already received")
+        (.Expired, b"\x81\x02", "Expired")
+        (.Other("custom error"), b"\x82\x03\x6ccustom error", "Other: custom error")
+    ]
+    for x in all {
+        assert pallas.codec.to_vec(x.0) == x.1
+        assert pallas.codec.decode_full<DmqMsgRejectReason>(x.1)? == x.0
+        assert std.text.show(x.0) == x.2
+    }
+}

@@ -1,0 +1,653 @@
+/// Connections end to end, over TCP on localhost and Unix-domain sockets, with each side in a task
+/// of its own. The server takes its connection off a listener both tasks can see, and a task may
+/// fail with one error type only, so the sides fold theirs into [[pallas.network.Error]].
+namespace pallas.network.facades
+
+bundle Machine = { std.sys.Host, std.tasks.PoolTasks }
+
+priv const WAIT: u64 = 5 * pallas.network.SECOND
+priv const MILLISECOND: u64 = 1_000_000
+
+priv fn folded(e: Error) -> pallas.network.Error { .InvalidCbor(pallas.codec.Error { at: 0, msg: std.text.show(e) }) }
+
+priv fn listen_at(path: str) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } { std.sys.Unix.listen(path, 8)? }
+
+priv fn accepted(listener: std.os.Fd) -> pallas.network.multiplexer.Bearer needs { std.sys.Net, std.sys.Unix } fails { pallas.network.Error } {
+    pallas.network.multiplexer.Bearer.accept_unix(listener) catch { e => fail .Plexer(e) }
+}
+
+priv fn dialed(path: str) -> pallas.network.multiplexer.Bearer needs { std.sys.Net, std.sys.Unix } fails { pallas.network.Error } {
+    pallas.network.multiplexer.Bearer.connect_unix(path) catch { e => fail .Plexer(e) }
+}
+
+/// How many messages it took to see a peer through, block-fetch last.
+priv fn serve_peer(listener: std.os.Fd) -> u64 needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.Error } {
+    let b = accepted(listener)?
+    let s = PeerServer.over(move b, 0, WAIT) catch { e => fail folded(e) }
+    defer s.close()
+    let served: u64 = 0
+    while !s.blockfetch.is_done() {
+        let .Some(protocol) = s.next(.Some(WAIT))? else { return served }
+        served += 1
+        match protocol {
+            .BlockFetch => {
+                if s.blockfetch.recv_while_idle(mut s.plexer)?.is_some() {
+                    s.blockfetch.send_block_range(mut s.plexer, [Vec.filled(2_000_000, 1u8), Vec.filled(3, 2u8)])?
+                }
+            }
+            .ChainSync => {
+                let tip = pallas.network.chainsync.Tip { point: .Origin, block_number: 0 }
+                if s.chainsync.recv_while_idle(mut s.plexer)? is .Some(.Intersect(_)) { s.chainsync.send_intersect_found(mut s.plexer, .Origin, tip)? }
+            }
+            .PeerSharing => {
+                if s.peersharing.recv_share_request(mut s.plexer)?.is_some() { s.peersharing.send_peer_addresses(mut s.plexer, [])? }
+            }
+            .TxSubmission => s.txsubmission.wait_for_init(mut s.plexer)?
+        }
+    }
+    served
+}
+
+/// The version agreed on, and the blocks fetched.
+priv fn use_peer(path: str) -> (u64, Vec<Vec<u8>>) needs { pallas.network.Io, std.sys.Unix, std.sys.Random } fails { pallas.network.Error } {
+    let b = dialed(path)?
+    let c = PeerClient.over(move b, 0) catch { e => fail folded(e) }
+    defer c.close()
+    if c.chainsync.intersect_origin(mut c.plexer)? != .Origin { fail .InvalidInbound }
+    c.txsubmission.send_init(mut c.plexer)?
+    c.peersharing.send_share_request(mut c.plexer, 4)?
+    if !c.peersharing.recv_peer_addresses(mut c.plexer)?.is_empty() { fail .InvalidInbound }
+    // Far more than the socket buffers hold, so both sides must keep things moving.
+    let bodies = c.blockfetch.fetch_range(mut c.plexer, pallas.network.blockfetch.Range { first: .Origin, last: .Origin })?
+    c.blockfetch.send_done(mut c.plexer)?
+    (c.version.0, move bodies)
+}
+
+test "one server serves every protocol of one peer" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve_peer(listener)? }
+            let used = try use_peer(path)
+            assert std.tasks.Task.join(move server) == .Ok(5)
+            assert used is .Ok(r) && r.0 == 14 && r.1.len() == 2 && r.1[0].len() == 2_000_000 && r.1[1] == [2, 2, 2]
+        }
+    }
+}
+
+/// Sends `n` large messages and only then reads what the peer sent.
+priv fn flood(move b: pallas.network.multiplexer.Bearer, as_client: bool, n: u64) -> u64
+    needs { pallas.network.Io } fails { pallas.network.multiplexer.Error } {
+    let p = pallas.network.multiplexer.Plexer.new(move b)?
+    defer p.close()
+    let c = if as_client { p.subscribe_client(3, 100_000_000) } else { p.subscribe_server(3, 100_000_000) }
+    let payload = pallas.codec.to_vec(pallas.codec.Bytes.of(Vec.filled(1_000_000, 9u8)))
+    for _ in 0..n { p.send(c, payload)? }
+    let got: u64 = 0
+    for _ in 0..n {
+        p.expect(c, .Some(2_000_000), .Some(WAIT))?
+        let x: pallas.codec.Bytes = p.recv(c)?
+        got += x.len()
+    }
+    got
+}
+
+priv fn flood_back(listener: std.os.Fd) -> u64 needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.multiplexer.Error } {
+    flood(pallas.network.multiplexer.Bearer.accept_unix(listener)?, false, 8)?
+}
+
+priv fn flood_out(path: str) -> u64 needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.multiplexer.Error } {
+    flood(pallas.network.multiplexer.Bearer.connect_unix(path)?, true, 8)?
+}
+
+test "two sides that both send first don't wait for each other" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let other = fork { flood_back(listener)? }
+            let ours = try flood_out(path)
+            assert std.tasks.Task.join(move other) == .Ok(8_000_000)
+            assert ours == .Ok(8_000_000)
+        }
+    }
+}
+
+/// Sends more than the socket holds to a peer that isn't reading.
+priv fn send_unread(path: str) needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.multiplexer.Error } {
+    let p = pallas.network.multiplexer.Plexer.new(pallas.network.multiplexer.Bearer.connect_unix(path)?)?
+    defer p.close()
+    p.set_segment_time_limit(1_000_000)
+    let c = p.subscribe_client(3, 1_000)
+    p.send(c, Vec.filled(1_000_000, 0u8))?
+}
+
+test "a peer that never reads does not hold us for ever" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        // Nobody even accepts the connection.
+        assert (try send_unread(path)) is .Err(.SegmentTimeout)
+    }
+}
+
+/// Takes one TCP connection and says what came of it.
+priv fn accept_one(listener: std.os.Fd, deadline_ns: u64) -> Result<(u64, pallas.network.handshake.n2n.VersionData), Error> needs { pallas.network.Io } {
+    try { accept_open(listener, deadline_ns)? }
+}
+
+priv fn accept_open(listener: std.os.Fd, deadline_ns: u64) -> (u64, pallas.network.handshake.n2n.VersionData) needs { pallas.network.Io } fails { Error } {
+    let s = PeerServer.accept(listener, 7, deadline_ns)?
+    let version = s.version.clone()
+    s.close()
+    version
+}
+
+priv fn connect_and_close(host: str, port: u16, magic: u64) -> (u64, pallas.network.handshake.n2n.VersionData) needs { pallas.network.Io, std.sys.Dns, std.sys.Random } fails { Error } {
+    let c = PeerClient.connect(host, port, magic)?
+    let version = c.version.clone()
+    c.close()
+    version
+}
+
+test "peers meet over TCP" {
+    provide { Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { accept_one(listener, WAIT) }
+            let ours = try connect_and_close("127.0.0.1", port, 7)
+            let agreed = (14u64, pallas.network.handshake.n2n.VersionData.new(7, true, .Some(0), .Some(false)))
+            assert std.tasks.Task.join_ok(move server) == .Ok(agreed.clone())
+            assert ours == .Ok(agreed)
+        }
+        // The refusal reaches the client although the server closes right after it.
+        scope {
+            let server = fork { accept_one(listener, WAIT) }
+            let ours = try connect_and_close("127.0.0.1", port, 8)
+            assert std.tasks.Task.join_ok(move server) is .Err(.IncompatibleVersion(.Refused { .. }))
+            assert ours is .Err(.IncompatibleVersion(.Refused { version, .. })) && version == 14
+        }
+        scope {
+            let server = fork { accept_one(listener, WAIT) }
+            let table = try PeerClient.handshake_query("127.0.0.1", port, 7)
+            assert std.tasks.Task.join_ok(move server) == .Err(.QueryAnswered)
+            assert table == .Ok(pallas.network.handshake.n2n.v7_and_above(7))
+        }
+    }
+}
+
+/// Connects, sends `bytes`, reads until the server closes and returns what it sent.
+priv fn raw_exchange(port: u16, bytes: [u8], hang_up: bool) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    if !bytes.is_empty() { std.sys.Net.send(fd, bytes)? }
+    if hang_up { std.sys.Net.shutdown_write(fd)? }
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut got)? > 0 {}
+    std.bytes.Bytes.into_vec(move got)
+}
+
+test "a server closes on whoever can't shake hands" {
+    provide { Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // Silence, a malformed proposal, a proposal that never ends, and one cut short.
+        let oversized = std.bytes.Bytes.new()
+        let _ = pallas.network.multiplexer.push_segments(mut oversized, 0, 0, Vec.filled(6_000, 0x82u8))
+        let cases: Vec<(Vec<u8>, bool)> = [
+            ([], false)
+            ([0, 0, 0, 0, 0, 0, 0, 2, 0x82, 0x09], false)
+            ([0, 0, 0, 0, 0, 0, 0, 1, 0xff], false)
+            (oversized.view_of().to_vec(), false)
+            ([0, 0, 0, 0, 0, 0, 0, 9, 0x82], true)
+            ([], true)
+        ]
+        for i in 0..cases.len() {
+            scope {
+                let server = fork { accept_one(listener, 200_000_000) }
+                let reply = try raw_exchange(port, cases[i].0, cases[i].1)
+                let outcome = std.tasks.Task.join_ok(move server)
+                assert outcome is .Err(.HandshakeProtocol(_))
+                if i == 0 { assert outcome == .Err(.HandshakeProtocol(.Plexer(.Timeout))) }
+                if i >= 4 { assert outcome == .Err(.HandshakeProtocol(.Plexer(.EmptyBearer))) }
+                // Nothing is ever sent back: at most the close shows as a reset.
+                assert reply is .Err(_) || reply == .Ok([])
+            }
+        }
+    }
+}
+
+/// Takes one TCP connection, reads the proposal, answers `reply` in one segment and waits for the
+/// client to hang up. A reset counts as that, but nothing else may go wrong.
+priv fn answer_raw(listener: std.os.Fd, reply: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(fd, mut got)?
+    let out = std.bytes.Bytes.new()
+    let _ = pallas.network.multiplexer.push_segments(mut out, pallas.network.multiplexer.RESPONDER, 0, reply)
+    std.sys.Net.send(fd, out)?
+    while (try std.sys.Net.recv(fd, mut got)) is .Ok(n) && n > 0 {}
+}
+
+test "a client hangs up on whoever can't shake hands" {
+    provide { Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let refusal = pallas.codec.to_vec(pallas.network.handshake.Message.Refuse(.VersionMismatch([99])))
+        let table = pallas.codec.to_vec(pallas.network.handshake.Message.QueryReply(pallas.network.handshake.n2n.v11_and_above(7).to_wire()))
+        for reply in [refusal.clone(), [0x82u8, 0x09].to_vec(), table.clone()] {
+            for asking in [false, true] {
+                scope {
+                    let server = fork { answer_raw(listener, reply)? }
+                    let failed: Option<Error> = .None
+                    if asking {
+                        let r = try PeerClient.handshake_query("127.0.0.1", port, 7)
+                        if r is .Err(e) { failed = .Some(e.clone()) }
+                    } else {
+                        let r = try connect_and_close("127.0.0.1", port, 7)
+                        if r is .Err(e) { failed = .Some(e.clone()) }
+                    }
+                    assert std.tasks.Task.join(move server).is_ok()
+                    if reply == refusal {
+                        assert failed == .Some(.IncompatibleVersion(.VersionMismatch([99])))
+                    } else if reply == table {
+                        assert failed == if asking { .None } else { .Some(.HandshakeProtocol(.InvalidInbound)) }
+                    } else {
+                        assert failed is .Some(.HandshakeProtocol(_))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "nobody listening is a connection failure" {
+    provide { Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(listener)
+        std.sys.Net.close_quiet(move listener)
+        let .Ok(p) = port else { return assert false }
+        assert (try connect_and_close("127.0.0.1", p, 1)) is .Err(.ConnectFailure(.BearerIo(_)))
+    }
+}
+
+priv fn serve_node(listener: std.os.Fd) -> Vec<NodeProtocol> needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.Error } {
+    let s = NodeServer.accept(listener, 2, WAIT) catch { e => fail folded(e) }
+    defer s.close()
+    let seen: Vec<NodeProtocol> = []
+    while !s.localtxsubmission.is_done() {
+        let .Some(protocol) = s.next(.Some(WAIT))? else { return seen }
+        if !seen.contains(protocol) { seen.push(protocol) }
+        match protocol {
+            .ChainSync => {
+                let _ = s.chainsync.recv_while_idle(mut s.plexer)?
+                s.chainsync.send_await_reply(mut s.plexer)?
+                s.chainsync.send_roll_backward(mut s.plexer, .Origin, pallas.network.chainsync.Tip { point: .Origin, block_number: 0 })?
+            }
+            .StateQuery => {
+                if s.statequery.state() == .Idle {
+                    let _ = s.statequery.recv_while_idle(mut s.plexer)?
+                    s.statequery.send_acquired(mut s.plexer)?
+                } else if s.statequery.recv_while_acquired(mut s.plexer)? is .Query(q) {
+                    s.statequery.send_result(mut s.plexer, q)?
+                }
+            }
+            .TxSubmission => {
+                if s.localtxsubmission.recv_next_request(mut s.plexer)? is .Submit(_) { s.localtxsubmission.send_submit_tx_response(mut s.plexer, .Accepted)? }
+            }
+            .TxMonitor => {
+                let _ = s.monitor.recv_next_request(mut s.plexer)?
+                s.monitor.send_acquired(mut s.plexer, 5)?
+            }
+        }
+    }
+    seen
+}
+
+/// Everything a node answered, in order.
+priv fn use_node(path: str) -> str needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.Error } {
+    let c = NodeClient.connect(path, 2) catch { e => fail folded(e) }
+    defer c.close()
+    let out = "v${c.version.0}"
+    out.push(if c.chainsync.request_next(mut c.plexer)? == .Await { " await" } else { " ?" })
+    out.push(if c.chainsync.request_or_await_next(mut c.plexer)? is .RollBackward { .. } { " back" } else { " ?" })
+    c.statequery.acquire(mut c.plexer, .VolatileTip)?
+    let echoed: u64 = c.statequery.query(mut c.plexer, 12u64)?
+    let slot = c.monitor.acquire(mut c.plexer)?
+    out.push(" $echoed $slot")
+    let tx = pallas.network.localtxsubmission.EraTx { era: 6, cbor: [0x80] }
+    out.push(if c.submission.submit_tx(mut c.plexer, tx)? == .Accepted { " accepted" } else { " ?" })
+    c.submission.terminate_gracefully(mut c.plexer)?
+    out
+}
+
+test "a local client uses every protocol of a node" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve_node(listener)? }
+            let used = try use_node(path)
+            assert std.tasks.Task.join(move server) == .Ok([.ChainSync, .StateQuery, .TxMonitor, .TxSubmission])
+            assert used == .Ok("v32791 await back 12 5 accepted")
+        }
+    }
+}
+
+priv fn ask_node(path: str) -> pallas.network.handshake.VersionTable<pallas.network.handshake.n2c.VersionData> needs { pallas.network.Io, std.sys.Unix } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_unix(path) catch { e => fail .ConnectFailure(e) }
+    NodeClient.handshake_query(move b, 2)?
+}
+
+priv fn ask_dmq(path: str) -> pallas.network.handshake.VersionTable<pallas.network.handshake.n2c.VersionData> needs { pallas.network.Io, std.sys.Unix } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_unix(path) catch { e => fail .ConnectFailure(e) }
+    DmqClient.handshake_query(move b, 2)?
+}
+
+priv fn refuse_node(listener: std.os.Fd) -> Option<Error> needs { pallas.network.Io, std.sys.Unix } {
+    let r = try NodeServer.accept(listener, 2, 200_000_000)
+    match move r {
+        .Err(e) => .Some(move e)
+        .Ok(s) => {
+            s.close()
+            .None
+        }
+    }
+}
+
+priv fn refuse_dmq(listener: std.os.Fd) -> Option<Error> needs { pallas.network.Io, std.sys.Unix } {
+    let r = try DmqServer.accept(listener, 2, 200_000_000)
+    match move r {
+        .Err(e) => .Some(move e)
+        .Ok(s) => {
+            s.close()
+            .None
+        }
+    }
+}
+
+priv fn node_failure(path: str, magic: u64) -> Option<Error> needs { pallas.network.Io, std.sys.Unix } {
+    let r = try NodeClient.connect(path, magic)
+    match move r {
+        .Err(e) => .Some(move e)
+        .Ok(c) => {
+            c.close()
+            .None
+        }
+    }
+}
+
+priv fn dmq_failure(path: str, magic: u64) -> Option<Error> needs { pallas.network.Io, std.sys.Unix } {
+    let r = try DmqClient.connect(path, magic)
+    match move r {
+        .Err(e) => .Some(move e)
+        .Ok(c) => {
+            c.close()
+            .None
+        }
+    }
+}
+
+test "local servers answer queries, refuse other networks and give up on silence" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let node = fork { refuse_node(listener) }
+            let table = try ask_node(path)
+            assert std.tasks.Task.join_ok(move node) == .Some(.QueryAnswered)
+            assert table == .Ok(pallas.network.handshake.n2c.v10_and_above(2))
+        }
+        scope {
+            let dmq = fork { refuse_dmq(listener) }
+            let table = try ask_dmq(path)
+            assert std.tasks.Task.join_ok(move dmq) == .Some(.QueryAnswered)
+            assert table == .Ok(pallas.network.handshake.n2c.dmq(2))
+        }
+        scope {
+            let node = fork { refuse_node(listener) }
+            let ours = node_failure(path, 3)
+            assert std.tasks.Task.join_ok(move node) is .Some(.IncompatibleVersion(_))
+            assert ours is .Some(.IncompatibleVersion(.Refused { version, .. })) && version == 32_791
+        }
+        scope {
+            let dmq = fork { refuse_dmq(listener) }
+            let ours = dmq_failure(path, 3)
+            assert std.tasks.Task.join_ok(move dmq) is .Some(.IncompatibleVersion(_))
+            assert ours is .Some(.IncompatibleVersion(.Refused { version, .. })) && version == 4_097
+        }
+        // A node's client at a DMQ node's door has no version in common with it.
+        scope {
+            let dmq = fork { refuse_dmq(listener) }
+            let ours = node_failure(path, 2)
+            assert std.tasks.Task.join_ok(move dmq) == .Some(.IncompatibleVersion(.VersionMismatch([4_097])))
+            assert ours == .Some(.IncompatibleVersion(.VersionMismatch([4_097])))
+        }
+        for as_dmq in [false, true] {
+            let silent = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move silent)
+            let start = std.sys.Clock.now()
+            let gave_up = if as_dmq { refuse_dmq(listener) } else { refuse_node(listener) }
+            assert gave_up == .Some(.HandshakeProtocol(.Plexer(.Timeout)))
+            assert std.sys.Clock.now() - start >= 200_000_000
+        }
+    }
+}
+
+priv fn note(mut out: Vec<str>, ok: bool, what: str) { if !ok { out.push(what.clone()) } }
+
+/// Plays the server's part, and returns what did not go as expected.
+priv fn serve_dmq(listener: std.os.Fd) -> Vec<str> needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.Error } {
+    let s = DmqServer.accept(listener, 0, WAIT) catch { e => fail folded(e) }
+    defer s.close()
+    let out: Vec<str> = []
+    let msgs: Vec<pallas.network.localmsgsubmission.DmqMsg> = [pallas.network.localmsgsubmission.fake_msg(1), pallas.network.localmsgsubmission.fake_msg(2)]
+    note(mut out, s.msg_notification.state() == .Idle, "notification idle")
+    note(mut out, s.next(.Some(WAIT))? == .Some(.MsgNotification), "notification first")
+    note(mut out, s.msg_notification.recv_next_request(mut s.plexer)? == .NonBlocking, "non-blocking request")
+    note(mut out, s.msg_notification.state() == .BusyNonBlocking, "busy non-blocking")
+    s.msg_notification.send_reply_messages_non_blocking(mut s.plexer, msgs.clone(), true)?
+    note(mut out, s.msg_notification.state() == .Idle, "idle after non-blocking")
+    note(mut out, s.msg_notification.recv_next_request(mut s.plexer)? == .Blocking, "blocking request")
+    note(mut out, s.msg_notification.state() == .BusyBlocking, "busy blocking")
+    s.msg_notification.send_reply_messages_blocking(mut s.plexer, msgs.clone())?
+    note(mut out, s.msg_notification.state() == .Idle, "idle after blocking")
+    note(mut out, s.msg_notification.recv_next_request(mut s.plexer)? == .Done, "notification done")
+    note(mut out, s.msg_notification.is_done(), "notification state done")
+
+    note(mut out, s.next(.Some(WAIT))? == .Some(.MsgSubmission), "submission next")
+    note(mut out, s.msg_submission.recv_next_request(mut s.plexer)? == .Submit(pallas.network.localmsgsubmission.fake_msg(3)), "first message")
+    note(mut out, s.msg_submission.state() == .Busy, "submission busy")
+    s.msg_submission.send_submit_tx_response(mut s.plexer, .Accepted)?
+    note(mut out, s.msg_submission.recv_next_request(mut s.plexer)? == .Submit(pallas.network.localmsgsubmission.fake_msg(4)), "second message")
+    s.msg_submission.send_submit_tx_response(mut s.plexer, .Rejected(.Other("fake error")))?
+    note(mut out, s.msg_submission.recv_next_request(mut s.plexer)? == .Done, "submission done")
+    note(mut out, s.msg_submission.is_done(), "submission state done")
+    out
+}
+
+/// Plays the client's part, and returns what did not go as expected.
+priv fn use_dmq(path: str) -> Vec<str> needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.Error } {
+    let c = DmqClient.connect(path, 0) catch { e => fail folded(e) }
+    defer c.close()
+    let out: Vec<str> = []
+    let msgs: Vec<pallas.network.localmsgsubmission.DmqMsg> = [pallas.network.localmsgsubmission.fake_msg(1), pallas.network.localmsgsubmission.fake_msg(2)]
+    c.msg_notification.send_request_messages_non_blocking(mut c.plexer)?
+    note(mut out, c.msg_notification.state() == .BusyNonBlocking, "busy non-blocking")
+    note(mut out, c.msg_notification.recv_next_reply(mut c.plexer)? == pallas.network.localmsgnotification.Reply { msgs: msgs.clone(), has_more: true }, "non-blocking reply")
+    c.msg_notification.send_request_messages_blocking(mut c.plexer)?
+    note(mut out, c.msg_notification.state() == .BusyBlocking, "busy blocking")
+    note(mut out, c.msg_notification.recv_next_reply(mut c.plexer)? == pallas.network.localmsgnotification.Reply { msgs: msgs.clone(), has_more: false }, "blocking reply")
+    note(mut out, c.msg_notification.state() == .Idle, "idle")
+    c.msg_notification.send_done(mut c.plexer)?
+    note(mut out, c.msg_notification.is_done(), "notification done")
+
+    c.msg_submission.send_submit_tx(mut c.plexer, pallas.network.localmsgsubmission.fake_msg(3))?
+    note(mut out, c.msg_submission.state() == .Busy, "submission busy")
+    note(mut out, c.msg_submission.recv_submit_tx_response(mut c.plexer)? == .Accepted, "accepted")
+    note(mut out, c.msg_submission.state() == .Idle, "submission idle")
+    note(mut out, c.msg_submission.submit_tx(mut c.plexer, pallas.network.localmsgsubmission.fake_msg(4))? == .Rejected(.Other("fake error")), "rejected")
+    c.msg_submission.terminate_gracefully(mut c.plexer)?
+    note(mut out, c.msg_submission.is_done(), "submission done")
+    out
+}
+
+test "local message notification and submission happy path" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve_dmq(listener)? }
+            let used = try use_dmq(path)
+            assert std.tasks.Task.join(move server) == .Ok([])
+            assert used == .Ok([])
+        }
+    }
+}
+
+/// Waits for a connection's first message until told to stop.
+priv fn wait_long(path: str) needs { pallas.network.Io, std.sys.Unix } fails { pallas.network.multiplexer.Error } {
+    let p = pallas.network.multiplexer.Plexer.new(pallas.network.multiplexer.Bearer.connect_unix(path)?)?
+    defer p.close()
+    let c = p.subscribe_client(3, 1_000)
+    p.expect(c, .Some(10), .None)?
+    let _: u64 = p.recv(c)?
+}
+
+test "cancelling a task ends its wait and closes its connection" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        let start = std.sys.Clock.now()
+        let r: Result<(), std.tasks.Timeout> = try {
+            with_timeout(std.time.millis(100)) {
+                assert (try wait_long(path)) is .Err(.Cancelled)
+            }
+        }
+        assert r.is_err()
+        assert std.sys.Clock.now() - start < WAIT
+        // The other end sees the connection close.
+        let fd = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(fd, mut got)? == 0
+    }
+}
+
+/// Which facade a silent server is to be left waiting by.
+@derive(Copy, Eq, Show)
+priv enum Dialer {
+    Peer
+    PeerQuery
+    Node
+    NodeQuery
+    Dmq
+    DmqQuery
+}
+
+/// Dials the server at `path` and returns how that failed.
+priv fn dial(which: Dialer, path: str) -> Option<Error> needs { pallas.network.Io, std.sys.Unix, std.sys.Random } {
+    if which == .Node { return node_failure(path, 2) }
+    if which == .Dmq { return dmq_failure(path, 2) }
+    let r = try query_or_meet(which, path)
+    if r is .Err(e) { .Some(e.clone()) } else { .None }
+}
+
+priv fn query_or_meet(which: Dialer, path: str) needs { pallas.network.Io, std.sys.Unix, std.sys.Random } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_unix(path) catch { e => fail .ConnectFailure(e) }
+    match which {
+        .PeerQuery => { let _ = PeerClient.query_over(move b, 2)? }
+        .NodeQuery => { let _ = NodeClient.handshake_query(move b, 2)? }
+        .DmqQuery => { let _ = DmqClient.handshake_query(move b, 2)? }
+        _ => {
+            let c = PeerClient.over(move b, 2)?
+            c.close()
+        }
+    }
+}
+
+test "cancelling a client in its handshake closes its connection" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let listener = listen_at(path)?
+        defer std.sys.Net.close_quiet(move listener)
+        for which in [Dialer.Peer, .PeerQuery, .Node, .NodeQuery, .Dmq, .DmqQuery] {
+            let start = std.sys.Clock.now()
+            let r: Result<(), std.tasks.Timeout> = try {
+                with_timeout(std.time.millis(100)) {
+                    assert dial(which, path) == .Some(.HandshakeProtocol(.Plexer(.Cancelled)))
+                }
+            }
+            assert r.is_err()
+            assert std.sys.Clock.now() - start < WAIT
+            // The proposal went out, and after it the connection closed.
+            let fd = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            let got = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(fd, mut got)? > 0
+            assert std.sys.Net.recv(fd, mut got)? == 0
+        }
+    }
+}
+
+test "a server's deadline starts once the peer connects" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("pallas-net")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("s")?
+        let local = listen_at(path)?
+        defer std.sys.Net.close_quiet(move local)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let deadline = 500 * MILLISECOND
+        scope {
+            let peer = fork { accept_one(listener, deadline) }
+            let node = fork { accept_node(local, deadline) }
+            std.sys.Clock.sleep(std.time.millis(1_500))
+            let as_peer = try connect_and_close("127.0.0.1", port, 7)
+            let as_node = node_failure(path, 2)
+            assert std.tasks.Task.join_ok(move peer) is .Ok(_)
+            assert std.tasks.Task.join_ok(move node) == .Ok(32_791)
+            assert as_peer.is_ok() && as_node.is_none()
+        }
+    }
+}
+
+priv fn accept_node(listener: std.os.Fd, deadline_ns: u64) -> Result<u64, Error> needs { pallas.network.Io, std.sys.Unix } {
+    try {
+        let s = NodeServer.accept(listener, 2, deadline_ns)?
+        let version = s.version.0
+        s.close()
+        version
+    }
+}

@@ -1,0 +1,487 @@
+/// Whole conversations between our clients and our servers, step by step: the ones Rust Pallas
+/// holds over localhost in `tests/protocols.rs`, without the version handshake that `facades_tests`
+/// covers, and more for the protocols it does not test.
+namespace pallas.network
+
+priv fn on_chain(slot: u64) -> Point { Point.new(slot, Vec.filled(32, slot.to_u8())) }
+
+priv fn tip_at(slot: u64, n: u64) -> pallas.network.chainsync.Tip {
+    pallas.network.chainsync.Tip { point: on_chain(slot), block_number: n }
+}
+
+test "chainsync server and client happy path n2n" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.chainsync.Client.n2n(mut cp, .Some(700 * SECOND))
+        let s = pallas.network.chainsync.Server.n2n(mut sp)
+
+        c.send_find_intersect(mut cp, [on_chain(2), on_chain(1)])?
+        assert c.state() == .Intersect
+        assert s.state() == .Idle
+        assert s.recv_while_idle(mut sp)? == .Some(.Intersect([on_chain(2), on_chain(1)]))
+        assert s.state() == .Intersect
+        s.send_intersect_found(mut sp, on_chain(2), tip_at(2, 1_337))?
+        assert s.state() == .Idle
+        let found = c.recv_intersect_response(mut cp)?
+        assert found.0 == .Some(on_chain(2))
+        assert found.1 == tip_at(2, 1_337)
+
+        c.send_find_intersect(mut cp, [on_chain(9)])?
+        assert s.recv_while_idle(mut sp)? == .Some(.Intersect([on_chain(9)]))
+        s.send_intersect_not_found(mut sp, tip_at(2, 1_337))?
+        let missing = c.recv_intersect_response(mut cp)?
+        assert missing.0 == .None
+        assert missing.1 == tip_at(2, 1_337)
+
+        c.send_request_next(mut cp)?
+        assert c.state() == .CanAwait
+        assert s.recv_while_idle(mut sp)? == .Some(.RequestNext)
+        assert s.state() == .CanAwait
+        s.send_roll_backward(mut sp, on_chain(2), tip_at(2, 1_337))?
+        assert s.state() == .Idle
+        assert c.recv_while_can_await(mut cp)? == .RollBackward { point: on_chain(2), tip: tip_at(2, 1_337) }
+        assert c.state() == .Idle
+
+        c.send_request_next(mut cp)?
+        assert s.recv_while_idle(mut sp)? == .Some(.RequestNext)
+        let header2: pallas.network.chainsync.HeaderContent = .Later { variant: 1, cbor: b"\xc0\xff\xee\xc0\xff\xee\xc0\xff\xee" }
+        s.send_roll_forward(mut sp, header2.clone(), tip_at(2, 1_337))?
+        assert s.state() == .Idle
+        assert c.recv_while_can_await(mut cp)? == .RollForward { content: header2, tip: tip_at(2, 1_337) }
+
+        c.send_request_next(mut cp)?
+        assert s.recv_while_idle(mut sp)? == .Some(.RequestNext)
+        s.send_await_reply(mut sp)?
+        assert s.state() == .MustReply
+        assert c.recv_while_can_await(mut cp)? == .Await
+        assert c.state() == .MustReply
+        assert !c.has_agency()
+        let header1: pallas.network.chainsync.HeaderContent = .Byron { prefix: (1, 8), cbor: b"\xde\xad\xbe\xef\xde\xad\xbe\xef" }
+        s.send_roll_forward(mut sp, header1.clone(), tip_at(1, 123))?
+        assert s.state() == .Idle
+        assert c.request_or_await_next(mut cp)? == .RollForward { content: header1, tip: tip_at(1, 123) }
+
+        c.send_done(mut cp)?
+        assert c.is_done()
+        assert s.recv_while_idle(mut sp)? == .None
+        assert s.is_done()
+    }
+}
+
+test "a client at the tip waits as long as it was told" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for limit in [601u64, 911] {
+            let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+            defer cp.close()
+            defer sp.close()
+            let c = pallas.network.chainsync.Client.n2n(mut cp, .Some(limit * SECOND))
+            let s = pallas.network.chainsync.Server.n2n(mut sp)
+            c.send_request_next(mut cp)?
+            let _ = s.recv_while_idle(mut sp)?
+            s.send_await_reply(mut sp)?
+            assert c.recv_while_can_await(mut cp)? == .Await
+            let start = std.sys.Clock.now()
+            assert (try c.recv_while_must_reply(mut cp)) is .Err(.Plexer(.Timeout))
+            assert std.sys.Clock.now() - start == limit * SECOND
+        }
+    }
+}
+
+test "every reply that is overdue ends its conversation" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let start = std.sys.Clock.now()
+
+        let cs = pallas.network.chainsync.Client.n2n(mut cp, .None)
+        cs.send_request_next(mut cp)?
+        assert (try cs.recv_while_can_await(mut cp)) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 10 * SECOND
+
+        let bf = pallas.network.blockfetch.Client.new(mut cp)
+        bf.send_request_range(mut cp, pallas.network.blockfetch.Range { first: .Origin, last: .Origin })?
+        assert (try bf.recv_while_busy(mut cp)) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 70 * SECOND
+
+        let ps = pallas.network.peersharing.Client.new(mut cp)
+        ps.send_share_request(mut cp, 3)?
+        assert (try ps.recv_peer_addresses(mut cp)) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 130 * SECOND
+
+        let ka = pallas.network.keepalive.Client.new(mut cp, 9)
+        assert (try ka.keepalive_roundtrip(mut cp)) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 190 * SECOND
+    }
+}
+
+test "chainsync server and client n2c, with whole blocks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.chainsync.Client.n2c(mut cp)
+        let s = pallas.network.chainsync.Server.n2c(mut sp)
+        c.send_request_next(mut cp)?
+        assert s.recv_while_idle(mut sp)? == .Some(.RequestNext)
+        // Larger than a node-to-node message may be.
+        let block = pallas.network.chainsync.BlockContent { cbor: Vec.filled(3_000_000, 0x5au8) }
+        s.send_roll_forward(mut sp, block.clone(), tip_at(4, 4))?
+        assert c.recv_while_can_await(mut cp)? == .RollForward { content: block, tip: tip_at(4, 4) }
+    }
+}
+
+test "blockfetch server and client happy path" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.blockfetch.Client.new(mut cp)
+        let s = pallas.network.blockfetch.Server.new(mut sp)
+        let bodies: Vec<Vec<u8>> = [b"\xde\xad\xbe\xef\xde\xad\xbe\xef", b"\xc0\xff\xee\xc0\xff\xee\xc0\xff\xee"]
+        let range = pallas.network.blockfetch.Range { first: on_chain(7), last: on_chain(8) }
+
+        c.send_request_range(mut cp, range)?
+        assert s.recv_while_idle(mut sp)? == .Some(range.clone())
+        assert s.state() == .Busy
+        s.send_block_range(mut sp, bodies.clone())?
+        assert s.state() == .Idle
+        assert c.recv_while_busy(mut cp)?
+        assert c.state() == .Streaming
+        let received: Vec<Vec<u8>> = []
+        while c.recv_while_streaming(mut cp)? is .Some(body) { received.push(move body) }
+        assert received == bodies
+        assert c.state() == .Idle
+
+        c.send_request_range(mut cp, range)?
+        assert s.recv_while_idle(mut sp)? == .Some(range.clone())
+        s.send_block_range(mut sp, [])?
+        assert s.state() == .Idle
+        assert !c.recv_while_busy(mut cp)?
+
+        c.send_done(mut cp)?
+        assert s.recv_while_idle(mut sp)? == .None
+        assert s.is_done()
+    }
+}
+
+/// Queues what a server would send, ahead of the client asking for it.
+priv fn reply_ahead(mut sp: pallas.network.multiplexer.Plexer, c: pallas.network.multiplexer.AgentChannel, messages: Vec<pallas.network.blockfetch.Message>)
+    needs { Io } fails { pallas.network.multiplexer.Error } {
+    for m in messages { sp.send(c, pallas.codec.to_vec(m))? }
+}
+
+test "fetching one block takes exactly one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let cases: Vec<(Vec<pallas.network.blockfetch.Message>, Result<Vec<u8>, Error>)> = [
+            ([.StartBatch, .Block([1, 2]), .BatchDone], .Ok([1, 2]))
+            ([.NoBlocks], .Err(.NoBlocks))
+            ([.StartBatch, .BatchDone], .Err(.InvalidInbound))
+            ([.StartBatch, .Block([1]), .Block([2]), .BatchDone], .Err(.InvalidInbound))
+        ]
+        for case in cases {
+            let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+            defer cp.close()
+            defer sp.close()
+            let c = pallas.network.blockfetch.Client.new(mut cp)
+            let s = pallas.network.blockfetch.Server.new(mut sp)
+            reply_ahead(mut sp, s.session.channel(), case.0)?
+            let r = try c.fetch_single(mut cp, on_chain(1))
+            assert r == case.1
+        }
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.blockfetch.Client.new(mut cp)
+        let s = pallas.network.blockfetch.Server.new(mut sp)
+        reply_ahead(mut sp, s.session.channel(), [.StartBatch, .Block([1]), .Block([2]), .BatchDone])?
+        assert c.fetch_range(mut cp, pallas.network.blockfetch.Range { first: .Origin, last: on_chain(2) })? == [[1], [2]]
+    }
+}
+
+test "txsubmission server and client happy path n2n" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c: pallas.network.txsubmission.Client<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody> = pallas.network.txsubmission.Client.new(mut cp)
+        let s: pallas.network.txsubmission.Server<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody> = pallas.network.txsubmission.Server.new(mut sp)
+        let ids: Vec<pallas.network.txsubmission.EraTxId> = [pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 0u8) }, pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 1u8) }]
+        let txs: Vec<pallas.network.txsubmission.EraTxBody> = [pallas.network.txsubmission.EraTxBody { era: 6, cbor: [0, 0, 0] }, pallas.network.txsubmission.EraTxBody { era: 6, cbor: [1, 1, 1] }]
+
+        c.send_init(mut cp)?
+        assert c.state() == .Idle
+        s.wait_for_init(mut sp)?
+        assert (try s.wait_for_init(mut sp)) is .Err(.AlreadyInitialized)
+
+        s.acknowledge_and_request_tx_ids(mut sp, false, 0, 2)?
+        assert s.state() == .TxIdsNonBlocking
+        assert c.next_request(mut cp)? == .TxIdsNonBlocking { ack: 0, req: 2 }
+        assert c.state() == .TxIdsNonBlocking
+        let offer: Vec<pallas.network.txsubmission.TxIdAndSize<pallas.network.txsubmission.EraTxId>> = [pallas.network.txsubmission.TxIdAndSize { id: id.clone(), size: 3 } for id in ids]
+        c.reply_tx_ids(mut cp, offer.clone())?
+        assert c.state() == .Idle
+        assert s.receive_next_reply(mut sp)? == .TxIds(offer)
+        assert s.state() == .Idle
+
+        s.request_txs(mut sp, ids.clone())?
+        assert s.state() == .Txs
+        assert c.next_request(mut cp)? == .Txs(ids)
+        assert c.state() == .Txs
+        c.reply_txs(mut cp, txs.clone())?
+        assert s.receive_next_reply(mut sp)? == .Txs(txs)
+
+        s.acknowledge_and_request_tx_ids(mut sp, true, 2, 1)?
+        assert s.state() == .TxIdsBlocking
+        assert c.next_request(mut cp)? == .TxIds { ack: 2, req: 1 }
+        assert c.state() == .TxIdsBlocking
+        assert (try c.reply_tx_ids(mut cp, [])) is .Err(.InvalidOutbound)
+        c.send_done(mut cp)?
+        assert c.is_done()
+        assert s.receive_next_reply(mut sp)? == .Done
+        assert s.is_done()
+    }
+}
+
+test "a client that leaves requests for ids unanswered is given up on, unless they block" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c: pallas.network.txsubmission.Client<u64, u64> = pallas.network.txsubmission.Client.new(mut cp)
+        let s: pallas.network.txsubmission.Server<u64, u64> = pallas.network.txsubmission.Server.new(mut sp)
+        c.send_init(mut cp)?
+        s.wait_for_init(mut sp)?
+        s.acknowledge_and_request_tx_ids(mut sp, true, 0, 1)?
+        std.sim.Env.advance_ns(100_000 * SECOND)
+        let _ = c.next_request(mut cp)?
+        c.reply_tx_ids(mut cp, [pallas.network.txsubmission.TxIdAndSize { id: 1, size: 1 }])?
+        let _ = s.receive_next_reply(mut sp)?
+        s.acknowledge_and_request_tx_ids(mut sp, false, 0, 1)?
+        let start = std.sys.Clock.now()
+        assert (try s.receive_next_reply(mut sp)) is .Err(.Plexer(.Timeout))
+        assert std.sys.Clock.now() - start == 10 * SECOND
+    }
+}
+
+priv fn shared_peers() -> Vec<pallas.network.peersharing.PeerAddress> fails { std.Malformed } {
+    [
+        .V4 { ip: std.sys.Ipv4Addr.parse("127.0.0.1")?, port: 3_000 }
+        .V4 { ip: std.sys.Ipv4Addr.parse("192.0.2.146")?, port: 3_001 }
+        .V6 { ip: std.sys.Ipv6Addr.parse("::ffff:192.10.2.255")?, port: 8_000 }
+    ]
+}
+
+test "peer sharing server and client happy path" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.peersharing.Client.new(mut cp)
+        let s = pallas.network.peersharing.Server.new(mut sp)
+        c.send_share_request(mut cp, 3)?
+        assert s.recv_share_request(mut sp)? == .Some(3)
+        assert s.state() == .Busy(3)
+        s.send_peer_addresses(mut sp, shared_peers()?)?
+        assert s.state() == .Idle
+        assert c.recv_peer_addresses(mut cp)? == shared_peers()?
+
+        // More peers than asked for is a protocol violation.
+        c.send_share_request(mut cp, 2)?
+        assert s.recv_share_request(mut sp)? == .Some(2)
+        s.send_peer_addresses(mut sp, shared_peers()?)?
+        assert (try c.recv_peer_addresses(mut cp)) is .Err(.RequestedAmountMismatch)
+
+        c.send_done(mut cp)?
+        assert c.is_done()
+        assert s.recv_share_request(mut sp)? == .None
+        assert s.is_done()
+    }
+}
+
+test "keep-alive by hand" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.keepalive.Client.new(mut cp, 0xffff)
+        let s = pallas.network.keepalive.Server.new(mut sp)
+        for cookie in [0xffffu16, 0] {
+            c.send_keepalive_request(mut cp)?
+            assert c.state() == .Server(cookie)
+            s.keepalive_roundtrip(mut sp)?
+            c.recv_keepalive_response(mut cp)?
+            assert c.state() == .Client
+        }
+        c.send_keepalive_request(mut cp)?
+        s.recv_keepalive_request(mut sp)?
+        s.session.send(mut sp, pallas.network.keepalive.Message.ResponseKeepAlive(9))?
+        assert (try c.recv_keepalive_response(mut cp)) is .Err(.KeepAliveCookieMismatch)
+    }
+}
+
+test "tx monitor server and client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.txmonitor.Client.new(mut cp)
+        let s = pallas.network.txmonitor.Server.new(mut sp)
+        let id = pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 1u8) }
+        let tx = pallas.network.txmonitor.Tx { era: 6, cbor: [0x80] }
+        let sizes = pallas.network.txmonitor.MempoolSizeAndCapacity { capacity_in_bytes: 180_224, size_in_bytes: 1_000, number_of_txs: 3 }
+        let measures = pallas.network.txmonitor.MempoolMeasures {
+            number_of_txs: 3
+            measures: [pallas.network.txmonitor.Measure { name: "transaction_bytes", size: pallas.codec.Int.from_u64(1_000), capacity: pallas.codec.Int.from_u64(180_224) }]
+        }
+        // The server's side of each call goes out first, as one thread plays both parts.
+        let ahead: Vec<pallas.network.txmonitor.Message> = [
+            .Acquired(77)
+            .ResponseHasTx(true)
+            .ResponseNextTx(.Some(tx.clone()))
+            .ResponseNextTx(.None)
+            .ResponseSizeAndCapacity(sizes)
+            .ResponseMeasures(measures.clone())
+            .Acquired(78)
+        ]
+        for m in ahead { sp.send(s.session.channel(), pallas.codec.to_vec(m))? }
+
+        assert c.acquire(mut cp)? == 77
+        assert c.state() == .Acquired
+        assert c.query_has_tx(mut cp, id)?
+        assert c.query_next_tx(mut cp)? == .Some(tx.clone())
+        assert c.query_next_tx(mut cp)? == .None
+        assert c.query_size_and_capacity(mut cp)? == sizes
+        assert c.query_measures(mut cp)? == measures
+        assert c.acquire(mut cp)? == 78
+        c.release(mut cp)?
+        assert c.state() == .Idle
+        c.send_done(mut cp)?
+        assert c.is_done()
+
+        assert s.recv_next_request(mut sp)? == .Acquire
+        s.send_acquired(mut sp, 77)?
+        assert s.recv_next_request(mut sp)? == .HasTx(id.clone())
+        s.send_has_tx(mut sp, true)?
+        assert s.recv_next_request(mut sp)? == .NextTx
+        s.send_next_tx(mut sp, .Some(tx.clone()))?
+        assert s.recv_next_request(mut sp)? == .NextTx
+        s.send_next_tx(mut sp, .None)?
+        assert s.recv_next_request(mut sp)? == .SizeAndCapacity
+        s.send_size_and_capacity(mut sp, sizes)?
+        assert s.recv_next_request(mut sp)? == .Measures
+        s.send_measures(mut sp, measures.clone())?
+        assert s.recv_next_request(mut sp)? == .Acquire
+        s.send_acquired(mut sp, 78)?
+        assert s.recv_next_request(mut sp)? == .Release
+        assert s.recv_next_request(mut sp)? == .Done
+        assert s.is_done()
+    }
+}
+
+test "a monitor's answer to another question is refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.txmonitor.Client.new(mut cp)
+        let s = pallas.network.txmonitor.Server.new(mut sp)
+        sp.send(s.session.channel(), pallas.codec.to_vec(pallas.network.txmonitor.Message.Acquired(1)))?
+        sp.send(s.session.channel(), pallas.codec.to_vec(pallas.network.txmonitor.Message.ResponseHasTx(true)))?
+        let _ = c.acquire(mut cp)?
+        assert (try c.query_next_tx(mut cp)) is .Err(.InvalidInbound)
+    }
+}
+
+test "local state query server and client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.localstate.Client.new(mut cp)
+        let s = pallas.network.localstate.Server.new(mut sp)
+
+        for target in [pallas.network.localstate.Target.VolatileTip, .ImmutableTip, .Specific(on_chain(3))] {
+            c.send_acquire(mut cp, target)?
+            assert c.state() == .Acquiring
+            assert s.recv_while_idle(mut sp)? == .Some(target.clone())
+            s.send_acquired(mut sp)?
+            c.recv_while_acquiring(mut cp)?
+            assert c.state() == .Acquired
+
+            c.send_query(mut cp, pallas.codec.AnyCbor.of(1u64))?
+            assert s.recv_while_acquired(mut sp)? == .Query(pallas.codec.AnyCbor.of(1u64))
+            assert s.state() == .Querying
+            s.send_result(mut sp, pallas.codec.AnyCbor.of("mempool"))?
+            assert c.recv_while_querying(mut cp)?.into_decode<str>()? == "mempool"
+
+            c.send_reacquire(mut cp, .VolatileTip)?
+            assert s.recv_while_acquired(mut sp)? == .ReAcquire(.VolatileTip)
+            s.send_acquired(mut sp)?
+            c.recv_while_acquiring(mut cp)?
+            c.send_release(mut cp)?
+            assert s.recv_while_acquired(mut sp)? == .Release
+            assert s.state() == .Idle
+        }
+
+        let failures: Vec<(pallas.network.localstate.AcquireFailure, Error)> = [(.PointTooOld, .AcquirePointTooOld), (.PointNotOnChain, .AcquirePointNotFound)]
+        for f in failures {
+            c.send_acquire(mut cp, .Specific(.Origin))?
+            let _ = s.recv_while_idle(mut sp)?
+            s.send_failure(mut sp, f.0)?
+            let r = try c.recv_while_acquiring(mut cp)
+            assert r is .Err(e) && e == f.1
+            assert c.state() == .Idle
+        }
+        c.send_done(mut cp)?
+        assert s.recv_while_idle(mut sp)? == .None
+        assert s.is_done()
+    }
+}
+
+test "a query's result must be of the type asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c = pallas.network.localstate.Client.new(mut cp)
+        let s = pallas.network.localstate.Server.new(mut sp)
+        let ahead: Vec<pallas.network.localstate.Message> = [.Acquired, .Result(pallas.codec.AnyCbor.of(42u64)), .Result(pallas.codec.AnyCbor.of(42u64))]
+        for m in ahead { sp.send(s.session.channel(), pallas.codec.to_vec(m))? }
+        c.acquire(mut cp, .VolatileTip)?
+        let n: u64 = c.query(mut cp, 1u64)?
+        assert n == 42
+        let r = try c.query<u64, str>(mut cp, 1u64)
+        assert r is .Err(.InvalidCbor(_))
+        // The conversation itself is unharmed.
+        assert c.state() == .Acquired
+    }
+}
+
+test "local tx submission server and client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cp, sp) = pallas.network.multiplexer.sim_pair()?
+        defer cp.close()
+        defer sp.close()
+        let c: pallas.network.localtxsubmission.Client<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor> = pallas.network.localtxsubmission.Client.new(mut cp)
+        let s: pallas.network.localtxsubmission.Server<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor> = pallas.network.localtxsubmission.Server.new(mut sp)
+        let tx = pallas.network.localtxsubmission.EraTx { era: 6, cbor: [0x84, 0xa0, 0xa0, 0xf5, 0xf6] }
+        let why = pallas.codec.AnyCbor.of("bad inputs")
+
+        c.send_submit_tx(mut cp, tx.clone())?
+        assert c.state() == .Busy
+        assert s.recv_next_request(mut sp)? == .Submit(tx.clone())
+        s.send_submit_tx_response(mut sp, .Accepted)?
+        assert c.recv_submit_tx_response(mut cp)? == .Accepted
+        c.send_submit_tx(mut cp, tx.clone())?
+        assert s.recv_next_request(mut sp)? == .Submit(tx.clone())
+        s.send_submit_tx_response(mut sp, .Rejected(why.clone()))?
+        assert c.recv_submit_tx_response(mut cp)? == .Rejected(why)
+        c.terminate_gracefully(mut cp)?
+        assert c.is_done()
+        assert s.recv_next_request(mut sp)? == .Done
+        assert s.is_done()
+    }
+}

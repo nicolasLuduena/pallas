@@ -1,0 +1,169 @@
+/// Local message submission (n2c protocol 14 of a DMQ node, CIP-137): hand a signed message to the
+/// node for diffusion. The protocol is [[pallas.network.localtxsubmission]] with [[DmqMsg]] for
+/// transactions.
+///
+/// Decoding checks the sizes CIP-137 fixes and nothing else: signatures, certificates, expiry and
+/// [[DmqMsg.has_valid_id]] are for the receiver to verify.
+namespace pallas.network.localmsgsubmission
+
+/// Sizes CIP-137 fixes, in bytes.
+pub const MSG_ID_SIZE: u64 = 32
+pub const KES_SIGNATURE_SIZE: u64 = 448
+pub const KES_VK_SIZE: u64 = 32
+pub const CERT_SIGNATURE_SIZE: u64 = 64
+pub const COLD_VK_SIZE: u64 = 32
+
+/// Network magic of the Mithril DMQ networks.
+pub const MITHRIL_PREVIEW_MAGIC: u64 = 2_147_483_650
+pub const MITHRIL_PREPROD_MAGIC: u64 = 2_147_483_649
+pub const MITHRIL_MAINNET_MAGIC: u64 = 2_912_307_721
+
+/// The signed part of a message.
+@derive(Eq, Show)
+pub struct DmqMsgPayload {
+    pub msg_body: Vec<u8>
+    /// The KES period at which the signature was made.
+    pub kes_period: u64
+    /// When the message expires, in Unix seconds.
+    pub expires_at: u32
+}
+
+/// What the KES key signs.
+pub fn DmqMsgPayload.bytes_to_sign(p: DmqMsgPayload) -> Vec<u8> { pallas.codec.to_vec(p) }
+
+/// The id a message with this payload must have: the hash of what is signed.
+pub fn DmqMsgPayload.id(p: DmqMsgPayload) -> pallas.crypto.Hash32 { pallas.crypto.Hasher256.hash_cbor(p) }
+
+impl pallas.codec.Cbor for DmqMsgPayload {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(3)
+        e.bytes(x.msg_body)
+        e.u64(x.kes_period)
+        e.u64(x.expires_at.to_u64())
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 3)?
+        let msg_body = pallas.network.wire.bytes(mut d, data)?
+        let kes_period = d.u64(data)?
+        DmqMsgPayload { msg_body, kes_period, expires_at: d.u32(data)? }
+    }
+}
+
+@derive(Eq, Show)
+pub struct DmqMsgOperationalCertificate {
+    pub kes_vk: Vec<u8>
+    pub issue_number: u64
+    pub start_kes_period: u64
+    pub cert_sig: Vec<u8>
+}
+
+impl pallas.codec.Cbor for DmqMsgOperationalCertificate {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        e.bytes(x.kes_vk)
+        e.u64(x.issue_number)
+        e.u64(x.start_kes_period)
+        e.bytes(x.cert_sig)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 4)?
+        let kes_vk = sized_bytes(mut d, data, KES_VK_SIZE)?
+        let issue_number = d.u64(data)?
+        let start_kes_period = d.u64(data)?
+        DmqMsgOperationalCertificate { kes_vk, issue_number, start_kes_period, cert_sig: sized_bytes(mut d, data, CERT_SIGNATURE_SIZE)? }
+    }
+}
+
+@derive(Eq, Show)
+pub struct DmqMsg {
+    pub msg_id: Vec<u8>
+    pub msg_payload: DmqMsgPayload
+    pub kes_signature: Vec<u8>
+    pub operational_certificate: DmqMsgOperationalCertificate
+    pub cold_verification_key: Vec<u8>
+}
+
+/// Whether the message carries the id its payload calls for.
+pub fn DmqMsg.has_valid_id(m: DmqMsg) -> bool { m.msg_id == m.msg_payload.id().bytes }
+
+impl pallas.codec.Cbor for DmqMsg {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(5)
+        e.bytes(x.msg_id)
+        pallas.codec.Cbor.encode(x.msg_payload, mut e)
+        e.bytes(x.kes_signature)
+        pallas.codec.Cbor.encode(x.operational_certificate, mut e)
+        e.bytes(x.cold_verification_key)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.network.wire.array_of(mut d, data, 5)?
+        let msg_id = sized_bytes(mut d, data, MSG_ID_SIZE)?
+        let msg_payload: DmqMsgPayload = pallas.codec.Cbor.decode(mut d, data)?
+        let kes_signature = sized_bytes(mut d, data, KES_SIGNATURE_SIZE)?
+        let operational_certificate: DmqMsgOperationalCertificate = pallas.codec.Cbor.decode(mut d, data)?
+        DmqMsg { msg_id, msg_payload, kes_signature, operational_certificate, cold_verification_key: sized_bytes(mut d, data, COLD_VK_SIZE)? }
+    }
+}
+
+priv fn sized_bytes(mut d: pallas.codec.Decoder, data: [u8], size: u64) -> Vec<u8> fails { pallas.codec.Error } {
+    let at = d
+    let b = pallas.network.wire.bytes(mut d, data)?
+    if b.len() != size { fail at.error("expected $size bytes, found ${b.len()}") }
+    b
+}
+
+@derive(Eq)
+pub enum DmqMsgRejectReason {
+    Invalid(str)
+    AlreadyReceived
+    Expired
+    Other(str)
+}
+
+impl std.Show for DmqMsgRejectReason {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Invalid(why) => s.push("Invalid: $why")
+            .AlreadyReceived => s.push("Already received")
+            .Expired => s.push("Expired")
+            .Other(why) => s.push("Other: $why")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for DmqMsgRejectReason {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Invalid(why) => {
+                pallas.network.wire.open_label(mut e, 2, 0)
+                e.text(why)
+            }
+            .AlreadyReceived => pallas.network.wire.open_label(mut e, 1, 1)
+            .Expired => pallas.network.wire.open_label(mut e, 1, 2)
+            .Other(why) => {
+                pallas.network.wire.open_label(mut e, 2, 3)
+                e.text(why)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let at = d
+        match pallas.network.wire.open_message(mut d, data)? {
+            (2, 0) => .Invalid(pallas.network.wire.text(mut d, data)?)
+            (1, 1) => .AlreadyReceived
+            (1, 2) => .Expired
+            (2, 3) => .Other(pallas.network.wire.text(mut d, data)?)
+            _ => fail at.error("unknown reject reason")
+        }
+    }
+}
+
+pub fn client(mut p: pallas.network.multiplexer.Plexer) -> pallas.network.localtxsubmission.Client<DmqMsg, DmqMsgRejectReason> {
+    let channel = p.subscribe_client(pallas.network.PROTOCOL_N2C_MSG_SUBMISSION, pallas.network.localtxsubmission.INGRESS_LIMIT)
+    pallas.network.localtxsubmission.client_on(channel)
+}
+
+pub fn server(mut p: pallas.network.multiplexer.Plexer) -> pallas.network.localtxsubmission.Server<DmqMsg, DmqMsgRejectReason> {
+    let channel = p.subscribe_server(pallas.network.PROTOCOL_N2C_MSG_SUBMISSION, pallas.network.localtxsubmission.INGRESS_LIMIT)
+    pallas.network.localtxsubmission.server_on(channel)
+}

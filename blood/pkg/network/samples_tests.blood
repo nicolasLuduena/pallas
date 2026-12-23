@@ -1,0 +1,261 @@
+/// One value or more of every message, written by us and checked against its CDDL: the bytes in
+/// `vectors/cddl_samples.txt` are the ones `oracle/network_cddl` found valid.
+namespace pallas.network
+
+/// Where the item at `at` starts its content: the end of its head, or of its string.
+priv fn past_head(b: [u8], at: u64) -> u64 {
+    let info = b[at].to_u64() % 32
+    let width: u64 = if info < 24 || info == 31 { 0 } else { 1 << (info - 24) }
+    let n = info
+    if width > 0 {
+        n = 0
+        for i in 0..width { n = n * 256 + b[at + 1 + i].to_u64() }
+    }
+    let major = b[at] >> 5
+    at + 1 + width + (if major == 2 || major == 3 { n } else { 0 })
+}
+
+/// Where every item of `b` starts and ends, the nested ones too.
+priv fn items(b: [u8]) -> Vec<(u64, u64)> fails { pallas.codec.Error } {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != 0xff {
+            // `Decoder.skip` finds the end, so it is known to be a whole item.
+            let d = pallas.codec.Decoder.new(b[at..])?
+            d.skip(b[at..])?
+            out.push((at, at + d.at()))
+        }
+        at = past_head(b, at)
+    }
+    out
+}
+
+/// `b` with `middle` in place of the bytes from `from_` to `to`.
+priv fn spliced(b: [u8], from_: u64, to: u64, middle: [u8]) -> Vec<u8> {
+    let out = b[..from_].to_vec()
+    out.append_copy(middle.to_vec())
+    out.append_copy(b[to..].to_vec())
+    out
+}
+
+/// `x` in hex under the name of its schema, after checking that it reads back whole and that no
+/// part of it does, nor with a stray break in place of any item or before it.
+priv fn sample<M: pallas.codec.Cbor + Eq>(schema: str, x: M) -> str needs { std.test.Asserts } fails { pallas.codec.Error } {
+    let bytes = pallas.codec.to_vec(x)
+    assert pallas.codec.decode_full<M>(bytes)? == x
+    for n in 0..bytes.len() {
+        assert (try pallas.codec.decode_full<M>(bytes.view_of()[..n])).is_err()
+    }
+    for item in items(bytes)? {
+        for to in [item.0, item.1] {
+            assert (try pallas.codec.decode_full<M>(spliced(bytes, item.0, to, b"\xff"))).is_err()
+        }
+    }
+    "$schema ${std.enc.hex_str(bytes)}"
+}
+
+priv fn table_of(from_: u64, to: u64) -> pallas.network.handshake.VersionTable<pallas.codec.AnyCbor> {
+    let values: Vec<(u64, pallas.network.handshake.n2n.VersionData)> = []
+    for v in from_..to + 1 {
+        let flagged = v >= 11
+        values.push((v, pallas.network.handshake.n2n.VersionData {
+            network_magic: MAINNET_MAGIC
+            initiator_only_diffusion_mode: v % 2 == 0
+            peer_sharing: if flagged { .Some(1) } else { .None }
+            query: if flagged { .Some(false) } else { .None }
+            peras_support: if v >= 17 { .Some(true) } else { .None }
+        }))
+    }
+    let t: pallas.network.handshake.VersionTable<pallas.network.handshake.n2n.VersionData> = pallas.network.handshake.VersionTable { values }
+    t.to_wire()
+}
+
+priv fn handshakes(mut out: Vec<str>) needs { std.test.Asserts } fails { pallas.codec.Error } {
+    let ranges: Vec<(str, u64, u64)> = [("handshake-v7", 7, 10), ("handshake-v11", 11, 12), ("handshake-v13", 13, 14), ("handshake-v14", 14, 17)]
+    for r in ranges {
+        let t = table_of(r.1, r.2)
+        out.push(sample(r.0, pallas.network.handshake.Message.Propose(t.clone()))?)
+        for v in t.values { out.push(sample(r.0, pallas.network.handshake.Message.Accept { version: v.0, data: v.1.clone() })?) }
+        if r.1 > 7 { out.push(sample(r.0, pallas.network.handshake.Message.QueryReply(t.clone()))?) }
+        out.push(sample(r.0, pallas.network.handshake.Message.Refuse(.VersionMismatch([r.1, r.2])))?)
+        out.push(sample(r.0, pallas.network.handshake.Message.Refuse(.HandshakeDecodeError { version: r.1, message: "peerSharing" }))?)
+        out.push(sample(r.0, pallas.network.handshake.Message.Refuse(.Refused { version: r.2, message: "network magic mismatch" }))?)
+    }
+    let local: pallas.network.handshake.VersionTable<pallas.network.handshake.n2c.VersionData> = pallas.network.handshake.VersionTable {
+        values: [(v, pallas.network.handshake.n2c.VersionData.new(PREVIEW_MAGIC, .Some(v == 32_792))) for v in 32_791..32_793]
+    }
+    let t = local.to_wire()
+    out.push(sample("handshake-node-to-client", pallas.network.handshake.Message.Propose(t.clone()))?)
+    out.push(sample("handshake-node-to-client", pallas.network.handshake.Message.QueryReply(t.clone()))?)
+    for v in t.values { out.push(sample("handshake-node-to-client", pallas.network.handshake.Message.Accept { version: v.0, data: v.1.clone() })?) }
+    out.push(sample("handshake-node-to-client", pallas.network.handshake.Message.Refuse(.VersionMismatch([32_791])))?)
+}
+
+priv fn chain_messages<C: std.Clone>(contents: Vec<C>) -> Vec<pallas.network.chainsync.Message<C>> {
+    let p = Point.new(1_654_413, Vec.filled(32, 0x7du8))
+    let tip = pallas.network.chainsync.Tip { point: Point.new(std.u64.MAX, Vec.filled(32, 1u8)), block_number: std.u64.MAX }
+    let genesis = pallas.network.chainsync.Tip { point: .Origin, block_number: 0 }
+    let all: Vec<pallas.network.chainsync.Message<C>> = [
+        .RequestNext
+        .AwaitReply
+        .RollBackward { point: p.clone(), tip: tip.clone() }
+        .RollBackward { point: .Origin, tip: genesis.clone() }
+        .FindIntersect([])
+        .FindIntersect([p.clone(), .Origin])
+        .IntersectFound { point: p.clone(), tip: tip.clone() }
+        .IntersectNotFound(genesis.clone())
+        .Done
+    ]
+    for c in contents { all.push(.RollForward { content: c.clone(), tip: tip.clone() }) }
+    all
+}
+
+priv fn node_to_node(mut out: Vec<str>) needs { std.test.Asserts } fails { pallas.codec.Error, std.Malformed } {
+    for schema in ["chain-sync", "blueprint-chainsync"] {
+        let headers: Vec<pallas.network.chainsync.HeaderContent> = [
+            .Byron { prefix: (0, 83), cbor: [0x80] }
+            .Byron { prefix: (1, 0xffff_ffff), cbor: [0x80] }
+            .Later { variant: 1, cbor: [0x82, 0x80, 0x40] }
+            .Later { variant: 6, cbor: [] }
+        ]
+        for m in chain_messages(headers) { out.push(sample(schema, m)?) }
+    }
+    let blocks: Vec<pallas.network.chainsync.BlockContent> = [pallas.network.chainsync.BlockContent { cbor: [0x82, 0x07, 0x80] }]
+    for m in chain_messages(blocks) { out.push(sample("chain-sync", m)?) }
+
+    let p = Point.new(7, Vec.filled(32, 2u8))
+    let fetches: Vec<pallas.network.blockfetch.Message> = [
+        .RequestRange(pallas.network.blockfetch.Range { first: .Origin, last: p.clone() })
+        .ClientDone
+        .StartBatch
+        .NoBlocks
+        .Block([0x82, 0x07, 0x80])
+        .BatchDone
+    ]
+    for m in fetches {
+        out.push(sample("block-fetch", m)?)
+        out.push(sample("blueprint-blockfetch", m)?)
+    }
+
+    for m in [pallas.network.keepalive.Message.KeepAlive(0), .KeepAlive(0xffff), .ResponseKeepAlive(256), .Done] { out.push(sample("keep-alive", m)?) }
+
+    let peers: Vec<pallas.network.peersharing.Message> = [
+        .ShareRequest(0)
+        .ShareRequest(255)
+        .SharePeers([])
+        .SharePeers([.V4 { ip: std.sys.Ipv4Addr.parse("192.0.2.146")?, port: 3_001 }, .V6 { ip: std.sys.Ipv6Addr.parse("2001:db8::1")?, port: 0xffff }])
+        .Done
+    ]
+    for m in peers { out.push(sample("peer-sharing-v14", m)?) }
+
+    let byron_id = pallas.network.txsubmission.EraTxId { era: 0, byron_kind: 3, id: Vec.filled(32, 3u8) }
+    let id = pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 4u8) }
+    let txs: Vec<pallas.network.txsubmission.Message<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>> = [
+        .Init
+        .RequestTxIds { blocking: true, ack: 0, req: 0xffff }
+        .RequestTxIds { blocking: false, ack: 3, req: 0 }
+        .ReplyTxIds([])
+        .ReplyTxIds([pallas.network.txsubmission.TxIdAndSize { id: byron_id.clone(), size: 0 }, pallas.network.txsubmission.TxIdAndSize { id: id.clone(), size: 0xffff_ffff }])
+        .RequestTxs([])
+        .RequestTxs([byron_id.clone(), id.clone()])
+        .ReplyTxs([])
+        .ReplyTxs([pallas.network.txsubmission.EraTxBody { era: 0, cbor: [0x82, 0x00, 0x80] }, pallas.network.txsubmission.EraTxBody { era: 6, cbor: [0x84, 0xa0, 0xa0, 0xf5, 0xf6] }])
+        .Done
+    ]
+    for m in txs {
+        out.push(sample("tx-submission2", m)?)
+        out.push(sample("blueprint-txsubmission2", m)?)
+    }
+}
+
+priv fn node_to_client(mut out: Vec<str>) needs { std.test.Asserts } fails { pallas.codec.Error } {
+    let p = Point.new(7, Vec.filled(32, 2u8))
+    let any = pallas.codec.AnyCbor { raw: [0x82, 0x00, 0x9f, 0x18, 0x01, 0xff] }
+    let queries: Vec<pallas.network.localstate.Message> = [
+        .Acquire(.Specific(p.clone()))
+        .Acquire(.VolatileTip)
+        .Acquire(.ImmutableTip)
+        .Acquired
+        .Failure(.PointTooOld)
+        .Failure(.PointNotOnChain)
+        .Query(any.clone())
+        .Result(any.clone())
+        .ReAcquire(.Specific(.Origin))
+        .ReAcquire(.VolatileTip)
+        .ReAcquire(.ImmutableTip)
+        .Release
+        .Done
+    ]
+    for m in queries { out.push(sample("local-state-query", m)?) }
+
+    let id = pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 4u8) }
+    let number = pallas.codec.Int.from_u64(180_224)
+    let monitors: Vec<pallas.network.txmonitor.Message> = [
+        .Done
+        .Acquire
+        .Acquired(std.u64.MAX)
+        .Release
+        .RequestNextTx
+        .ResponseNextTx(.None)
+        .ResponseNextTx(.Some(pallas.network.txmonitor.Tx { era: 6, cbor: [0x84, 0xa0, 0xa0, 0xf5, 0xf6] }))
+        .RequestHasTx(id)
+        .ResponseHasTx(false)
+        .ResponseHasTx(true)
+        .RequestSizeAndCapacity
+        .ResponseSizeAndCapacity(pallas.network.txmonitor.MempoolSizeAndCapacity { capacity_in_bytes: 0xffff_ffff, size_in_bytes: 1, number_of_txs: 0 })
+        .RequestMeasures
+        .ResponseMeasures(pallas.network.txmonitor.MempoolMeasures { number_of_txs: 0, measures: [] })
+        .ResponseMeasures(pallas.network.txmonitor.MempoolMeasures {
+            number_of_txs: 9
+            measures: [
+                pallas.network.txmonitor.Measure { name: "ex_units_memory", size: pallas.codec.Int.from_i64(-1), capacity: number }
+                pallas.network.txmonitor.Measure { name: "transaction_bytes", size: number, capacity: number }
+            ]
+        })
+    ]
+    for m in monitors { out.push(sample("local-tx-monitor", m)?) }
+
+    // The specification's own CDDL has an integer for the reason.
+    let submissions: Vec<pallas.network.localtxsubmission.Message<pallas.network.localtxsubmission.EraTx, u64>> = [
+        .SubmitTx(pallas.network.localtxsubmission.EraTx { era: 6, cbor: [0x84, 0xa0, 0xa0, 0xf5, 0xf6] })
+        .AcceptTx
+        .RejectTx(3)
+        .Done
+    ]
+    for m in submissions { out.push(sample("local-tx-submission", m)?) }
+
+    let msg = pallas.network.localmsgsubmission.fake_msg(5)
+    let messages: Vec<pallas.network.localtxsubmission.Message<pallas.network.localmsgsubmission.DmqMsg, pallas.network.localmsgsubmission.DmqMsgRejectReason>> = [
+        .SubmitTx(msg.clone())
+        .AcceptTx
+        .RejectTx(.Invalid("KES"))
+        .RejectTx(.AlreadyReceived)
+        .RejectTx(.Expired)
+        .RejectTx(.Other(""))
+        .Done
+    ]
+    for m in messages { out.push(sample("local-msg-submission", m)?) }
+
+    let notices: Vec<pallas.network.localmsgnotification.Message> = [
+        .RequestMessagesNonBlocking
+        .RequestMessagesBlocking
+        .ReplyMessagesNonBlocking { msgs: [], has_more: false }
+        .ReplyMessagesNonBlocking { msgs: [msg.clone(), msg.clone()], has_more: true }
+        .ReplyMessagesBlocking([msg.clone()])
+        .ClientDone
+    ]
+    for m in notices { out.push(sample("local-msg-notification", m)?) }
+}
+
+test "every message is what its CDDL describes" {
+    provide { std.sys.Host } {
+        let out: Vec<str> = []
+        handshakes(mut out)?
+        node_to_node(mut out)?
+        node_to_client(mut out)?
+        let valid = std.sys.Fs.read_text("pkg/network/vectors/cddl_samples.txt")?
+        for line in out { if !valid.contains("$line\n") { std.sys.Stdio.eprintln("not validated: $line") } }
+        assert "${std.text.join(out, "\n")}\n" == valid
+    }
+}

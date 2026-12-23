@@ -1,0 +1,88 @@
+/// Constants and types the mini-protocols share.
+namespace pallas.network
+
+/// Well-known magic for legacy testnet.
+pub const TESTNET_MAGIC: u64 = 1_097_911_063
+/// Well-known magic for mainnet.
+pub const MAINNET_MAGIC: u64 = 764_824_073
+/// Well-known magic for preview.
+pub const PREVIEW_MAGIC: u64 = 2
+/// Well-known magic for pre-production.
+pub const PREPROD_MAGIC: u64 = 1
+/// Alias of [[PREPROD_MAGIC]].
+pub const PRE_PRODUCTION_MAGIC: u64 = 1
+/// Well-known magic for SanchoNet.
+pub const SANCHONET_MAGIC: u64 = 4
+
+/// Nanoseconds in a second.
+pub const SECOND: u64 = 1_000_000_000
+
+/// What moving messages over a socket needs: the socket, readiness and the clock.
+pub bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Bit set in the protocol id of every segment a client (initiator) sends.
+pub const PROTOCOL_CLIENT: u16 = 0
+/// Bit set in the protocol id of every segment a server (responder) sends.
+pub const PROTOCOL_SERVER: u16 = 0x8000
+
+pub const PROTOCOL_N2N_HANDSHAKE: u16 = 0
+pub const PROTOCOL_N2N_CHAIN_SYNC: u16 = 2
+pub const PROTOCOL_N2N_BLOCK_FETCH: u16 = 3
+pub const PROTOCOL_N2N_TX_SUBMISSION: u16 = 4
+pub const PROTOCOL_N2N_KEEP_ALIVE: u16 = 8
+pub const PROTOCOL_N2N_PEER_SHARING: u16 = 10
+pub const PROTOCOL_N2C_HANDSHAKE: u16 = 0
+pub const PROTOCOL_N2C_CHAIN_SYNC: u16 = 5
+pub const PROTOCOL_N2C_TX_SUBMISSION: u16 = 6
+pub const PROTOCOL_N2C_STATE_QUERY: u16 = 7
+pub const PROTOCOL_N2C_TX_MONITOR: u16 = 9
+pub const PROTOCOL_N2C_MSG_SUBMISSION: u16 = 14
+pub const PROTOCOL_N2C_MSG_NOTIFICATION: u16 = 15
+
+/// A point in the chain: the origin, or the slot and header hash of a block.
+@derive(Eq, Hash)
+pub enum Point {
+    Origin
+    Specific { slot: u64, hash: Vec<u8> }
+}
+
+pub fn Point.new(slot: u64, move hash: Vec<u8>) -> Point { .Specific { slot, hash } }
+
+pub fn Point.slot_or_default(p: Point) -> u64 {
+    match p {
+        .Origin => 0
+        .Specific { slot, .. } => slot
+    }
+}
+
+impl std.Show for Point {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Origin => s.push("Origin")
+            .Specific { slot, hash } => s.push("($slot, ${std.enc.hex_str(hash)})")
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Point {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Origin => e.array(0)
+            .Specific { slot, hash } => {
+                e.array(2)
+                e.u64(slot)
+                e.bytes(hash)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        match d.array(data)? {
+            .Some(0) => .Origin
+            .Some(2) => {
+                let slot = d.u64(data)?
+                .Specific { slot, hash: pallas.network.wire.hash32(mut d, data)? }
+            }
+            _ => fail d.error("can't decode Point from array of size")
+        }
+    }
+}

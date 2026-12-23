@@ -1,0 +1,418 @@
+/// One value per connection that holds the plexer, the agents of every protocol it speaks and the
+/// version agreed on. Each constructor connects, runs the handshake and closes again on failure.
+///
+/// A connection belongs to one task. Call an agent with the connection's plexer:
+/// `peer.chainsync.request_next(mut peer.plexer)`. While a call waits, keep-alive runs, and the
+/// other protocols' messages queue up to their ingress limits. A server that must react to whichever
+/// protocol speaks first waits with `next`.
+///
+/// Every connection must be closed.
+namespace pallas.network.facades
+
+/// How often [[PeerClient]] sends a keep-alive.
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: u64 = 20 * pallas.network.SECOND
+
+/// How long a client that connected may take for the handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: u64 = 10 * pallas.network.SECOND
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Error connecting or accepting a bearer.
+    ConnectFailure(pallas.network.multiplexer.Error)
+    HandshakeProtocol(pallas.network.Error)
+    /// The two sides have no acceptable version in common.
+    IncompatibleVersion(pallas.network.handshake.RefuseReason)
+    /// The client only wanted to know our versions, and has been told.
+    QueryAnswered
+    /// The system gave no random bytes.
+    NoRandomness(std.os.Errno)
+}
+
+priv fn connected(move b: pallas.network.multiplexer.Bearer) -> pallas.network.multiplexer.Plexer needs { pallas.network.Io } fails { Error } {
+    let p = pallas.network.multiplexer.Plexer.new(move b) catch { e => fail .ConnectFailure(e) }
+    p.set_segment_time_limit(DEFAULT_HANDSHAKE_TIMEOUT)
+    p
+}
+
+/// Closes `p` and passes the failure on, or returns both.
+priv fn keep_open<T>(move p: pallas.network.multiplexer.Plexer, move r: Result<T, Error>) -> (pallas.network.multiplexer.Plexer, T) needs { pallas.network.Io } fails { Error } {
+    match move r {
+        .Ok(x) => {
+            p.set_segment_time_limit(pallas.network.multiplexer.SEGMENT_TIME_LIMIT)
+            (move p, move x)
+        }
+        .Err(e) => {
+            p.close()
+            fail e
+        }
+    }
+}
+
+/// Proposes `versions` and returns the one agreed on.
+priv fn propose<D: pallas.network.handshake.VersionData + pallas.codec.Cbor + std.Clone>(mut p: pallas.network.multiplexer.Plexer, move versions: pallas.network.handshake.VersionTable<D>) -> (u64, D)
+    needs { pallas.network.Io } fails { Error } {
+    let c: pallas.network.handshake.Client<D> = pallas.network.handshake.Client.new(mut p)
+    let r = c.handshake(mut p, move versions) catch { e => fail .HandshakeProtocol(e) }
+    match r {
+        .Accepted { version, data } => (version, data.clone())
+        .Rejected(reason) => fail .IncompatibleVersion(reason.clone())
+        .QueryReply(_) => fail .HandshakeProtocol(.InvalidInbound)
+    }
+}
+
+/// Asks which versions the server knows, and closes.
+priv fn query<D: pallas.network.handshake.VersionData + pallas.codec.Cbor + std.Clone>(move b: pallas.network.multiplexer.Bearer, move versions: pallas.network.handshake.VersionTable<D>) -> pallas.network.handshake.VersionTable<D>
+    needs { pallas.network.Io } fails { Error } {
+    let p = connected(move b)?
+    defer p.close()
+    let c: pallas.network.handshake.Client<D> = pallas.network.handshake.Client.new(mut p)
+    let r = c.handshake(mut p, move versions) catch { e => fail .HandshakeProtocol(e) }
+    match r {
+        .QueryReply(table) => table.clone()
+        .Rejected(reason) => fail .IncompatibleVersion(reason.clone())
+        .Accepted { .. } => fail .HandshakeProtocol(.InvalidInbound)
+    }
+}
+
+/// Runs the server's side of the handshake within `deadline_ns` and returns the version agreed on.
+priv fn receive<D: pallas.network.handshake.VersionData + pallas.codec.Cbor + std.Clone>(mut p: pallas.network.multiplexer.Plexer, versions: pallas.network.handshake.VersionTable<D>, deadline_ns: u64) -> (u64, D)
+    needs { pallas.network.Io } fails { Error } {
+    let s: pallas.network.handshake.Server<D> = pallas.network.handshake.Server.new(mut p)
+    s.session.set_next_time_limit(.Some(deadline_ns))
+    let r = s.handshake_negotiated(mut p, versions) catch { e => fail .HandshakeProtocol(e) }
+    match r {
+        .Accepted { version, data } => (version, data.clone())
+        .Refused(reason) => fail .IncompatibleVersion(reason.clone())
+        .Queried => fail .QueryAnswered
+    }
+}
+
+/// Subscribes the servers to messages, whichever comes first.
+priv fn listen<S: pallas.network.Phase>(mut s: pallas.network.Session<S>, mut p: pallas.network.multiplexer.Plexer) needs { pallas.network.Io } fails { Error } {
+    s.listen(mut p) catch { e => fail .HandshakeProtocol(e) }
+}
+
+/// A node-to-node connection we opened.
+pub linear struct PeerClient {
+    pub plexer: pallas.network.multiplexer.Plexer
+    pub chainsync: pallas.network.chainsync.Client<pallas.network.chainsync.HeaderContent>
+    pub blockfetch: pallas.network.blockfetch.Client
+    pub txsubmission: pallas.network.txsubmission.Client<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>
+    pub peersharing: pallas.network.peersharing.Client
+    /// The version agreed on, and its parameters.
+    pub version: (u64, pallas.network.handshake.n2n.VersionData)
+}
+
+/// Connects to `host`, a name or an address, as an initiator-only peer.
+pub fn PeerClient.connect(host: str, port: u16, magic: u64) -> PeerClient
+    needs { pallas.network.Io, std.sys.Dns, std.sys.Random } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_host(host, port, .None) catch { e => fail .ConnectFailure(e) }
+    PeerClient.over(move b, magic)?
+}
+
+/// The same over a connected bearer.
+pub fn PeerClient.over(move b: pallas.network.multiplexer.Bearer, magic: u64) -> PeerClient
+    needs { pallas.network.Io, std.sys.Random } fails { Error } {
+    let drawn = try random_bytes()
+    let p = connected(move b)?
+    let agreed = try {
+        let random = drawn?
+        let version = propose(mut p, pallas.network.handshake.n2n.v7_and_above(magic))?
+        (random, version)
+    }
+    let (plexer, (random, version)) = keep_open(move p, move agreed)?
+    let chainsync = pallas.network.chainsync.Client.n2n(mut plexer, .Some(pallas.network.chainsync.must_reply_time_limit(random)))
+    let blockfetch = pallas.network.blockfetch.Client.new(mut plexer)
+    let txsubmission: pallas.network.txsubmission.Client<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody> = pallas.network.txsubmission.Client.new(mut plexer)
+    let peersharing = pallas.network.peersharing.Client.new(mut plexer)
+    plexer.start_keepalive(DEFAULT_KEEP_ALIVE_INTERVAL, (random >> 48).to_u16())
+    PeerClient { plexer, chainsync, blockfetch, txsubmission, peersharing, version }
+}
+
+priv fn random_bytes() -> u64 needs { std.sys.Random } fails { Error } {
+    let b = std.sys.Random.bytes(8) catch { e => fail .NoRandomness(e) }
+    let n: u64 = 0
+    for x in b { n = (n << 8) | x.to_u64() }
+    n
+}
+
+/// Asks a peer which versions it knows.
+pub fn PeerClient.handshake_query(host: str, port: u16, magic: u64) -> pallas.network.handshake.VersionTable<pallas.network.handshake.n2n.VersionData>
+    needs { pallas.network.Io, std.sys.Dns } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_host(host, port, .None) catch { e => fail .ConnectFailure(e) }
+    PeerClient.query_over(move b, magic)?
+}
+
+/// The same over a connected bearer.
+pub fn PeerClient.query_over(move b: pallas.network.multiplexer.Bearer, magic: u64) -> pallas.network.handshake.VersionTable<pallas.network.handshake.n2n.VersionData>
+    needs { pallas.network.Io } fails { Error } {
+    query(move b, pallas.network.handshake.n2n.v7_and_above_with_query(magic, true))?
+}
+
+pub fn PeerClient.close(move c: PeerClient) needs { pallas.network.Io } {
+    let PeerClient { plexer, .. } = move c
+    plexer.close()
+}
+
+/// A node-to-node protocol a client may speak first on.
+@derive(Copy, Eq, Show)
+pub enum PeerProtocol {
+    ChainSync
+    BlockFetch
+    TxSubmission
+    PeerSharing
+}
+
+/// A node-to-node connection a peer opened. Keep-alive requests are answered on the side.
+pub linear struct PeerServer {
+    pub plexer: pallas.network.multiplexer.Plexer
+    pub chainsync: pallas.network.chainsync.Server<pallas.network.chainsync.HeaderContent>
+    pub blockfetch: pallas.network.blockfetch.Server
+    pub txsubmission: pallas.network.txsubmission.Server<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody>
+    pub peersharing: pallas.network.peersharing.Server
+    /// The version agreed on, and its parameters.
+    pub version: (u64, pallas.network.handshake.n2n.VersionData)
+}
+
+/// Takes the next connection on a TCP `listener`. The handshake must end within `deadline_ns` of
+/// the peer connecting.
+pub fn PeerServer.accept(listener: std.os.Fd, magic: u64, deadline_ns: u64) -> PeerServer
+    needs { pallas.network.Io } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.accept_tcp(listener) catch { e => fail .ConnectFailure(e) }
+    PeerServer.over(move b, magic, deadline_ns)?
+}
+
+/// The same over a connected bearer.
+pub fn PeerServer.over(move b: pallas.network.multiplexer.Bearer, magic: u64, deadline_ns: u64) -> PeerServer
+    needs { pallas.network.Io } fails { Error } {
+    let p = connected(move b)?
+    let opened = try {
+        let version = receive(mut p, pallas.network.handshake.n2n.v7_and_above(magic), deadline_ns)?
+        let chainsync = pallas.network.chainsync.Server.n2n(mut p)
+        let blockfetch = pallas.network.blockfetch.Server.new(mut p)
+        let txsubmission: pallas.network.txsubmission.Server<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody> = pallas.network.txsubmission.Server.new(mut p)
+        let peersharing = pallas.network.peersharing.Server.new(mut p)
+        listen(mut chainsync.session, mut p)?
+        listen(mut blockfetch.session, mut p)?
+        listen(mut txsubmission.session, mut p)?
+        listen(mut peersharing.session, mut p)?
+        p.answer_keepalive() catch { e => fail .HandshakeProtocol(.Plexer(e)) }
+        (version, move chainsync, move blockfetch, (move txsubmission, move peersharing))
+    }
+    let (plexer, (version, chainsync, blockfetch, (txsubmission, peersharing))) = keep_open(move p, move opened)?
+    PeerServer { plexer, chainsync, blockfetch, txsubmission, peersharing, version }
+}
+
+/// Waits for a message, and says on which protocol. `.None` once `timeout_ns` have passed.
+pub fn PeerServer.next(mut s: PeerServer, timeout_ns: Option<u64>) -> Option<PeerProtocol>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let ready = s.plexer.ready(timeout_ns) catch { e => fail .Plexer(e) }
+    let .Some(c) = ready else { return .None }
+    if c == s.chainsync.session.channel() { return .Some(.ChainSync) }
+    if c == s.blockfetch.session.channel() { return .Some(.BlockFetch) }
+    if c == s.txsubmission.session.channel() { return .Some(.TxSubmission) }
+    .Some(.PeerSharing)
+}
+
+pub fn PeerServer.close(move s: PeerServer) needs { pallas.network.Io } {
+    let PeerServer { plexer, .. } = move s
+    plexer.close()
+}
+
+/// A connection to a local node.
+pub linear struct NodeClient {
+    pub plexer: pallas.network.multiplexer.Plexer
+    pub chainsync: pallas.network.chainsync.Client<pallas.network.chainsync.BlockContent>
+    pub statequery: pallas.network.localstate.Client
+    pub submission: pallas.network.localtxsubmission.Client<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>
+    pub monitor: pallas.network.txmonitor.Client
+    /// The version agreed on, and its parameters.
+    pub version: (u64, pallas.network.handshake.n2c.VersionData)
+}
+
+/// Connects to the node's Unix-domain socket at `path`.
+pub fn NodeClient.connect(path: str, magic: u64) -> NodeClient
+    needs { pallas.network.Io, std.sys.Unix } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_unix(path) catch { e => fail .ConnectFailure(e) }
+    NodeClient.over(move b, magic)?
+}
+
+/// The same over a connected bearer.
+pub fn NodeClient.over(move b: pallas.network.multiplexer.Bearer, magic: u64) -> NodeClient
+    needs { pallas.network.Io } fails { Error } {
+    let p = connected(move b)?
+    let agreed = try { propose(mut p, pallas.network.handshake.n2c.v10_and_above(magic))? }
+    let (plexer, version) = keep_open(move p, move agreed)?
+    let chainsync = pallas.network.chainsync.Client.n2c(mut plexer)
+    let statequery = pallas.network.localstate.Client.new(mut plexer)
+    let submission: pallas.network.localtxsubmission.Client<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor> = pallas.network.localtxsubmission.Client.new(mut plexer)
+    let monitor = pallas.network.txmonitor.Client.new(mut plexer)
+    NodeClient { plexer, chainsync, statequery, submission, monitor, version }
+}
+
+/// Asks the node behind `b` which versions it knows.
+pub fn NodeClient.handshake_query(move b: pallas.network.multiplexer.Bearer, magic: u64) -> pallas.network.handshake.VersionTable<pallas.network.handshake.n2c.VersionData>
+    needs { pallas.network.Io } fails { Error } {
+    query(move b, pallas.network.handshake.n2c.v15_and_above_with_query(magic))?
+}
+
+pub fn NodeClient.close(move c: NodeClient) needs { pallas.network.Io } {
+    let NodeClient { plexer, .. } = move c
+    plexer.close()
+}
+
+/// A node-to-client protocol a client may speak first on.
+@derive(Copy, Eq, Show)
+pub enum NodeProtocol {
+    ChainSync
+    StateQuery
+    TxSubmission
+    TxMonitor
+}
+
+/// A connection a local client opened.
+pub linear struct NodeServer {
+    pub plexer: pallas.network.multiplexer.Plexer
+    pub chainsync: pallas.network.chainsync.Server<pallas.network.chainsync.BlockContent>
+    pub statequery: pallas.network.localstate.Server
+    pub localtxsubmission: pallas.network.localtxsubmission.Server<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor>
+    pub monitor: pallas.network.txmonitor.Server
+    /// The version agreed on, and its parameters.
+    pub version: (u64, pallas.network.handshake.n2c.VersionData)
+}
+
+/// Takes the next connection on a Unix-domain `listener`. The handshake must end within
+/// `deadline_ns` of the client connecting.
+pub fn NodeServer.accept(listener: std.os.Fd, magic: u64, deadline_ns: u64) -> NodeServer
+    needs { pallas.network.Io, std.sys.Unix } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.accept_unix(listener) catch { e => fail .ConnectFailure(e) }
+    NodeServer.over(move b, magic, deadline_ns)?
+}
+
+/// The same over a connected bearer.
+pub fn NodeServer.over(move b: pallas.network.multiplexer.Bearer, magic: u64, deadline_ns: u64) -> NodeServer
+    needs { pallas.network.Io } fails { Error } {
+    let p = connected(move b)?
+    let opened = try {
+        let version = receive(mut p, pallas.network.handshake.n2c.v10_and_above(magic), deadline_ns)?
+        let chainsync = pallas.network.chainsync.Server.n2c(mut p)
+        let statequery = pallas.network.localstate.Server.new(mut p)
+        let submission: pallas.network.localtxsubmission.Server<pallas.network.localtxsubmission.EraTx, pallas.codec.AnyCbor> = pallas.network.localtxsubmission.Server.new(mut p)
+        let monitor = pallas.network.txmonitor.Server.new(mut p)
+        listen(mut chainsync.session, mut p)?
+        listen(mut statequery.session, mut p)?
+        listen(mut submission.session, mut p)?
+        listen(mut monitor.session, mut p)?
+        (version, move chainsync, move statequery, (move submission, move monitor))
+    }
+    let (plexer, (version, chainsync, statequery, (localtxsubmission, monitor))) = keep_open(move p, move opened)?
+    NodeServer { plexer, chainsync, statequery, localtxsubmission, monitor, version }
+}
+
+/// Waits for a message, and says on which protocol. `.None` once `timeout_ns` have passed.
+pub fn NodeServer.next(mut s: NodeServer, timeout_ns: Option<u64>) -> Option<NodeProtocol>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let ready = s.plexer.ready(timeout_ns) catch { e => fail .Plexer(e) }
+    let .Some(c) = ready else { return .None }
+    if c == s.chainsync.session.channel() { return .Some(.ChainSync) }
+    if c == s.statequery.session.channel() { return .Some(.StateQuery) }
+    if c == s.localtxsubmission.session.channel() { return .Some(.TxSubmission) }
+    .Some(.TxMonitor)
+}
+
+pub fn NodeServer.close(move s: NodeServer) needs { pallas.network.Io } {
+    let NodeServer { plexer, .. } = move s
+    plexer.close()
+}
+
+/// A connection to a local DMQ node (CIP-137).
+pub linear struct DmqClient {
+    pub plexer: pallas.network.multiplexer.Plexer
+    pub msg_submission: pallas.network.localtxsubmission.Client<pallas.network.localmsgsubmission.DmqMsg, pallas.network.localmsgsubmission.DmqMsgRejectReason>
+    pub msg_notification: pallas.network.localmsgnotification.Client
+    /// The version agreed on, and its parameters.
+    pub version: (u64, pallas.network.handshake.n2c.VersionData)
+}
+
+/// Connects to the DMQ node's Unix-domain socket at `path`.
+pub fn DmqClient.connect(path: str, magic: u64) -> DmqClient
+    needs { pallas.network.Io, std.sys.Unix } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.connect_unix(path) catch { e => fail .ConnectFailure(e) }
+    DmqClient.over(move b, magic)?
+}
+
+/// The same over a connected bearer.
+pub fn DmqClient.over(move b: pallas.network.multiplexer.Bearer, magic: u64) -> DmqClient
+    needs { pallas.network.Io } fails { Error } {
+    let p = connected(move b)?
+    let agreed = try { propose(mut p, pallas.network.handshake.n2c.dmq(magic))? }
+    let (plexer, version) = keep_open(move p, move agreed)?
+    let msg_submission = pallas.network.localmsgsubmission.client(mut plexer)
+    let msg_notification = pallas.network.localmsgnotification.Client.new(mut plexer)
+    DmqClient { plexer, msg_submission, msg_notification, version }
+}
+
+/// Asks the DMQ node behind `b` which versions it knows.
+pub fn DmqClient.handshake_query(move b: pallas.network.multiplexer.Bearer, magic: u64) -> pallas.network.handshake.VersionTable<pallas.network.handshake.n2c.VersionData>
+    needs { pallas.network.Io } fails { Error } {
+    query(move b, pallas.network.handshake.n2c.dmq_with_query(magic))?
+}
+
+pub fn DmqClient.close(move c: DmqClient) needs { pallas.network.Io } {
+    let DmqClient { plexer, .. } = move c
+    plexer.close()
+}
+
+/// A DMQ protocol a client may speak first on.
+@derive(Copy, Eq, Show)
+pub enum DmqProtocol {
+    MsgSubmission
+    MsgNotification
+}
+
+/// A connection a local client of a DMQ node opened.
+pub linear struct DmqServer {
+    pub plexer: pallas.network.multiplexer.Plexer
+    pub msg_notification: pallas.network.localmsgnotification.Server
+    pub msg_submission: pallas.network.localtxsubmission.Server<pallas.network.localmsgsubmission.DmqMsg, pallas.network.localmsgsubmission.DmqMsgRejectReason>
+    /// The version agreed on, and its parameters.
+    pub version: (u64, pallas.network.handshake.n2c.VersionData)
+}
+
+/// Takes the next connection on a Unix-domain `listener`. The handshake must end within
+/// `deadline_ns` of the client connecting.
+pub fn DmqServer.accept(listener: std.os.Fd, magic: u64, deadline_ns: u64) -> DmqServer
+    needs { pallas.network.Io, std.sys.Unix } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.accept_unix(listener) catch { e => fail .ConnectFailure(e) }
+    DmqServer.over(move b, magic, deadline_ns)?
+}
+
+/// The same over a connected bearer.
+pub fn DmqServer.over(move b: pallas.network.multiplexer.Bearer, magic: u64, deadline_ns: u64) -> DmqServer
+    needs { pallas.network.Io } fails { Error } {
+    let p = connected(move b)?
+    let opened = try {
+        let version = receive(mut p, pallas.network.handshake.n2c.dmq(magic), deadline_ns)?
+        let notification = pallas.network.localmsgnotification.Server.new(mut p)
+        let submission = pallas.network.localmsgsubmission.server(mut p)
+        listen(mut notification.session, mut p)?
+        listen(mut submission.session, mut p)?
+        (version, move notification, move submission)
+    }
+    let (plexer, (version, msg_notification, msg_submission)) = keep_open(move p, move opened)?
+    DmqServer { plexer, msg_notification, msg_submission, version }
+}
+
+/// Waits for a message, and says on which protocol. `.None` once `timeout_ns` have passed.
+pub fn DmqServer.next(mut s: DmqServer, timeout_ns: Option<u64>) -> Option<DmqProtocol>
+    needs { pallas.network.Io } fails { pallas.network.Error } {
+    let ready = s.plexer.ready(timeout_ns) catch { e => fail .Plexer(e) }
+    let .Some(c) = ready else { return .None }
+    if c == s.msg_notification.session.channel() { return .Some(.MsgNotification) }
+    .Some(.MsgSubmission)
+}
+
+pub fn DmqServer.close(move s: DmqServer) needs { pallas.network.Io } {
+    let DmqServer { plexer, .. } = move s
+    plexer.close()
+}

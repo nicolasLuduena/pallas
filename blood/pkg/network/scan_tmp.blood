@@ -1,0 +1,82 @@
+// Stand-in until agent `flat` lands `pallas.codec.scan`; same interface as the Rust scanner.
+namespace pallas.codec.scan
+
+pub const MAX_NESTING: u64 = 65_536
+priv const INDEFINITE: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum ScanError {
+    Malformed
+    TooDeep
+}
+
+pub struct Scanner {
+    priv pos: u64 = 0
+    priv skip: u64 = 0
+    priv open: Vec<u64>
+}
+
+pub fn Scanner.new() -> Scanner { Scanner { open: [] } }
+
+pub fn Scanner.scan(mut s: Scanner, buf: [u8]) -> Option<u64> fails { ScanError } {
+    while true {
+        if s.skip > 0 {
+            let n = std.num.min(s.skip, buf.len() - s.pos)
+            s.pos += n
+            s.skip -= n
+            if s.skip > 0 { return .None }
+            if s.item_done() { return .Some(s.pos) }
+            continue
+        }
+        if s.pos >= buf.len() { return .None }
+        let major = buf[s.pos] >> 5
+        let info = buf[s.pos] & 0x1f
+        if info == 31 {
+            if major >= 2 && major <= 5 {
+                s.open_container(INDEFINITE)?
+            } else if major == 7 && s.open.len() > 0 && s.open[s.open.len() - 1] == INDEFINITE {
+                s.open.truncate(s.open.len() - 1)
+            } else {
+                fail .Malformed
+            }
+            s.pos += 1
+            if major == 7 && s.item_done() { return .Some(s.pos) }
+            continue
+        }
+        if info > 27 { fail .Malformed }
+        let width: u64 = if info < 24 { 0 } else { 1u64 << (info - 24).to_u64() }
+        if buf.len() - s.pos <= width { return .None }
+        let arg: u64 = if width == 0 { info.to_u64() } else { 0 }
+        for i in 0..width { arg = (arg << 8) | buf[s.pos + 1 + i].to_u64() }
+        s.pos += 1 + width
+        if (major == 2 || major == 3) && arg > 0 {
+            s.skip = arg
+            continue
+        }
+        if major == 6 { continue }
+        if (major == 4 || major == 5) && arg > 0 {
+            // Counts this large never complete, and stay below the marker.
+            let items = if major == 4 { arg } else if arg > INDEFINITE / 2 { INDEFINITE - 1 } else { arg * 2 }
+            s.open_container(items)?
+            continue
+        }
+        if s.item_done() { return .Some(s.pos) }
+    }
+    .None
+}
+
+priv fn Scanner.open_container(mut s: Scanner, items: u64) fails { ScanError } {
+    if s.open.len() >= MAX_NESTING { fail .TooDeep }
+    s.open.push(items)
+}
+
+priv fn Scanner.item_done(mut s: Scanner) -> bool {
+    while s.open.len() > 0 {
+        let top = s.open.len() - 1
+        if s.open[top] == INDEFINITE { return false }
+        s.open[top] -= 1
+        if s.open[top] > 0 { return false }
+        s.open.truncate(top)
+    }
+    true
+}

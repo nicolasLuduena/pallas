@@ -1,0 +1,203 @@
+/// The facades against scripted peers, over in-memory sockets on a virtual clock.
+namespace pallas.network.facades
+
+bundle Simulated = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom }
+
+@derive(Copy, Eq, Show)
+priv enum Side {
+    PeerClient
+    PeerQuery
+    NodeClient
+    NodeQuery
+    DmqClient
+    DmqQuery
+    PeerServer
+    NodeServer
+    DmqServer
+}
+
+priv const CLIENTS: [Side; 6] = [.PeerClient, .PeerQuery, .NodeClient, .NodeQuery, .DmqClient, .DmqQuery]
+priv const SERVERS: [Side; 3] = [.PeerServer, .NodeServer, .DmqServer]
+
+/// How long the servers here give their clients.
+priv const DEADLINE: u64 = 3 * pallas.network.SECOND
+
+/// The version `side` agrees on, or 0 for a query, after which it closes.
+priv fn meet(side: Side, move b: pallas.network.multiplexer.Bearer) -> u64 needs { pallas.network.Io, std.sys.Random } fails { Error } {
+    let agreed: u64 = 0
+    match side {
+        .PeerClient => {
+            let c = PeerClient.over(move b, 7)?
+            agreed = c.version.0
+            c.close()
+        }
+        .NodeClient => {
+            let c = NodeClient.over(move b, 7)?
+            agreed = c.version.0
+            c.close()
+        }
+        .DmqClient => {
+            let c = DmqClient.over(move b, 7)?
+            agreed = c.version.0
+            c.close()
+        }
+        .PeerQuery => { let _ = PeerClient.query_over(move b, 7)? }
+        .NodeQuery => { let _ = NodeClient.handshake_query(move b, 7)? }
+        .DmqQuery => { let _ = DmqClient.handshake_query(move b, 7)? }
+        .PeerServer => {
+            let s = PeerServer.over(move b, 7, DEADLINE)?
+            agreed = s.version.0
+            s.close()
+        }
+        .NodeServer => {
+            let s = NodeServer.over(move b, 7, DEADLINE)?
+            agreed = s.version.0
+            s.close()
+        }
+        .DmqServer => {
+            let s = DmqServer.over(move b, 7, DEADLINE)?
+            agreed = s.version.0
+            s.close()
+        }
+    }
+    agreed
+}
+
+/// Lets `side` meet a peer that has already sent `script` as handshake bytes, and has hung up if
+/// `leaves`. Checks that it closed its end afterwards, whatever came of it.
+priv fn run(side: Side, script: [u8], leaves: bool) -> Result<u64, Error>
+    needs { pallas.network.Io, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    let (ours, raw) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move raw)
+    let is_server = side == .PeerServer || side == .NodeServer || side == .DmqServer
+    let out = std.bytes.Bytes.new()
+    if !script.is_empty() {
+        let _ = pallas.network.multiplexer.push_segments(mut out, if is_server { 0 } else { pallas.network.multiplexer.RESPONDER }, 0, script)
+    }
+    let r = try over_fd(side, move ours, raw, out, leaves)
+    // Reads what it sent, and then the end: nothing keeps the connection open.
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(raw, mut got)? > 0 {}
+    if script.is_empty() && is_server { assert got.is_empty() }
+    move r
+}
+
+priv fn over_fd(side: Side, move ours: std.os.Fd, raw: std.os.Fd, script: [u8], leaves: bool) -> u64
+    needs { pallas.network.Io, std.sys.Random } fails { Error } {
+    let b = pallas.network.multiplexer.Bearer.from_fd(move ours) catch { e => fail .ConnectFailure(e) }
+    let sent = try {
+        if !script.is_empty() { std.sys.Net.send(raw, script)? }
+        if leaves { std.sys.Net.shutdown_write(raw)? }
+    }
+    if sent is .Err(e) {
+        b.close()
+        fail .ConnectFailure(.BearerIo(e))
+    }
+    meet(side, move b)?
+}
+
+test "a silent peer is given up on in time, and its connection closed" {
+    provide { Simulated } {
+        for side in CLIENTS {
+            let start = std.sys.Clock.now()
+            assert run(side, [], false)? == .Err(.HandshakeProtocol(.Plexer(.Timeout)))
+            assert std.sys.Clock.now() - start == DEFAULT_HANDSHAKE_TIMEOUT
+        }
+        for side in SERVERS {
+            let start = std.sys.Clock.now()
+            assert run(side, [], false)? == .Err(.HandshakeProtocol(.Plexer(.Timeout)))
+            assert std.sys.Clock.now() - start == DEADLINE
+        }
+    }
+}
+
+priv fn check_bad_peers(side: Side) needs { pallas.network.Io, std.sys.Random, std.test.Asserts } fails { std.sys.IoError } {
+    assert run(side, b"\x82\x09", false)? is .Err(.HandshakeProtocol(.Plexer(.Timeout)))
+    assert run(side, b"\x82\x09\x00", false)? is .Err(.HandshakeProtocol(.Plexer(.Decoding(_))))
+    assert run(side, b"\xff", false)? is .Err(.HandshakeProtocol(.Plexer(.Decoding(_))))
+    assert run(side, [], true)? == .Err(.HandshakeProtocol(.Plexer(.EmptyBearer)))
+    assert run(side, b"\x82", true)? == .Err(.HandshakeProtocol(.Plexer(.EmptyBearer)))
+}
+
+test "a connection closes after a malformed message or the peer's leaving" {
+    provide { Simulated } {
+        for side in CLIENTS { check_bad_peers(side)? }
+        for side in SERVERS { check_bad_peers(side)? }
+    }
+}
+
+test "a client closes after a refusal" {
+    provide { Simulated } {
+        let refusal = pallas.codec.to_vec(pallas.network.handshake.Message.Refuse(.VersionMismatch([99])))
+        for side in CLIENTS {
+            assert run(side, refusal, false)? == .Err(.IncompatibleVersion(.VersionMismatch([99])))
+        }
+    }
+}
+
+test "a client closes when told, and so does its connection" {
+    provide { Simulated } {
+        let peer = pallas.codec.to_vec(pallas.network.handshake.Message.Accept { version: 14, data: pallas.codec.AnyCbor.of(pallas.network.handshake.n2n.VersionData.new(7, true, .Some(0), .Some(false))) })
+        let node = pallas.codec.to_vec(pallas.network.handshake.Message.Accept { version: 32_784, data: pallas.codec.AnyCbor.of(pallas.network.handshake.n2c.VersionData.new(7, .Some(false))) })
+        let dmq = pallas.codec.to_vec(pallas.network.handshake.Message.Accept { version: 4_097, data: pallas.codec.AnyCbor.of(pallas.network.handshake.n2c.VersionData.new(7, .Some(false))) })
+        assert run(.PeerClient, peer, false)? == .Ok(14)
+        assert run(.NodeClient, node, false)? == .Ok(32_784)
+        assert run(.DmqClient, dmq, false)? == .Ok(4_097)
+        // Each only knows its own versions.
+        assert run(.PeerClient, node, false)? is .Err(_)
+        assert run(.NodeClient, dmq, false)? is .Err(_)
+        assert run(.DmqClient, node, false)? is .Err(_)
+    }
+}
+
+/// The payloads that `raw` received for `protocol`, one after the other.
+priv fn received(raw: std.os.Fd, protocol: u16) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(raw, mut got)?
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while pallas.network.multiplexer.Header.from_bytes(got.view_range(at, got.len())) is .Some(h) {
+        let from = at + 8
+        at = from + h.payload_len.to_u64()
+        if h.protocol == protocol { out.append_copy(got.view_range(from, at).to_vec()) }
+    }
+    out
+}
+
+test "a peer client keeps its connection alive while it waits" {
+    provide { Simulated } {
+        let (ours, raw) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move raw)
+        let accept = pallas.network.handshake.Message.Accept { version: 14, data: pallas.codec.AnyCbor.of(pallas.network.handshake.n2n.VersionData.new(7, true, .Some(0), .Some(false))) }
+        let out = std.bytes.Bytes.new()
+        let _ = pallas.network.multiplexer.push_segments(mut out, pallas.network.multiplexer.RESPONDER, 0, pallas.codec.to_vec(accept))
+        let b = pallas.network.multiplexer.Bearer.from_fd(move ours)?
+        let sent = try std.sys.Net.send(raw, out)
+        let c = PeerClient.over(move b, 7)?
+        defer c.close()
+        assert sent.is_ok()
+        // Nobody answers the request, but the keep-alive has gone out beside it.
+        assert (try c.chainsync.request_next(mut c.plexer)) is .Err(.Plexer(_))
+        let beats = received(raw, pallas.network.PROTOCOL_N2N_KEEP_ALIVE)?
+        assert pallas.codec.decode_full<pallas.network.keepalive.Message>(beats)? is .KeepAlive(_)
+    }
+}
+
+test "a peer server answers keep-alives while it waits" {
+    provide { Simulated } {
+        let (ours, raw) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move raw)
+        let proposal = pallas.network.handshake.Message.Propose(pallas.network.handshake.n2n.v7_and_above(7).to_wire())
+        let out = std.bytes.Bytes.new()
+        let _ = pallas.network.multiplexer.push_segments(mut out, 0, 0, pallas.codec.to_vec(proposal))
+        let _ = pallas.network.multiplexer.push_segments(mut out, pallas.network.PROTOCOL_N2N_KEEP_ALIVE, 0, pallas.codec.to_vec(pallas.network.keepalive.Message.KeepAlive(513)))
+        let b = pallas.network.multiplexer.Bearer.from_fd(move ours)?
+        let sent = try std.sys.Net.send(raw, out)
+        let s = PeerServer.over(move b, 7, DEADLINE)?
+        defer s.close()
+        assert sent.is_ok()
+        assert s.next(.Some(pallas.network.SECOND))?.is_none()
+        let beats = received(raw, pallas.network.PROTOCOL_N2N_KEEP_ALIVE ^ pallas.network.multiplexer.RESPONDER)?
+        assert pallas.codec.decode_full<pallas.network.keepalive.Message>(beats)? == .ResponseKeepAlive(513)
+    }
+}
