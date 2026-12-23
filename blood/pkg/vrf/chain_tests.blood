@@ -187,6 +187,15 @@ test "VRF verdicts on the headers of the Haskell generator" {
     }
 }
 
+/// Expected values from Python's hashlib. The ledger's neutral nonce adds no bytes, not 32 zeros.
+test "inputs hash the slot and the nonce, or the slot alone" {
+    let nonce = pallas.crypto.Hash32 { bytes: [9; 32] }
+    assert praos_input(5, .None).to_hex() == "3a42e66e46dd7633b57d1f921780a1ac715e6b93c19ee52ab714178eb3a9f673"
+    assert praos_input(5, .Some(nonce)).to_hex() == "3b629f40a36370fd1d3f71440f858f6b5ce4cb63f6513f011e26c99c75d60ff8"
+    assert tpraos_input(.Nonce, 5, .None).to_hex() == "bba69c77a06fed39d0c44685754ef0ef9c6ebbb5dfc3c189970345ded889072f"
+    assert tpraos_input(.Leader, 5, .Some(nonce)).to_hex() == "29bf952ade6d52d78aad1ce4355ed51c3437d7a43393826936c783e1502c3598"
+}
+
 /// Expected values from Python's hashlib.
 test "Praos tags the output for each use" {
     let out = Output { bytes: [7; 64] }
