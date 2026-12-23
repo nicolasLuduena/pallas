@@ -4,9 +4,9 @@
 namespace pallas.codec
 
 /// Deepest container nesting the scanner follows. Pallas's recursive types take at most two
-/// containers per level of their own limit of 16,384, so every value they accept fits, with room
+/// containers per level of `MAX_DECODE_DEPTH`, so every value they accept fits, with room
 /// left for the message around it.
-pub const MAX_NESTING: u64 = 65_536
+pub const MAX_NESTING: u64 = 4 * MAX_DECODE_DEPTH
 
 /// Marks an open container that ends with a break rather than a count.
 priv const INDEFINITE: u64 = std.u64.MAX
