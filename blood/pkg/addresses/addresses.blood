@@ -1,14 +1,9 @@
 /// Cardano addresses of every kind: Byron, Shelley payment and stake addresses (CIP-19).
 ///
 /// `Address.from_bytes` reads anything that was ever valid on chain. `Address.from_output` applies
-/// the rule of one protocol version. Neither turns a pointer into a stake credential: that takes
+/// the rule of one era. Neither turns a pointer into a stake credential: that takes
 /// ledger state.
 namespace pallas.addresses
-
-/// First protocol version (Babbage) that refuses bytes after an address.
-pub const NO_TRAILING_BYTES_VERSION: u64 = 7
-/// First protocol version (Conway) that refuses a pointer out of range.
-pub const STRICT_POINTER_VERSION: u64 = 9
 
 @derive(Eq, Show)
 pub enum Error {
@@ -119,15 +114,15 @@ pub fn Network.value(n: Network) -> u8 {
 
 pub fn Pointer.new(slot: u32, tx_idx: u16, cert_idx: u16) -> Pointer { Pointer { slot, tx_idx, cert_idx } }
 
-/// Reads the pointer at the front of `bytes`, ignoring the rest, as the ledger did before protocol
-/// version 9: a pointer with any part out of range becomes `0, 0, 0`.
+/// Reads the pointer at the front of `bytes`, ignoring the rest, as the ledger did before
+/// Conway: a pointer with any part out of range becomes `0, 0, 0`.
 pub fn Pointer.parse(bytes: [u8]) -> Pointer fails { Error } {
     let at: u64 = 0
     read_pointer(bytes, mut at, 0)?
 }
 
 /// Reads a pointer that fills `bytes`, in range and in its shortest encoding. Stricter than any
-/// ledger rule: `Address.from_output` at version 9 still accepts zero padding.
+/// ledger rule: Conway still accepts zero padding.
 pub fn Pointer.parse_strict(bytes: [u8]) -> Pointer fails { Error } {
     let at: u64 = 0
     let slot = pallas.addresses.varuint.read_strict(bytes, mut at) catch { e => fail .VarUint(e) }
@@ -307,16 +302,17 @@ pub fn Address.from_bytes(bytes: [u8]) -> Address fails { Error } {
     payment_address(bytes, 0)?
 }
 
-/// Reads the address of a transaction output, with the bytes it came from, under the rule of
-/// protocol version `protocol_major`: the ledger's `fromCborBothAddr`. Stake addresses are refused.
+/// Reads the address of a transaction output, with the bytes it came from: the ledger's
+/// `fromCborBothAddr`. `decoder_version` is `pallas.quirks.decoder_version` of the block's era, not
+/// the version its header claims. Stake addresses are refused.
 ///
 /// - below 7: bytes after the address are ignored, a pointer out of range becomes `0, 0, 0`;
 /// - 7 and 8: no bytes may follow;
 /// - 9 and up: nor may a pointer be out of range.
 ///
 /// UTxO snapshots go through the version 0 rule whatever their era (`fromCborBackwardsBothAddr`).
-pub fn Address.from_output(bytes: [u8], protocol_major: u64) -> OutputAddress fails { Error } {
-    let address = payment_address(bytes, protocol_major)?
+pub fn Address.from_output(bytes: [u8], decoder_version: u64) -> OutputAddress fails { Error } {
+    let address = payment_address(bytes, decoder_version)?
     OutputAddress { address: move address, raw: std.slice.to_vec(bytes) }
 }
 
@@ -421,7 +417,7 @@ priv const BYRON_HEADER: u8 = 0x82
 priv const HASH_LEN: u64 = 28
 
 /// The ledger's `decodeAddrStateLenientT`, with its two leniency flags set from the version.
-priv fn payment_address(bytes: [u8], protocol_major: u64) -> Address fails { Error } {
+priv fn payment_address(bytes: [u8], decoder_version: u64) -> Address fails { Error } {
     if bytes.len() == 0 { fail .MissingHeader }
     let header = bytes[0]
     if header == BYRON_HEADER {
@@ -435,10 +431,12 @@ priv fn payment_address(bytes: [u8], protocol_major: u64) -> Address fails { Err
     let delegation: ShelleyDelegationPart = match (header >> 5) & 3 {
         0 => .Key(read_hash(bytes, mut at)?)
         1 => .Script(read_hash(bytes, mut at)?)
-        2 => .Pointer(read_pointer(bytes, mut at, protocol_major)?)
+        2 => .Pointer(read_pointer(bytes, mut at, decoder_version)?)
         _ => .Null
     }
-    if protocol_major >= NO_TRAILING_BYTES_VERSION && at != bytes.len() { fail .TrailingBytes(bytes.len() - at) }
+    if at != bytes.len() && !pallas.quirks.address_may_have_trailing_bytes(decoder_version) {
+        fail .TrailingBytes(bytes.len() - at)
+    }
     .Shelley(ShelleyAddress { network: header_network(header), payment, delegation })
 }
 
@@ -452,18 +450,19 @@ priv fn read_hash(bytes: [u8], mut at: u64) -> pallas.crypto.Hash28 fails { Erro
     pallas.crypto.Hash28.new(out)
 }
 
-/// The ledger's `decodePtr` from version 9, `decodePtrLenient` before.
-priv fn read_pointer(bytes: [u8], mut at: u64, protocol_major: u64) -> Pointer fails { Error } {
-    if protocol_major >= STRICT_POINTER_VERSION {
-        let slot = pallas.addresses.varuint.read_u32(bytes, mut at) catch { e => fail .VarUint(e) }
-        let tx_idx = pallas.addresses.varuint.read_u16(bytes, mut at) catch { e => fail .VarUint(e) }
-        let cert_idx = pallas.addresses.varuint.read_u16(bytes, mut at) catch { e => fail .VarUint(e) }
-        return Pointer { slot, tx_idx, cert_idx }
+/// The ledger's `decodePtrLenient` before Conway, `decodePtr` from then on.
+priv fn read_pointer(bytes: [u8], mut at: u64, decoder_version: u64) -> Pointer fails { Error } {
+    if pallas.quirks.pointer_may_overflow(decoder_version) {
+        let slot = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
+        let tx_index = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
+        let cert_index = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
+        let p = pallas.quirks.normalize_pointer(pallas.quirks.Pointer { slot, tx_index, cert_index })
+        return Pointer { slot: p.slot.to_u32(), tx_idx: p.tx_index.to_u16(), cert_idx: p.cert_index.to_u16() }
     }
-    let slot = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
-    let tx_idx = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
-    let cert_idx = pallas.addresses.varuint.read(bytes, mut at) catch { e => fail .VarUint(e) }
-    narrow(slot, tx_idx, cert_idx) ?? Pointer { slot: 0, tx_idx: 0, cert_idx: 0 }
+    let slot = pallas.addresses.varuint.read_u32(bytes, mut at) catch { e => fail .VarUint(e) }
+    let tx_idx = pallas.addresses.varuint.read_u16(bytes, mut at) catch { e => fail .VarUint(e) }
+    let cert_idx = pallas.addresses.varuint.read_u16(bytes, mut at) catch { e => fail .VarUint(e) }
+    Pointer { slot, tx_idx, cert_idx }
 }
 
 /// `.None` when a part is wider than the ledger's `Ptr` holds.

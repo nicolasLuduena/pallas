@@ -223,3 +223,9 @@ test "every single-character change is refused" {
         }
     }
 }
+
+test "a prefix past 83 characters is refused without a length limit" {
+    let long = "an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx"
+    assert (try decode(long)).err() == .Some(.InvalidHrp)
+    assert (try encode(long[0..84], b"", .Bech32)).err() == .Some(.InvalidHrp)
+}

@@ -33,7 +33,8 @@ test "accepted strings encode back to themselves" {
     provide { std.sys.Host } {
         for line in std.sys.Fs.read_text("pkg/bech32/vectors/bech32_diff.tsv")?.lines() {
             let col = line.split("\t")
-            let d = decode(col[0]) catch { _ => continue }
+            if col[1] == "err" || col[2] == "padding" { continue }
+            let d = decode(col[0])?
             assert encode(d.hrp, d.data, d.variant)? == lowercase(col[0])
         }
     }

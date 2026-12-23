@@ -6,5 +6,6 @@ Package {
         Dep { name: "pallas_bech32" }
         Dep { name: "pallas_codec" }
         Dep { name: "pallas_crypto" }
+        Dep { name: "pallas_quirks" }
     ]
 }

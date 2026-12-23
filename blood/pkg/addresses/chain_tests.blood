@@ -1,7 +1,7 @@
 namespace pallas.addresses
 
 // Every distinct address in the outputs and withdrawals of the real blocks under test_data, at the
-// protocol version its block header claims; see oracle/addresses/src/bin/chain.rs.
+// version its era is decoded with; see oracle/addresses/src/bin/chain.rs.
 
 test "addresses in real blocks decode at their version" {
     provide { std.sys.Host } {
@@ -35,6 +35,6 @@ test "addresses in real blocks decode at their version" {
             assert Address.from_str(col[3])? == addr
         }
         assert rewritten == 1
-        assert rows == 1182 && pointers == 1
+        assert rows == 1157 && pointers == 1
     }
 }

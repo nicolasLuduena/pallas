@@ -407,3 +407,10 @@ test "parts" {
     assert (try byron.hrp()).err() == .Some(.InvalidForByron)
     assert byron.to_hex() == std.enc.hex_str(pallas.addresses.base58.decode(mainnet()[10])?)
 }
+
+test "an endless pointer is read in one pass" {
+    let bytes = std.enc.hex_decode_vec("408a4d111f71a79169c50bcbc27e1e20b6e13e87ff8f33edc3cab419d4")?
+    for _ in 0u64..100_000 { bytes.push(0xff) }
+    for version in [2u64, 7] { assert (try Address.from_output(bytes, version)).err() == .Some(.VarUint(.UnexpectedEof)) }
+    assert (try Address.from_output(bytes, 9)).err() == .Some(.VarUint(.Overflow))
+}

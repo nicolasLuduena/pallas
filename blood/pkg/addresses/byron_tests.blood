@@ -160,6 +160,30 @@ test "address refusals" {
     assert address_error(damaged) == "address CRC does not match"
 }
 
+test "indefinite lengths are refused in the address and in spending data" {
+    let payload = unhex("83${ROOT}a000")?
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.tag(24)
+    e.begin_bytes()
+    e.bytes(payload)
+    e.end_indef()
+    e.u64(std.hash.crc32(payload).to_u64())
+    assert address_error(e.view_of()) == "indefinite length"
+    let outer: Vec<u8> = b"\x9f"
+    for b in wrap(payload).view_of()[1..] { outer.push(b) }
+    outer.push(0xff)
+    assert address_error(outer) == "wrong array length"
+    let redeem = unhex("82025820538960a916726b09f05c9d4d4a922b85b4e11acfcc1434673d95019b7a9a52d2")?
+    let stretched: Vec<u8> = b"\x98\x02"
+    for b in redeem.view_of()[1..] { stretched.push(b) }
+    let r = try pallas.codec.decode<SpendingData>(stretched)
+    match r {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.msg == "non-canonical array length" }
+    }
+}
+
 test "hostile input is refused without a trap" {
     for text in [TESTNET_HD, MAINNET_HD, MAINNET] {
         let addr = ByronAddress.from_base58(text)?
@@ -204,7 +228,9 @@ test "attribute lists are ordered and unique" {
     assert std.enc.hex_str(pallas.codec.to_vec(attrs)) == "a301424102024107094101"
     assert attrs.items().len() == 3
     assert (try AddrAttrs.new([.NetworkTag(1), .NetworkTag(2)])).is_err()
+    assert (try AddrAttrs.new([.Unknown { key: 1, value: b"\x01" }])).is_err()
     assert (try AddrAttrs.new([.Unknown { key: 2, value: b"\x01" }])).is_err()
+    assert AddrAttrs.new([.Unknown { key: 0, value: b"\x01" }])?.items().len() == 1
 }
 
 test "retired stake distribution attribute" {

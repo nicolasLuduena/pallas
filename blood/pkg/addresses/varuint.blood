@@ -12,15 +12,11 @@ pub enum Error {
     NonCanonical
 }
 
-/// Reads any length and keeps the low 64 bits, as the ledger's `decodeVariableLengthWord64` does.
-/// That is how pointers were read before protocol version 9.
+/// Reads any length and keeps the low 64 bits, as the ledger did before Conway.
 pub fn read(data: [u8], mut at: u64) -> u64 fails { Error } {
-    let value: u64 = 0
-    loop {
-        let byte = next_byte(data, mut at)?
-        value = (value << 7) | (byte & 0x7f).to_u64()
-        if byte & 0x80 == 0 { return value }
-    }
+    let .Some(part) = pallas.quirks.read_legacy_pointer_part(data, at) else { fail .UnexpectedEof }
+    at = part.next
+    part.value
 }
 
 /// The ledger's `decodeVariableLengthWord32`: at most five bytes and 32 bits. Padding with leading

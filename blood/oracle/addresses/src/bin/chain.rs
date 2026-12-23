@@ -1,12 +1,12 @@
 //! Addresses found in the real blocks of `test_data`, as the bytes stand in the block.
 //!
-//! `cargo run --bin chain -- <test_data> <out-file>`: protocol version, `out` or `account`, hex of
+//! `cargo run --bin chain -- <test_data> <out-file>`: decoder version, `out` or `account`, hex of
 //! the address, Pallas's reading of it (`Address::from_bytes` as text, or `err`) and the files.
 
 use pallas_addresses::Address;
 use pallas_codec::minicbor;
 use pallas_primitives::{babbage, conway};
-use pallas_traverse::{MultiEraBlock, MultiEraHeader, MultiEraOutput};
+use pallas_traverse::{Era, MultiEraBlock, MultiEraOutput};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
@@ -26,12 +26,17 @@ fn raw_address(o: &MultiEraOutput) -> Vec<u8> {
     }
 }
 
-/// The version a block's header claims; Byron blocks count as 1.
+/// `eraProtVerLow`, the version the node decodes the blocks of an era with; 1 for Byron.
 fn version(b: &MultiEraBlock) -> u64 {
-    match b.header() {
-        MultiEraHeader::ShelleyCompatible(h) => h.header_body.protocol_major,
-        MultiEraHeader::BabbageCompatible(h) => h.header_body.protocol_version.0,
-        _ => 1,
+    match b.era() {
+        Era::Byron => 1,
+        Era::Shelley => 2,
+        Era::Allegra => 3,
+        Era::Mary => 4,
+        Era::Alonzo => 5,
+        Era::Babbage => 7,
+        Era::Conway => 9,
+        _ => panic!("new era"),
     }
 }
 
