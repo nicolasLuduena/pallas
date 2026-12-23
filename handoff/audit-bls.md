@@ -9,14 +9,14 @@
 `ec99d83` (tests, vectors, oracle, README; no production code). `land.sh` was not run.
 
 ## Broken or half done
-Nothing broken. PORTING.md is not updated (next step 1).
+Nothing broken. PORTING.md not updated (step 1).
 
 ## Requirements list, and what I read against it
 From plutus `Crypto/BLS12_381/{G1,G2,Pairing,Bounds}.hs` and cardano-base `EllipticCurve/BLS12_381/Internal.hs`:
 - Failures: uncompress (length, flags, x >= p, off curve, off subgroup); tag over 255 bytes; scalar outside -2^4095..2^4095-1. Agrees.
 - Infinity is only `c0 00..00`. Flag bits in G2's second half are refused.
 - Scalars reduce to the non-negative remainder.
-- MSM: `any msmScalarOutOfBounds ss` runs over the whole scalar list before `zip`, so a bad scalar past the last point does fail. **The author's claim is right** (G1.hs/G2.hs `multiScalarMul`). Empty lists give zero; the longer list is cut.
+- MSM: `any msmScalarOutOfBounds ss` runs over the whole scalar list before `zip`, so a bad scalar past the last point does fail. **The author's claim is right**. Empty lists give zero; the longer list is cut.
 - Miller loop with either point at infinity is one: `miller_loop_n` has the special case in every blst I read (0.3.6, .7, .10, .11, .13, .14, .15, .17).
 - finalVerify: conj(a) * b, final exponentiation, equal to one in all coefficients. Agrees.
 - Montgomery bounds, checked by hand: callers pass only the first operand of `fp_mul` unreduced, so rows stay under 2^448. An unreduced *second* operand could overflow `Row.t6`; no caller passes one.
