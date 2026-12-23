@@ -45,7 +45,13 @@ pub fn PromotionBehavior.ban_peer(mut p: PromotionBehavior, pid: PeerId, mut pee
     peer.promotion = .Banned
 }
 
-/// Back to cold, unless banned.
+/// Gives up the slot of a warm or hot peer, which stays known.
+pub fn PromotionBehavior.release(mut p: PromotionBehavior, pid: PeerId) {
+    let _ = p.hot_peers.remove(pid)
+    let _ = p.warm_peers.remove(pid)
+}
+
+/// Back to cold, unless banned: the next housekeeping may promote it again.
 pub fn PromotionBehavior.demote_peer(mut p: PromotionBehavior, pid: PeerId, mut peer: InitiatorState) {
     if p.banned_peers.contains(pid) { return }
     p.hot_peers.remove(pid)
@@ -90,7 +96,6 @@ impl PeerVisitor for PromotionBehavior {
     }
     /// Gives the slot back: a disconnected peer starts over when it is included again.
     fn visit_disconnected(mut v: Self, pid: PeerId, mut state: InitiatorState, mut out: OutboundQueue<AnyMessage, InitiatorEvent>, now_ns: u64) {
-        let _ = v.hot_peers.remove(pid)
-        let _ = v.warm_peers.remove(pid)
+        v.release(pid)
     }
 }

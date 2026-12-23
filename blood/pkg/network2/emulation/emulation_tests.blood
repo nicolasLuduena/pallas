@@ -59,8 +59,9 @@ test "emulation: a peer that answers keep-alives by leaving is let go" {
     m.behavior.execute(InitiatorCommand.IncludePeer(test_peer(1)), now)
     let up = run_initiator(mut m, mut now, 40, { seen => !seen.is_empty() })
     assert up == [InitiatorEvent.PeerInitialized(test_peer(1), 13, mainnet_data())]
-    assert run_initiator(mut m, mut now, 40, { _ => false }).is_empty()
-    assert m.behavior.peers.values_view()[0].connection == ConnectionState.New
+    // Only the peer it may have shared is heard of after that, and leaves the same way.
+    for e in run_initiator(mut m, mut now, 40, { _ => false }) { assert e is .PeerInitialized(p, _, _) && p != test_peer(1) }
+    for s in m.behavior.peers.values_view() { assert s.connection == ConnectionState.New }
     assert !m.behavior.promotion.tracks(test_peer(1))
 }
 

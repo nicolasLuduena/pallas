@@ -372,7 +372,9 @@ impl Behavior<AnyMessage, InitiatorEvent, InitiatorCommand> for InitiatorBehavio
             .DemotePeer(pid) => {
                 let .Some(i) = b.peers.index_of_opt(pid) else { return }
                 let state = take_state(mut b, i)
-                state.promotion = .Cold
+                // Without its slot it cannot be promoted before housekeeping disconnects it.
+                b.promotion.release(pid)
+                if state.promotion != PromotionTag.Banned { state.promotion = .Cold }
                 on_tagged(mut b, i, pid, move state, now_ns)
             }
             .SendTx(_, _, _) => {}

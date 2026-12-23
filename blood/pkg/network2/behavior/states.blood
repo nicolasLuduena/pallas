@@ -74,6 +74,20 @@ pub fn sent_by_client(m: AnyMessage) -> bool {
     }
 }
 
+/// Whether the next message of the mini-protocol `m` belongs to is the server's to send. A client
+/// may send further requests then: the specification calls that pipelining.
+priv fn server_has_turn(p: Protocols, m: AnyMessage) -> bool {
+    match m {
+        .Handshake(_) | .TxSubmission(_) => false
+        .KeepAlive(_) => p.keepalive is .Server(_)
+        .PeerSharing(_) => p.peersharing is .Busy(_)
+        .BlockFetch(_) => p.blockfetch is .Busy(_) | .Streaming(_)
+        .ChainSync(_) => p.chainsync is .CanAwait | .MustReply | .Intersect(_)
+        .LeiosNotify(_) => p.leios_notify is .Busy | .Quit
+        .LeiosFetch(_) => p.leios_fetch is .AwaitingBlock(_) | .AwaitingBlockTxs(_, _)
+    }
+}
+
 /// The accepted version data, once the handshake succeeded.
 pub fn Protocols.version(p: Protocols) -> Option<handshake.n2n.VersionData> {
     if p.handshake is .Done(.Accepted(_, data)) { return .Some(data) }

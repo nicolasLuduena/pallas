@@ -1,0 +1,536 @@
+/// The connections of a TCP interface: one non-blocking reactor, driven by `turn`.
+namespace pallas.network2
+
+/// How long a connection attempt may take: the 3 minutes for which TCP must keep retransmitting a
+/// SYN (RFC 9293, section 3.8.3, MUST-23).
+pub const DEFAULT_CONNECT_TIMEOUT_NS: u64 = 180 * SECOND_NS
+
+/// How long the node waits for a client's next keep-alive (`timeLimitsKeepAlive`).
+pub const DEFAULT_IDLE_TIMEOUT_NS: u64 = 97 * SECOND_NS
+
+/// Bounds on what a connection may cost.
+@derive(Copy)
+pub struct TcpOptions {
+    pub connect_timeout_ns: u64 = 180_000_000_000
+    /// Drop a connection that has said nothing for this long.
+    pub idle_timeout_ns: Option<u64> = .None
+    /// Drop a connection that takes none of the bytes waiting for it for this long. After a
+    /// disconnect, also the longest the rest may take to go out.
+    pub write_timeout_ns: u64 = 60_000_000_000
+    /// After a disconnect: how long the peer may take none of what is still queued, and then how
+    /// long it may take to hang up.
+    pub linger_ns: u64 = 5_000_000_000
+    /// Drop a connection with more than this many bytes of messages waiting.
+    pub max_outbound_bytes: u64 = 268_435_456
+    /// Connections open at once, those being closed included.
+    pub max_connections: u64 = 512
+    /// Whether inbound messages are bounded by their channel's size limit.
+    pub size_limits: bool = true
+}
+
+@derive(Eq, Copy)
+priv enum Phase {
+    Connecting
+    Open
+    /// Disconnecting: only what is queued still goes out.
+    Flushing
+    /// Our side is shut; input is dropped until the peer hangs up.
+    Draining
+}
+
+priv struct Outgoing {
+    msg: AnyMessage
+    payload: Vec<u8>
+}
+
+priv struct Conn {
+    pid: PeerId
+    fd: i32
+    phase: Phase
+    /// Addresses still to try while connecting.
+    addrs: Vec<std.sys.SocketAddr>
+    /// When the phase must be over, for all but `Open`.
+    deadline_ns: u64
+    /// What the poller watches; `.None` when it does not know the descriptor.
+    watched: Option<std.sys.Interest>
+    /// Bytes of a segment not complete yet.
+    rx: std.bytes.Bytes
+    buffers: ChannelBuffers
+    outbox: Fifo<Outgoing>
+    /// Payload bytes in `outbox`.
+    waiting: u64
+    /// The segments of `sending`, written up to `tx_at`.
+    tx: std.bytes.Bytes
+    tx_at: u64
+    sending: Option<AnyMessage>
+    heard_ns: u64
+    /// When bytes last left, or first had to wait.
+    progress_ns: u64
+}
+
+priv fn Conn.has_output(c: Conn) -> bool { c.tx_at < c.tx.len() || !c.outbox.is_empty() }
+
+priv struct Lookup {
+    pid: PeerId
+    deadline_ns: u64
+}
+
+priv struct Pool {
+    /// The mode bit of the segments we send; the peer's have the other one.
+    mode: u16
+    options: TcpOptions
+    poller: Option<std.sys.Poller>
+    /// By poller token. 0 is the listener's.
+    conns: Map<u64, Conn>
+    next_token: u64
+    /// Connections not yet reported disconnected.
+    by_peer: Map<PeerId, u64>
+    lookups: Fifo<Lookup>
+    commands: Fifo<InterfaceCommand<AnyMessage>>
+    events: Fifo<InterfaceEvent<AnyMessage>>
+    started_ns: Option<u64>
+}
+
+priv const LISTENER_TOKEN: u64 = 0
+
+/// Bytes read from, and written to, one connection before the others get their turn.
+priv const IO_BUDGET: u64 = 262_144
+priv const READ_CHUNK: u64 = 65_536
+
+priv fn new_pool(mode: u16, options: TcpOptions) -> Pool {
+    Pool {
+        mode, options, poller: .None, conns: Map.new(), next_token: 1, by_peer: Map.new()
+        lookups: Fifo.new(), commands: Fifo.new(), events: Fifo.new(), started_ns: .None
+    }
+}
+
+priv fn new_conn(pid: PeerId, fd: i32, phase: Phase, now_ns: u64, deadline_ns: u64, options: TcpOptions) -> Conn {
+    let c = Conn {
+        pid: pid.clone(), fd, phase, addrs: [], deadline_ns, watched: .None
+        rx: std.bytes.Bytes.new(), buffers: ChannelBuffers.new(), outbox: Fifo.new(), waiting: 0
+        tx: std.bytes.Bytes.new(), tx_at: 0, sending: .None, heard_ns: now_ns, progress_ns: now_ns
+    }
+    if !options.size_limits { c.buffers.disable_size_limits() }
+    c
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "connect timeout"
+        .BrokenPipe => "the peer closed the connection"
+        .Denied => "permission denied"
+        .Invalid => "invalid argument"
+        .NotFound => "not found"
+        .Other { code } => "I/O error ${std.text.show(code)}"
+        .Exists | .NotDir | .IsDir | .NotEmpty | .UnexpectedEof | .WouldBlock => "I/O error"
+    }
+}
+
+// Descriptors are kept as numbers, which the pool owns, because a linear `Fd` cannot live in a
+// collection of ordinary values. Each call lends the number to `std.sys.Net` for one operation.
+
+@derive(Eq)
+priv enum Io {
+    Moved(u64)
+    Blocked
+    Ended
+    Failed(str)
+}
+
+priv fn read_socket(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Io needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut into, max)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch {
+        e => if e.kind is .WouldBlock || e.is_interrupted() { .Blocked } else { .Failed(io_text(e)) }
+    }
+}
+
+priv fn write_socket(raw: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        .Moved(std.sys.Net.send_from(fd, tx, from)?)
+    } catch {
+        e => if e.kind is .WouldBlock || e.is_interrupted() { .Blocked } else { .Failed(io_text(e)) }
+    }
+}
+
+priv fn finish_connect(raw: i32) -> Option<str> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        std.sys.Net.connect_finish(fd)?
+        .None
+    } catch { e => .Some(io_text(e)) }
+}
+
+priv fn shut_socket(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    // The peer may be gone already, which is as good.
+    let _ = try std.sys.Net.shutdown_write(fd)
+}
+
+/// Stops watching the connection's descriptor and closes it.
+priv fn close_conn(mut p: Pool, c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if p.poller is .Some(_) && c.watched is .Some(_) {
+        let poller = std.mem.replace(mut p.poller, .None)
+        if move poller is .Some(q) {
+            let _ = try std.sys.Poll.deregister(mut q, c.fd)
+            p.poller = .Some(move q)
+        }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+}
+
+/// Has the poller watch for what the phase needs. False when it cannot.
+priv fn watch(mut p: Pool, token: u64, mut c: Conn) -> bool needs { std.sys.Poll } {
+    let readable = std.sys.Interest.of(.Readable)
+    let writable = std.sys.Interest.of(.Writable)
+    let want = match c.phase {
+        .Connecting | .Flushing => writable
+        .Open => if c.has_output() { readable.with(.Writable) } else { readable }
+        .Draining => readable
+    }
+    if c.watched == Option.Some(want) { return true }
+    let taken = std.mem.replace(mut p.poller, .None)
+    let ok = false
+    if move taken is .Some(q) {
+        let r = if c.watched is .None {
+            try std.sys.Poll.register(mut q, c.fd, std.sys.Token { raw: token }, want)
+        } else {
+            try std.sys.Poll.modify(mut q, c.fd, std.sys.Token { raw: token }, want)
+        }
+        ok = r.is_ok()
+        p.poller = .Some(move q)
+    }
+    if ok { c.watched = .Some(want) }
+    ok
+}
+
+/// Files the connection under `token`, watched; or drops it if that fails.
+priv fn keep(mut p: Pool, token: u64, move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if watch(mut p, token, mut c) {
+        p.conns.insert(token, move c)
+    } else {
+        drop_conn(mut p, move c, "cannot watch the socket")
+    }
+}
+
+/// Ends a connection that went wrong and reports it.
+priv fn drop_conn(mut p: Pool, move c: Conn, why: str) needs { std.sys.Net, std.sys.Poll } {
+    close_conn(mut p, c)
+    match c.phase {
+        .Connecting | .Open => {
+            let _ = p.by_peer.remove(c.pid)
+            p.events.push(.Error(c.pid.clone(), InterfaceError { text: why.clone() }))
+        }
+        .Flushing => {
+            let _ = p.by_peer.remove(c.pid)
+            p.events.push(.Disconnected(c.pid.clone()))
+        }
+        .Draining => {}
+    }
+}
+
+/// Everything queued is out: shuts our side and reports the peer disconnected, then waits for it
+/// to hang up, so that it can read what was sent.
+priv fn finish_disconnect(mut p: Pool, token: u64, move c: Conn, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    shut_socket(c.fd)
+    let _ = p.by_peer.remove(c.pid)
+    p.events.push(.Disconnected(c.pid.clone()))
+    c.phase = .Draining
+    c.deadline_ns = now_ns.saturating_add(p.options.linger_ns)
+    keep(mut p, token, move c)
+}
+
+/// Dials the next address, or reports `why` when none is left.
+priv fn dial(mut p: Pool, pid: PeerId, move addrs: Vec<std.sys.SocketAddr>, now_ns: u64, deadline_ns: u64, why: str) needs { std.sys.Net, std.sys.Poll } {
+    let reason = why.clone()
+    for i in 0..addrs.len() {
+        let started = try std.sys.Net.connect_start(addrs[i])
+        match move started {
+            .Err(e) => { reason = io_text(e) }
+            .Ok(start) => {
+                let token = p.next_token
+                p.next_token += 1
+                let rest = addrs.slice(i + 1, addrs.len())
+                match move start {
+                    .Connected { fd } => {
+                        let c = new_conn(pid, std.os.into_raw(move fd), .Open, now_ns, 0, p.options)
+                        p.by_peer.insert(pid.clone(), token)
+                        p.events.push(.Connected(pid.clone()))
+                        keep(mut p, token, move c)
+                    }
+                    .InProgress { fd } => {
+                        let c = new_conn(pid, std.os.into_raw(move fd), .Connecting, now_ns, deadline_ns, p.options)
+                        c.addrs = move rest
+                        p.by_peer.insert(pid.clone(), token)
+                        keep(mut p, token, move c)
+                    }
+                }
+                return
+            }
+        }
+    }
+    let _ = p.by_peer.remove(pid)
+    p.events.push(.Error(pid.clone(), InterfaceError { text: move reason }))
+}
+
+/// Writes what is queued until the socket is full or the budget is spent.
+priv fn pump(mut p: Pool, mut c: Conn, now_ns: u64) -> Option<str> needs { std.sys.Net } {
+    let budget = IO_BUDGET
+    loop {
+        if c.tx_at < c.tx.len() {
+            if budget == 0 { return .None }
+            match write_socket(c.fd, c.tx, c.tx_at) {
+                .Moved(n) => {
+                    c.tx_at += n
+                    c.progress_ns = now_ns
+                    budget = budget.saturating_sub(n)
+                }
+                .Blocked => { return .None }
+                .Ended => { return .Some("the peer closed the connection") }
+                .Failed(why) => { return .Some(why) }
+            }
+            continue
+        }
+        if std.mem.replace(mut c.sending, .None) is .Some(msg) {
+            p.events.push(.Sent(c.pid.clone(), msg))
+        }
+        c.tx.clear()
+        c.tx_at = 0
+        let .Some(next) = c.outbox.pop() else { return .None }
+        c.waiting -= next.payload.len()
+        let age_us = (now_ns - std.num.min(p.started_ns ?? now_ns, now_ns)) / 1000
+        push_segments(mut c.tx, next.msg.channel() | p.mode, (age_us & 0xffff_ffff).to_u32(), next.payload)
+        c.sending = .Some(next.msg)
+    }
+}
+
+/// Reads the whole segments of `c.rx` and queues the messages they complete.
+priv fn take_segments(mut p: Pool, mut c: Conn) fails { FrameError } {
+    let at: u64 = 0
+    while segment_at(c.rx, at)? is .Some(h) {
+        let from = at + HEADER_LEN
+        at = from + h.payload_len.to_u64()
+        // A full-duplex peer may also start mini-protocols of its own towards us. This side does
+        // not answer those, and their bytes must not mix with the replies to ours.
+        if h.protocol & PROTOCOL_SERVER == p.mode { continue }
+        let msgs = c.buffers.absorb<AnyMessage>(h.protocol & 0x7fff, c.rx.view_range(from, at))?
+        if !msgs.is_empty() { p.events.push(.Recv(c.pid.clone(), msgs)) }
+    }
+    c.rx.consume(at)
+}
+
+/// Reads until the socket is empty or the budget is spent.
+priv fn receive(mut p: Pool, mut c: Conn, now_ns: u64) -> Option<str> needs { std.sys.Net } {
+    let budget = IO_BUDGET
+    while budget > 0 {
+        match read_socket(c.fd, mut c.rx, std.num.min(budget, READ_CHUNK)) {
+            .Moved(n) => {
+                budget = budget.saturating_sub(n)
+                c.heard_ns = now_ns
+                if c.phase == Phase.Draining {
+                    c.rx.clear()
+                } else if (try take_segments(mut p, mut c)) is .Err(e) {
+                    return .Some(e.text())
+                }
+            }
+            .Blocked => { return .None }
+            .Ended => { return .Some("the peer closed the connection") }
+            .Failed(why) => { return .Some(why) }
+        }
+    }
+    .None
+}
+
+priv fn run_command(mut p: Pool, cmd: InterfaceCommand<AnyMessage>, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    match cmd {
+        .Connect(pid) => {
+            // One connection per peer: a second attempt while one is open adds nothing.
+            if p.by_peer.contains(pid) { return }
+            let deadline_ns = now_ns.saturating_add(p.options.connect_timeout_ns)
+            let literal = try std.sys.SocketAddr.parse_ip(pid.host, pid.port)
+            if p.conns.len() >= p.options.max_connections {
+                p.events.push(.Error(pid.clone(), InterfaceError { text: "too many connections" }))
+            } else if literal is .Ok(addr) {
+                dial(mut p, pid, [addr], now_ns, deadline_ns, "no address")
+            } else {
+                // Any token will do until the name is resolved: 0 is never a connection's.
+                p.by_peer.insert(pid.clone(), LISTENER_TOKEN)
+                p.lookups.push(Lookup { pid: pid.clone(), deadline_ns })
+            }
+        }
+        .Send(pid, msg) => {
+            let token = p.by_peer.get(pid) ?? LISTENER_TOKEN
+            let .Some(c) = p.conns.remove(token) else { return }
+            if c.phase != Phase.Open {
+                p.conns.insert(token, move c)
+                return
+            }
+            let payload = msg.payload()
+            if !c.has_output() { c.progress_ns = now_ns }
+            c.waiting += payload.len()
+            c.outbox.push(Outgoing { msg: msg.clone(), payload: move payload })
+            if c.waiting > p.options.max_outbound_bytes {
+                drop_conn(mut p, move c, "the peer does not read what it is sent")
+                return
+            }
+            if pump(mut p, mut c, now_ns) is .Some(why) { drop_conn(mut p, move c, why) } else { keep(mut p, token, move c) }
+        }
+        .Disconnect(pid) => {
+            let token = p.by_peer.get(pid) ?? LISTENER_TOKEN
+            let .Some(c) = p.conns.remove(token) else {
+                let _ = p.by_peer.remove(pid)
+                p.events.push(.Disconnected(pid.clone()))
+                return
+            }
+            match c.phase {
+                .Connecting => {
+                    close_conn(mut p, c)
+                    let _ = p.by_peer.remove(pid)
+                    p.events.push(.Disconnected(pid.clone()))
+                }
+                .Open => {
+                    c.phase = .Flushing
+                    c.deadline_ns = now_ns.saturating_add(p.options.write_timeout_ns)
+                    c.progress_ns = now_ns
+                    if c.has_output() { keep(mut p, token, move c) } else { finish_disconnect(mut p, token, move c, now_ns) }
+                }
+                .Flushing | .Draining => { p.conns.insert(token, move c) }
+            }
+        }
+    }
+}
+
+/// Resolves the name of one peer. This waits for the resolver, so a turn does at most one.
+priv fn resolve_one(mut p: Pool, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    while p.lookups.pop() is .Some(l) {
+        // Disconnected since, or resolved for a later command.
+        if (p.by_peer.get(l.pid) ?? p.next_token) != LISTENER_TOKEN { continue }
+        let addrs: Vec<std.sys.SocketAddr> = []
+        if (try std.sys.Dns.resolve(l.pid.host)) is .Ok(hosts) {
+            for h in hosts { if (try std.sys.SocketAddr.parse_ip(h, l.pid.port)) is .Ok(a) { addrs.push(a) } }
+        }
+        dial(mut p, l.pid, move addrs, now_ns, l.deadline_ns, "cannot resolve the host name")
+        return
+    }
+}
+
+/// What a ready descriptor allows.
+priv fn on_ready(mut p: Pool, e: std.sys.PollEvent, now_ns: u64, may_read: bool) needs { std.sys.Net, std.sys.Poll } {
+    let token = e.token.raw
+    let .Some(c) = p.conns.remove(token) else { return }
+    if c.phase == Phase.Connecting {
+        if finish_connect(c.fd) is .Some(why) {
+            close_conn(mut p, c)
+            dial(mut p, c.pid, c.addrs.clone(), now_ns, c.deadline_ns, why)
+            return
+        }
+        c.phase = .Open
+        c.heard_ns = now_ns
+        c.addrs = []
+        p.events.push(.Connected(c.pid.clone()))
+        keep(mut p, token, move c)
+        return
+    }
+    if e.writable && c.has_output() || c.phase == Phase.Flushing {
+        if pump(mut p, mut c, now_ns) is .Some(why) {
+            drop_conn(mut p, move c, why)
+            return
+        }
+        if c.phase == Phase.Flushing && !c.has_output() {
+            finish_disconnect(mut p, token, move c, now_ns)
+            return
+        }
+    }
+    let hears = c.phase == Phase.Draining || (c.phase == Phase.Open && may_read)
+    if hears && (e.readable || e.hangup || e.error) {
+        if receive(mut p, mut c, now_ns) is .Some(why) {
+            drop_conn(mut p, move c, why)
+            return
+        }
+    }
+    keep(mut p, token, move c)
+}
+
+/// When this connection must be looked at, whatever its socket does.
+priv fn conn_deadline(c: Conn, options: TcpOptions) -> Option<u64> {
+    if c.phase == Phase.Flushing { return .Some(std.num.min(c.deadline_ns, c.progress_ns.saturating_add(options.linger_ns))) }
+    if c.phase != Phase.Open { return .Some(c.deadline_ns) }
+    let at = std.u64.MAX
+    if options.idle_timeout_ns is .Some(idle) { at = c.heard_ns.saturating_add(idle) }
+    if c.has_output() { at = std.num.min(at, c.progress_ns.saturating_add(options.write_timeout_ns)) }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+priv fn next_deadline(p: Pool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for c in p.conns.values_view() {
+        if conn_deadline(c, p.options) is .Some(at) && (best is .None || at < (best ?? 0)) { best = .Some(at) }
+    }
+    best
+}
+
+priv fn run_deadlines(mut p: Pool, now_ns: u64, may_read: bool) needs { std.sys.Net, std.sys.Poll } {
+    let late: Vec<u64> = []
+    for i in 0..p.conns.len() {
+        if conn_deadline(p.conns.values_view()[i], p.options) is .Some(at) && now_ns >= at { late.push(p.conns.keys_view()[i]) }
+    }
+    for token in late {
+        let .Some(c) = p.conns.remove(token) else { continue }
+        let stalled = c.has_output() && now_ns >= c.progress_ns.saturating_add(p.options.write_timeout_ns)
+        // Not silent as far as we know: this turn did not listen.
+        if c.phase == Phase.Open && !stalled && !may_read {
+            p.conns.insert(token, move c)
+            continue
+        }
+        let why = match c.phase {
+            .Connecting => "connect timeout"
+            .Open => if stalled { "the peer does not read what it is sent" } else { "the peer has gone silent" }
+            .Flushing | .Draining => "disconnected"
+        }
+        drop_conn(mut p, move c, why)
+    }
+}
+
+/// Opens the poller the first time.
+priv fn ensure_poller(mut p: Pool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if p.poller is .None { p.poller = .Some(std.sys.Poll.open()?) }
+}
+
+/// Waits until something is ready, a deadline passes or `timeout_ns` is over.
+priv fn wait_ready(mut p: Pool, timeout_ns: Option<u64>, now_ns: u64) -> Vec<std.sys.PollEvent> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let wait = timeout_ns
+    if next_deadline(p) is .Some(at) { wait = .Some(std.num.min(timeout_ns ?? std.u64.MAX, at.saturating_sub(now_ns))) }
+    if !p.events.is_empty() || !p.lookups.is_empty() { wait = .Some(0) }
+    let ready: Vec<std.sys.PollEvent> = []
+    let taken = std.mem.replace(mut p.poller, .None)
+    if move taken is .Some(q) {
+        let r = try std.sys.Poll.wait(mut q, mut ready, wait)
+        p.poller = .Some(move q)
+        let _ = r?
+    }
+    ready
+}
+
+/// Does the queued commands, in order.
+priv fn run_pool_commands(mut p: Pool, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if p.started_ns is .None { p.started_ns = .Some(now_ns) }
+    while p.commands.pop() is .Some(cmd) { run_command(mut p, cmd, now_ns) }
+}
+
+/// Closes every connection at once, without telling anyone.
+priv fn close_pool(mut p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    while p.conns.len() > 0 {
+        let token = p.conns.keys_view()[0]
+        if p.conns.remove(token) is .Some(c) { close_conn(mut p, c) }
+    }
+    p.by_peer.clear()
+    let taken = std.mem.replace(mut p.poller, .None)
+    if move taken is .Some(q) { let _ = try std.sys.Poll.close(mut q) }
+}

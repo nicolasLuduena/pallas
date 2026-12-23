@@ -483,14 +483,54 @@ test "responder: a peer cannot answer its own requests" {
     }
 }
 
-test "responder: a second request before the answer is a violation" {
-    for m in [AnyMessage.KeepAlive(.KeepAlive(1)), .ChainSync(.RequestNext), .BlockFetch(.RequestRange(far_range())), .PeerSharing(.ShareRequest(1)), .LeiosNotify(.RequestNext), .LeiosFetch(.BlockRequest(.Origin))] {
+test "responder: requests sent ahead of the answers are taken in order" {
+    let requests: Vec<AnyMessage> = [.KeepAlive(.KeepAlive(1)), .ChainSync(.RequestNext), .BlockFetch(.RequestRange(far_range())), .PeerSharing(.ShareRequest(1)), .LeiosNotify(.RequestNext), .LeiosFetch(.BlockRequest(.Origin))]
+    let answers: Vec<AnyMessage> = [.KeepAlive(.ResponseKeepAlive(1)), .ChainSync(.RollBackward(.Origin, mock_tip())), .BlockFetch(.NoBlocks), .PeerSharing(.SharePeers([])), .LeiosNotify(.Canceled), .LeiosFetch(.Block([1]))]
+    for i in 0..6 {
         let b = ResponderBehavior.new()
         let pid = test_peer(1)
         accept_peer(mut b, pid)
-        let outs = arrives(mut b, pid, [m.clone(), m.clone(), m.clone()])
-        assert outs.len() == 1 && peer_state(b, pid)?.violation
+        // One request is heard at a time, the next once the answer has left.
+        assert arrives(mut b, pid, [requests[i].clone(), requests[i].clone(), requests[i].clone()]).len() == 1
+        assert peer_state(b, pid)?.pipelined.len() == 2
+        for left in [1u64, 0] {
+            goes(mut b, pid, answers[i])
+            assert replies(mut b).len() == 1 && peer_state(b, pid)?.pipelined.len() == left
+        }
+        goes(mut b, pid, answers[i])
+        assert replies(mut b).is_empty()
+        assert peer_state(b, pid)?.pipelined_bytes == 0 && !peer_state(b, pid)?.violation
     }
+}
+
+test "responder: waiting requests of one protocol do not hold up another" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    assert arrives(mut b, pid, [.ChainSync(.RequestNext), .ChainSync(.RequestNext), .KeepAlive(.KeepAlive(5)), .ChainSync(.Done)]).len() == 2
+    // `AwaitReply` leaves the turn with us.
+    goes(mut b, pid, .ChainSync(.AwaitReply))
+    goes(mut b, pid, .KeepAlive(.ResponseKeepAlive(5)))
+    assert replies(mut b).is_empty() && peer_state(b, pid)?.pipelined.len() == 2
+    goes(mut b, pid, .ChainSync(.RollForward(mock_header(), mock_tip())))
+    assert events(replies(mut b)) == [ResponderEvent.NextHeaderRequested(pid.clone())]
+    goes(mut b, pid, .ChainSync(.RollForward(mock_header(), mock_tip())))
+    assert peer_state(b, pid)?.protocols.chainsync == chainsync.State<chainsync.HeaderContent>.Done
+    assert !peer_state(b, pid)?.violation
+}
+
+test "responder: a peer cannot make requests pile up" {
+    let b = ResponderBehavior.new()
+    let pid = test_peer(1)
+    accept_peer(mut b, pid)
+    let n: u64 = 0
+    while !peer_state(b, pid)?.violation {
+        let _ = arrives(mut b, pid, [.ChainSync(.RequestNext)])
+        n += 1
+        assert n < 40_000
+    }
+    // One heard, 32,767 waiting at two bytes each, one too many.
+    assert n == 32_769 && peer_state(b, pid)?.pipelined_bytes <= 65_535
 }
 
 test "responder: nothing but the handshake is heard before it is complete" {

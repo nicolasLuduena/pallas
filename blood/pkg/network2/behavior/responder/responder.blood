@@ -12,6 +12,10 @@ pub struct ResponderState {
     pub unsent: UnsentRequests
     /// When the handshake must be complete.
     pub handshake_deadline: Option<u64>
+    /// Requests that came before the one before them was answered, in order.
+    pub pipelined: Vec<AnyMessage>
+    /// Encoded bytes of `pipelined`.
+    pub pipelined_bytes: u64
     /// Transaction ids received and not acknowledged yet.
     pub tx_unacknowledged: u16
     /// Of those, the ones whose transactions are still to be asked for.
@@ -26,6 +30,8 @@ pub fn ResponderState.new() -> ResponderState {
         error_count: 0
         unsent: UnsentRequests.new()
         handshake_deadline: .None
+        pipelined: []
+        pipelined_bytes: 0
         tx_unacknowledged: 0
         tx_wanted: []
     }
@@ -196,28 +202,54 @@ priv fn put_responder(mut b: ResponderBehavior, i: u64, move state: ResponderSta
     slots[i] = move state
 }
 
+/// Pipelined requests a peer may have waiting, together. The node's chain-sync client keeps 300 of
+/// two bytes each in flight at most, its block-fetch client 100 of about 90.
+priv const MAX_PIPELINED_BYTES: u64 = 65_535
+
+/// Hands one message to its protocol and, unless it breaks it, to the visitor it concerns.
+priv fn hear(mut b: ResponderBehavior, pid: PeerId, mut state: ResponderState, m: AnyMessage, now_ns: u64) {
+    // Nothing but the handshake may come before it is complete.
+    if state.is_initialized() || m is .Handshake(_) { state.apply_inbound(m) } else { state.violation = true }
+    if state.violation { b.violations = b.violations.saturating_add(1) } else { visit_owner(mut b, m, pid, mut state, now_ns) }
+}
+
 pub fn ResponderBehavior.on_inbound_msg(mut b: ResponderBehavior, pid: PeerId, m: AnyMessage, now_ns: u64) {
     let .Some(i) = b.peers.index_of_opt(pid) else { return }
     let state = take_responder(mut b, i)
     // A peer that broke a protocol gets nothing more; housekeeping disconnects it.
     if !state.violation {
-        // Nothing but the handshake may come before it is complete.
-        if state.is_initialized() || m is .Handshake(_) { state.apply_inbound(m) } else { state.violation = true }
-        if state.violation { b.violations = b.violations.saturating_add(1) } else { visit_owner(mut b, m, pid, mut state, now_ns) }
+        let bytes = if state.is_initialized() && sent_by_client(m) && server_has_turn(state.protocols, m) { m.payload().len() } else { 0 }
+        if bytes == 0 || state.pipelined_bytes + bytes > MAX_PIPELINED_BYTES {
+            hear(mut b, pid, mut state, m, now_ns)
+        } else {
+            state.pipelined.push(m.clone())
+            state.pipelined_bytes += bytes
+        }
     }
     put_responder(mut b, i, move state)
 }
 
 /// The transport sent `m`.
 pub fn ResponderBehavior.on_outbound_msg(mut b: ResponderBehavior, pid: PeerId, m: AnyMessage, now_ns: u64) {
-    let .Some(i) = b.peers.index_of_opt(pid) else { return }
-    let state = take_responder(mut b, i)
+    let .Some(at) = b.peers.index_of_opt(pid) else { return }
+    let state = take_responder(mut b, at)
     clear_unsent(state.protocols, mut state.unsent, m)
     let before = state.violation
     state.apply_msg(m)
     if state.violation && !before { b.violations = b.violations.saturating_add(1) }
     if !state.violation { visit_all_responders(mut b, .OutboundMsg, pid, mut state, now_ns) }
-    put_responder(mut b, i, move state)
+    // Our turn may be over: take the requests that waited for that.
+    let i: u64 = 0
+    while !state.violation && i < state.pipelined.len() {
+        if state.pipelined[i].channel() != m.channel() || server_has_turn(state.protocols, state.pipelined[i]) {
+            i += 1
+            continue
+        }
+        let .Some(next) = (try state.pipelined.remove(i)).ok() else { break }
+        state.pipelined_bytes -= next.payload().len()
+        hear(mut b, pid, mut state, next, now_ns)
+    }
+    put_responder(mut b, at, move state)
 }
 
 priv fn responder_connected(mut b: ResponderBehavior, pid: PeerId, now_ns: u64) {

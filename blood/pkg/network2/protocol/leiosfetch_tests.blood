@@ -175,6 +175,17 @@ test "a request naming one window twice keeps its last bitmap" {
     assert pairs(pallas.codec.decode<Bitmaps>(b"\xa2\x00\x01\x00\x02")?) == [(0, 2)]
 }
 
+test "as many bitmaps as window numbers are read, no more" {
+    for (count, close) in [(65_536u64, true), (65_537, true), (65_536, false), (65_537, false)] {
+        let raw: Vec<u8> = if close { b"\xbf" } else { b"\xba\x00\x01\x00" }
+        if !close { raw.push(if count == 65_536 { 0 } else { 1 }) }
+        for _ in 0..count { raw.push_bytes(b"\x07\x01") }
+        if close { raw.push(0xff) }
+        let r = try pallas.codec.decode<Bitmaps>(raw)
+        if count == 65_536 { assert pairs(r?) == [(7, 1)] } else { assert r.is_err() }
+    }
+}
+
 test "bitmaps refuse window numbers over 16 bits and unclosed maps" {
     for bad in [b"\xa1\x1a\x00\x01\x00\x00\x01".to_vec(), b"\xbf\x00\x01".to_vec(), b"\xa2\x00\x01".to_vec(), b"\xa1\x00\x20".to_vec(), b"\x80".to_vec()] {
         assert (try pallas.codec.decode<Bitmaps>(bad)).is_err()

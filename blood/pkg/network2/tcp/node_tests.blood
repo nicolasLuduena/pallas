@@ -1,0 +1,242 @@
+/// Whole nodes talking over sockets, after `tests/initiator_responder.rs` and its harness. Each
+/// scenario runs over the loopback device and over the simulated network, which cuts reads and
+/// writes short, delays them and fails them for the moment.
+namespace pallas.network2
+
+/// A responder with a made-up chain, and the nodes connected to it. All in one thread, taking
+/// turns.
+priv struct Rig {
+    server: Manager<TcpListenerInterface, ResponderBehavior>
+    /// The slot of the chain's tip.
+    slot: u64
+    server_events: Vec<ResponderEvent>
+    clients: Vec<Client>
+    kept_ns: u64
+}
+
+priv struct Client {
+    node: Manager<TcpInterface, InitiatorBehavior>
+    events: Vec<InitiatorEvent>
+}
+
+priv fn rig_tip(slot: u64) -> chainsync.Tip { chainsync.Tip { point: a_point(slot, 0xaa), block_no: slot } }
+
+priv fn new_rig() -> Rig needs { std.sys.Net } fails { std.sys.IoError } {
+    Rig {
+        server: Manager { interface: TcpListenerInterface.bind(std.sys.SocketAddr.localhost(0), TcpOptions {})?, behavior: ResponderBehavior.new() }
+        slot: 0, server_events: [], clients: [], kept_ns: 0
+    }
+}
+
+/// Adds a node that connects to the responder; its number.
+priv fn add_client(mut r: Rig) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let c = Client { node: Manager { interface: TcpInterface.new(TcpOptions {}), behavior: InitiatorBehavior.new() }, events: [] }
+    let pid = server_id(r)?
+    let now_ns = std.sys.Clock.now()
+    c.node.behavior.execute(InitiatorCommand.IncludePeer(pid), now_ns)
+    c.node.behavior.execute(InitiatorCommand.Housekeeping, now_ns)
+    r.clients.push(move c)
+    r.clients.len() - 1
+}
+
+priv fn server_id(r: Rig) -> PeerId needs { std.sys.Net } fails { std.sys.IoError } { PeerId { host: "127.0.0.1", port: r.server.interface.port()? } }
+
+priv fn tell(mut r: Rig, i: u64, move cmd: InitiatorCommand) needs { std.sys.Clock } { r.clients[i].node.behavior.execute(move cmd, std.sys.Clock.now()) }
+
+/// Answers what the responder was asked, as an application with a chain would.
+priv fn serve(mut r: Rig, event: ResponderEvent, now_ns: u64) {
+    match event {
+        .PeerInitialized(_, _, _) => r.server.behavior.execute(ResponderCommand.Housekeeping, now_ns)
+        .IntersectionRequested(pid, _) => r.server.behavior.execute(ResponderCommand.ProvideIntersection(pid.clone(), .Origin, rig_tip(r.slot)), now_ns)
+        .NextHeaderRequested(pid) => {
+            r.slot += 1
+            r.server.behavior.execute(ResponderCommand.ProvideHeader(pid.clone(), mock_header(), rig_tip(r.slot)), now_ns)
+        }
+        .BlockRangeRequested(pid, _) => {
+            let one: Vec<u8> = []
+            one.resize_u8(64, 0xde)
+            // Larger than one segment.
+            let two: Vec<u8> = []
+            two.resize_u8(150_000, 0xde)
+            r.server.behavior.execute(ResponderCommand.ProvideBlocks(pid.clone(), [move one, move two]), now_ns)
+        }
+        .PeersRequested(pid, _) => r.server.behavior.execute(ResponderCommand.ProvidePeers(pid.clone(), []), now_ns)
+        _ => {}
+    }
+}
+
+/// One turn for everyone, and housekeeping every 50 ms.
+priv fn step(mut r: Rig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress } fails { std.sys.IoError } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= r.kept_ns {
+        r.kept_ns = now_ns + 50_000_000
+        for i in 0..r.clients.len() { r.clients[i].node.behavior.execute(InitiatorCommand.Housekeeping, now_ns) }
+    }
+    while r.server.poll_next(now_ns) is .Some(event) {
+        serve(mut r, event, now_ns)
+        r.server_events.push(event)
+    }
+    r.server.interface.turn(.Some(200_000))?
+    for i in 0..r.clients.len() {
+        while r.clients[i].node.poll_next(now_ns) is .Some(event) { r.clients[i].events.push(event) }
+        r.clients[i].node.interface.turn(.Some(200_000))?
+    }
+}
+
+/// Steps until client `i` has an event `done` picks. Fails the test after ten seconds.
+priv fn wait_for(mut r: Rig, i: u64, done: InitiatorEvent -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress, std.test.Asserts } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let seen: u64 = 0
+    loop {
+        while seen < r.clients[i].events.len() {
+            if done(r.clients[i].events[seen]) { return }
+            seen += 1
+        }
+        assert std.sys.Clock.now() - start < 10 * SECOND_NS
+        step(mut r)?
+    }
+}
+
+priv fn count_events(r: Rig, i: u64, pred: InitiatorEvent -> bool) -> u64 {
+    let n: u64 = 0
+    for e in r.clients[i].events { if pred(e) { n += 1 } }
+    n
+}
+
+priv fn close_rig(mut r: Rig) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..r.clients.len() { r.clients[i].node.interface.close() }
+    r.server.interface.close()
+}
+
+priv fn wait_for_headers(mut r: Rig, i: u64, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress, std.test.Asserts } fails { std.sys.IoError } {
+    let want = chainsync.Tip { point: a_point(n, 0xaa), block_no: n }
+    wait_for(mut r, i, { e => e is .BlockHeaderReceived(_, h, t) && h == mock_header() && t == want })?
+}
+
+/// `handshake_completes`, `chainsync_receives_headers`, `blockfetch_receives_blocks` and
+/// `full_protocol_flow` of the Rust tests, one after the other on one connection.
+priv fn full_flow() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress, std.test.Asserts } fails { std.sys.IoError } {
+    let r = new_rig()?
+    let i = add_client(mut r)?
+    let pid = server_id(r)?
+    tell(mut r, i, .StartSync([.Origin]))
+    wait_for(mut r, i, { e => e is .PeerInitialized(_, 14, _) })?
+    wait_for(mut r, i, { e => e is .IntersectionFound(_, .Origin, _) })?
+
+    tell(mut r, i, .ContinueSync(pid.clone()))
+    wait_for_headers(mut r, i, 1)?
+    tell(mut r, i, .ContinueSync(pid.clone()))
+    wait_for_headers(mut r, i, 2)?
+
+    tell(mut r, i, .RequestBlocks(far_range()))
+    wait_for(mut r, i, { e => e is .BlockBodyReceived(_, body) && body.len() == 64 })?
+    wait_for(mut r, i, { e => e is .BlockBodyReceived(_, body) && body.len() == 150_000 })?
+
+    tell(mut r, i, .ContinueSync(pid.clone()))
+    wait_for_headers(mut r, i, 3)?
+    assert count_events(r, i, { e => e is .BlockBodyReceived(_, _) }) == 2
+    assert r.server.behavior.violations == 0 && r.clients[i].node.behavior.peers.values_view()[0].error_count == 0
+    close_rig(mut r)
+}
+
+/// `connection_sustained_over_time`: two seconds of keep-alives, then still usable.
+priv fn sustained() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress, std.test.Asserts } fails { std.sys.IoError } {
+    let r = new_rig()?
+    let i = add_client(mut r)?
+    wait_for(mut r, i, { e => e is .PeerInitialized(_, _, _) })?
+    let end = std.sys.Clock.now() + 2 * SECOND_NS
+    while std.sys.Clock.now() < end { step(mut r)? }
+    // One each 50 ms at best.
+    assert r.server.behavior.keepalive.responses > 10
+    tell(mut r, i, .StartSync([.Origin]))
+    wait_for(mut r, i, { e => e is .IntersectionFound(_, _, _) })?
+    assert count_events(r, i, { e => e is .PeerInitialized(_, _, _) }) == 1
+    close_rig(mut r)
+}
+
+/// `multiple_initiators`.
+priv fn several_clients() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress, std.test.Asserts } fails { std.sys.IoError } {
+    let r = new_rig()?
+    let pid = server_id(r)?
+    for _ in 0..3 {
+        let i = add_client(mut r)?
+        tell(mut r, i, .StartSync([.Origin]))
+    }
+    for i in 0..3 {
+        wait_for(mut r, i, { e => e is .PeerInitialized(_, _, _) })?
+        wait_for(mut r, i, { e => e is .IntersectionFound(_, _, _) })?
+        tell(mut r, i, .ContinueSync(pid.clone()))
+        wait_for(mut r, i, { e => e is .BlockHeaderReceived(_, _, _) })?
+    }
+    assert r.server.behavior.peers.len() == 3 && r.server.behavior.connection.active_peers() == 3
+    close_rig(mut r)
+}
+
+/// A client that leaves is reported and forgotten; the client hears when the server leaves.
+priv fn partings() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, PeerAddress, std.test.Asserts } fails { std.sys.IoError } {
+    let r = new_rig()?
+    let first = add_client(mut r)?
+    let second = add_client(mut r)?
+    let pid = server_id(r)?
+    wait_for(mut r, first, { e => e is .PeerInitialized(_, _, _) })?
+    wait_for(mut r, second, { e => e is .PeerInitialized(_, _, _) })?
+
+    tell(mut r, first, .DemotePeer(pid.clone()))
+    let start = std.sys.Clock.now()
+    while r.server.behavior.peers.len() > 1 || r.server.interface.connections() > 1 || r.clients[first].node.interface.connections() > 0 {
+        assert std.sys.Clock.now() - start < 10 * SECOND_NS
+        step(mut r)?
+    }
+    r.server.behavior.execute(ResponderCommand.Housekeeping, std.sys.Clock.now())
+    for s in r.clients[first].node.behavior.peers.values_view() { assert s.connection == ConnectionState.New && s.error_count == 0 }
+
+    let other = r.server.behavior.peers.keys_view()[0].clone()
+    r.server.behavior.execute(ResponderCommand.DisconnectPeer(other), std.sys.Clock.now())
+    while r.server.behavior.peers.len() > 0 || r.clients[second].node.behavior.peers.values_view()[0].connection != ConnectionState.New {
+        assert std.sys.Clock.now() - start < 20 * SECOND_NS
+        step(mut r)?
+    }
+    let gone: u64 = 0
+    for e in r.server_events { if e is .PeerDisconnected(_) { gone += 1 } }
+    assert gone >= 1
+    close_rig(mut r)
+}
+
+test "tcp loopback: handshake, headers and blocks" { provide { std.sys.Host, PeerAddress.Unknown } { full_flow()? } }
+test "tcp loopback: connection sustained over time" { provide { std.sys.Host, PeerAddress.Unknown } { sustained()? } }
+test "tcp loopback: multiple initiators" { provide { std.sys.Host, PeerAddress.Unknown } { several_clients()? } }
+test "tcp loopback: partings" { provide { std.sys.Host, PeerAddress.Unknown } { partings()? } }
+
+/// Short reads and writes, moments without readiness, and delays.
+priv fn rough() -> std.sim.NetFaults { std.sim.NetFaults { short_io: true, eagain_one_in: 5, base_delay_ns: 1_000_000, max_jitter_ns: 3_000_000 } }
+
+test "tcp simulated: handshake, headers and blocks" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, PeerAddress.Unknown } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(rough())
+        full_flow()?
+    }
+}
+
+test "tcp simulated: connection sustained over time" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, PeerAddress.Unknown } {
+        std.sim.Env.seed(seed)
+        sustained()?
+    }
+}
+
+test "tcp simulated: multiple initiators" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, PeerAddress.Unknown } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(rough())
+        several_clients()?
+    }
+}
+
+test "tcp simulated: partings" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, PeerAddress.Unknown } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(rough())
+        partings()?
+    }
+}

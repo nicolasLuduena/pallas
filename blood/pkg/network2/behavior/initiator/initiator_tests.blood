@@ -95,6 +95,25 @@ test "initiator: demote peer returns to cold" {
     assert has_disconnect_for(housekept(mut b), pid)
 }
 
+test "initiator: a warm peer about to turn hot can be demoted" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(2)
+    connect(mut b, pid)
+    let _ = shake(mut b, pid, 13)
+    assert b.promotion.warm_peers.contains(pid)
+    run(mut b, .DemotePeer(pid.clone()))
+    assert has_disconnect_for(housekept(mut b), pid) && !b.promotion.tracks(pid)
+}
+
+test "initiator: demoting a banned peer does not pardon it" {
+    let b = InitiatorBehavior.new()
+    let pid = test_peer(2)
+    connect(mut b, pid)
+    run(mut b, .BanPeer(pid.clone()))
+    run(mut b, .DemotePeer(pid.clone()))
+    assert state_of(b, pid)?.promotion == PromotionTag.Banned && has_disconnect_for(housekept(mut b), pid)
+}
+
 test "initiator: a disconnected peer gives its hot slot back" {
     let b = InitiatorBehavior.new()
     b.promotion = PromotionBehavior.new(PromotionConfig { max_hot_peers: 1 })
