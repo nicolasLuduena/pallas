@@ -1,0 +1,80 @@
+/// Scripts the way the ledger runs them: what makes one ill-formed (phase 1) and what makes it fail
+/// (phase 2), by `PlutusLedgerApi.Common.SerialisedScript` and `Eval`. Both depend on the ledger
+/// language and the major protocol version, so both take them.
+namespace pallas.uplc
+
+/// Why a script is ill-formed.
+@derive(Eq, Show)
+pub enum ScriptError {
+    LanguageNotAvailable { language: pallas.quirks.PlutusLanguage, protocol_version: u64 }
+    /// Not a CBOR byte string of definite length.
+    Cbor { at: u64, msg: str }
+    Flat { error: pallas.codec.flat.Error }
+    /// Bytes after the script, in a language that refuses them.
+    TrailingBytes { count: u64 }
+}
+
+/// Why a well-formed script did not succeed.
+@derive(Eq, Show)
+pub enum EvalError {
+    /// The script declares a Plutus Core version its language does not have yet.
+    VersionNotAvailable { version: Version }
+    FreeVariable { index: u64 }
+    Machine { error: MachineError }
+    /// From V3 on a script has to return unit.
+    InvalidReturnValue
+}
+
+pub struct ScriptResult {
+    pub error: Option<EvalError>
+    /// The cost up to the end or the failure.
+    pub spent: ExBudget
+    pub logs: Vec<str>
+}
+
+/// Decodes a script as it appears in a witness or an output: flat bytes in a CBOR byte string.
+/// Junk after that string is accepted for V1 and V2 only; junk inside it never is. A failure here
+/// is a phase-1 failure of the transaction.
+pub fn decode_script(data: [u8], l: pallas.quirks.PlutusLanguage, pv: u64) -> Program fails { ScriptError } {
+    if pv < pallas.quirks.plutus_language_introduced_in(l) {
+        fail .LanguageNotAvailable { language: l, protocol_version: pv }
+    }
+    let h = read_head(data, 0) catch { DataError { at, msg } => fail .Cbor { at, msg: msg.clone() } }
+    let .Some(len) = h.arg else { fail .Cbor { at: 0, msg: "expected a definite byte string" } }
+    if h.major != 2 { fail .Cbor { at: 0, msg: "expected a byte string" } }
+    if data.len() - h.next < len { fail .Cbor { at: h.next, msg: "end of input" } }
+    let end = h.next + len
+    let p = Program.from_flat(data[h.next..end], l, pv) catch { e => fail .Flat(e.clone()) }
+    if end != data.len() && !pallas.quirks.script_may_have_trailing_bytes(l) {
+        fail .TrailingBytes(data.len() - end)
+    }
+    p
+}
+
+/// Applies a decoded script to its arguments and runs it. The arguments are `data` in CBOR, in
+/// order: datum, redeemer and context for V1 and V2 spending scripts, redeemer and context for
+/// their other purposes, the context alone from V3. Make them with the encoder of `pallas.primitives`
+/// or `Arena.data_to_cbor`; malformed ones fail with `DataError`, which says nothing about the script.
+pub fn Program.run_script(move p: Program, ctx: Context, budget: Budget, args: Vec<Vec<u8>>) -> ScriptResult fails { DataError } {
+    let program = p
+    for a in args {
+        let c = program.arena.data_from_cbor(a)?
+        program.apply_con(c)
+    }
+    let none = ExBudget { cpu: 0, mem: 0 }
+    if !program.version.is_available_in(ctx.language, ctx.protocol_version) {
+        return ScriptResult { error: .Some(.VersionNotAvailable(program.version)), spent: none, logs: [] }
+    }
+    let skips = pallas.quirks.scope_check_skips_constr_and_case(ctx.protocol_version)
+    let free = program.free_variable(if skips { .NoCaseConstr } else { .Full })
+    if free is .Some(index) { return ScriptResult { error: .Some(.FreeVariable(index)), spent: none, logs: [] } }
+    let any_value = ctx.language is .V1 | .V2
+    let e = program.eval(ctx, budget)
+    let error: Option<EvalError> = .None
+    if e.error is .Some(why) {
+        error = .Some(.Machine(why.clone()))
+    } else if !any_value && !(e.result_constant() is .Some(.Unit)) {
+        error = .Some(.InvalidReturnValue)
+    }
+    ScriptResult { error: move error, spent: e.spent, logs: e.logs.clone() }
+}

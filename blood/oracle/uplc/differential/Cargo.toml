@@ -1,0 +1,12 @@
+[package]
+name = "uplc-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The crate Pallas's `phase2` feature uses.
+amaru-uplc = "=0.1.0"
+hex = "0.4"
+
+[workspace]

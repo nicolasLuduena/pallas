@@ -1,0 +1,770 @@
+/// What each builtin does and what it charges, following `PlutusCore.Default.Builtins`. Arguments
+/// are checked only once a builtin has all of them, and a call is paid for before it runs.
+namespace pallas.uplc
+
+/// Most indices `multiIndexArray` accepts.
+const MAX_INDEX_COUNT: u64 = 1024
+
+priv fn unlift<T>(f: Builtin, msg: str) -> T fails { MachineError } {
+    fail .Unlifting { fun: f, msg: msg.clone() }
+}
+
+priv fn failed<T>(f: Builtin, msg: str) -> T fails { MachineError } {
+    fail .BuiltinFailure { fun: f, msg: msg.clone() }
+}
+
+priv fn want_con(f: Builtin, v: Val) -> Con fails { MachineError } {
+    if v is .Con(c) { c } else { unlift(f, "expected a constant")? }
+}
+
+priv fn want_int(f: Builtin, v: Val) -> Con fails { MachineError } {
+    let c = want_con(f, v)?
+    if c is .Small(_) | .Big(_) { c } else { unlift(f, "expected an integer")? }
+}
+
+/// An integer that protocol version 11 checks against the bounds of `CInteger`.
+priv fn want_bounded_int(m: Machine, f: Builtin, v: Val) -> Con fails { MachineError } {
+    let c = want_int(f, v)?
+    if c is .Big(at) && pallas.quirks.integer_arguments_are_bounded(m.language, f.tag(), m.protocol_version)
+        && !in_signed_range(m.arena.ints[at.to_u64()], pallas.quirks.MAX_INTEGER_ARGUMENT_BITS - 1) {
+        return unlift(f, "integer out of bounds")?
+    }
+    c
+}
+
+priv fn want_i64(f: Builtin, v: Val) -> i64 fails { MachineError } {
+    if want_int(f, v)? is .Small(n) { n } else { unlift(f, "integer does not fit 64 bits")? }
+}
+
+/// How far to shift or rotate `len` bytes. Below protocol version 11 it may be any integer; one
+/// that does not fit an `i64` becomes one that does and has the same effect.
+priv fn want_distance(m: Machine, f: Builtin, v: Val, len: u64) -> i64 fails { MachineError } {
+    let n = want_int(f, v)?
+    if n is .Small(by) { return by }
+    if pallas.quirks.shift_distance_must_fit_i64(m.protocol_version) {
+        return unlift(f, "integer does not fit 64 bits")?
+    }
+    if f is .ShiftByteString || len == 0 { return std.i64.MAX }
+    let turn = std.bigint.BigInt.rem(m.arena.big_int(n), std.bigint.BigInt.from_u64(len * 8)) ?? std.bigint.BigInt.zero()
+    let small = try turn.to_i64_checked()
+    if small is .Ok(by) { by } else { 0 }
+}
+
+priv fn want_byte(f: Builtin, v: Val) -> u8 fails { MachineError } {
+    let n = want_int(f, v)?
+    if n is .Small(b) && b >= 0 && b < 256 { b.to_u8() } else { unlift(f, "integer is not a byte")? }
+}
+
+/// A byte string of any length.
+priv fn want_long_bytes(f: Builtin, v: Val) -> Con fails { MachineError } {
+    let c = want_con(f, v)?
+    if c is .Bytes { .. } { c } else { unlift(f, "expected a byte string")? }
+}
+
+/// A byte string, which from protocol version 11 on may not be too long (`CByteString`).
+priv fn want_bytes(m: Machine, f: Builtin, v: Val) -> Con fails { MachineError } {
+    let c = want_long_bytes(f, v)?
+    if c is .Bytes { from: _, len } {
+        if pallas.quirks.byte_string_argument_limit(f.tag(), m.protocol_version) is .Some(most) {
+            if len > most { return unlift(f, "byte string too long")? }
+        }
+    }
+    c
+}
+
+priv fn want_string(f: Builtin, v: Val) -> Con fails { MachineError } {
+    let c = want_con(f, v)?
+    if c is .Str { .. } { c } else { unlift(f, "expected a string")? }
+}
+
+priv fn want_bool(f: Builtin, v: Val) -> bool fails { MachineError } {
+    if want_con(f, v)? is .Bool(b) { b } else { unlift(f, "expected a bool")? }
+}
+
+priv fn want_unit(f: Builtin, v: Val) fails { MachineError } {
+    if !(want_con(f, v)? is .Unit) { return unlift(f, "expected unit")? }
+}
+
+@derive(Copy)
+priv struct ListArg { ty: u32, head: u32 }
+
+priv fn want_list(f: Builtin, v: Val) -> ListArg fails { MachineError } {
+    if want_con(f, v)? is .List { ty, head } { ListArg { ty, head } } else { unlift(f, "expected a list")? }
+}
+
+/// A list whose element type is `ty`.
+priv fn want_list_of(f: Builtin, v: Val, ty: u32) -> u32 fails { MachineError } {
+    let l = want_list(f, v)?
+    if l.ty == ty { l.head } else { unlift(f, "list has the wrong element type")? }
+}
+
+@derive(Copy)
+priv struct ArrayArg { ty: u32, from: u32, len: u32 }
+
+priv fn want_array(f: Builtin, v: Val) -> ArrayArg fails { MachineError } {
+    if want_con(f, v)? is .Array { ty, from, len } {
+        ArrayArg { ty, from, len }
+    } else {
+        unlift(f, "expected an array")?
+    }
+}
+
+/// Where the halves of a pair are.
+priv fn want_pair(f: Builtin, v: Val) -> u32 fails { MachineError } {
+    if want_con(f, v)? is .Pair { ty: _, at } { at } else { unlift(f, "expected a pair")? }
+}
+
+priv fn is_data(c: Con) -> bool { con_type_hint(c) == TY_DATA }
+
+priv fn want_data(f: Builtin, v: Val) -> Con fails { MachineError } {
+    let c = want_con(f, v)?
+    if is_data(c) { c } else { unlift(f, "expected data")? }
+}
+
+priv fn want_value(f: Builtin, v: Val) -> u32 fails { MachineError } {
+    if want_con(f, v)? is .Value(root) { root } else { unlift(f, "expected a value")? }
+}
+
+/// Pays for a call whose arguments measure `x`, `y`, `z` and `u`.
+priv fn charge(mut m: Machine, f: Builtin, x: i64, y: i64, z: i64, u: i64) fails { MachineError } {
+    spend(mut m, m.costs.call(f, x, y, z, u))?
+}
+
+priv fn bytes_size(m: Machine, c: Con) -> i64 { byte_words(m.arena.view(c).len()) }
+
+/// Strings are measured in characters, and in bytes over four from protocol version 11 on.
+priv fn string_size(m: Machine, c: Con) -> i64 {
+    let s = m.arena.view(c)
+    if pallas.quirks.strings_are_charged_by_bytes(m.protocol_version) { size_of_len(s.len() / 4) } else { char_count(s) }
+}
+
+/// The size from which a call to `f`, linear in that size, costs more than what is left. Nothing
+/// needs measuring beyond it.
+priv fn affordable(m: Machine, f: Builtin) -> i64 {
+    if m.counting { return std.i64.MAX }
+    let at = f.tag() * 2
+    let cpu = m.costs.funs[at].c[1]
+    let mem = m.costs.funs[at + 1].c[1]
+    let out = std.i64.MAX
+    if cpu > 0 { out = std.num.min(out, m.budget.cpu / cpu) }
+    if mem > 0 { out = std.num.min(out, m.budget.mem / mem) }
+    out
+}
+
+priv fn con(c: Con) -> Val { .Con(c) }
+
+priv fn bool_val(b: bool) -> Val { .Con(.Bool(b)) }
+
+priv fn int_val(n: i64) -> Val { .Con(.Small(n)) }
+
+priv fn bytes_val(mut m: Machine, b: [u8]) -> Val { .Con(m.arena.byte_string(b)) }
+
+/// The type of a constant, for comparing it with a list's element type.
+priv fn type_of(mut a: Arena, c: Con) -> u32 {
+    match c {
+        .Unit => TY_UNIT
+        .Bool(_) => TY_BOOL
+        .Small(_) | .Big(_) => TY_INTEGER
+        .Bytes { .. } => TY_BYTE_STRING
+        .Str { .. } => TY_STRING
+        .List { ty, head: _ } => a.list_type(ty)
+        .Array { ty, .. } => a.array_type(ty)
+        .Pair { ty, at: _ } => ty
+        .Value(_) => TY_VALUE
+        .G1(_) => TY_G1
+        .G2(_) => TY_G2
+        .MlResult(_) => TY_ML_RESULT
+        _ => TY_DATA
+    }
+}
+
+/// Runs `f` on all its arguments; the entries of `args` past its arity mean nothing.
+priv fn call_builtin(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    let tag = f.tag()
+    if tag < 10 { return call_integer(mut m, f, args)? }
+    if tag < 26 || tag == 52 || tag == 53 || tag == 71 || tag == 72 || tag == 86 { return call_bytes(mut m, f, args)? }
+    if tag < 36 { return call_control(mut m, f, args)? }
+    if tag < 52 { return call_data(mut m, f, args)? }
+    if tag < 71 || tag == 92 || tag == 93 { return call_bls(mut m, f, args)? }
+    if tag < 88 { return call_bits(mut m, f, args)? }
+    if tag < 92 || tag == 101 { return call_array(mut m, f, args)? }
+    call_value(mut m, f, args)?
+}
+
+priv fn call_integer(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    // Equality takes any integer in every variant.
+    let any = f is .EqualsInteger
+    let x = if any { want_int(f, args[0])? } else { want_bounded_int(m, f, args[0])? }
+    let y = if any { want_int(f, args[1])? } else { want_bounded_int(m, f, args[1])? }
+    charge(mut m, f, int_words(m.arena, x), int_words(m.arena, y), 0, 0)?
+    match f {
+        .AddInteger => con(add_ints(mut m.arena, x, y))
+        .SubtractInteger => con(sub_ints(mut m.arena, x, y))
+        .MultiplyInteger => con(mul_ints(mut m.arena, x, y))
+        .EqualsInteger => bool_val(cmp_ints(m.arena, x, y) is .Equal)
+        .LessThanInteger => bool_val(cmp_ints(m.arena, x, y) is .Less)
+        .LessThanEqualsInteger => bool_val(!(cmp_ints(m.arena, x, y) is .Greater))
+        _ => {
+            if is_zero_int(y) { return failed(f, "cannot divide by zero")? }
+            let floor = f is .DivideInteger | .ModInteger
+            let (quot, rem) = divide_ints(mut m.arena, x, y, floor)
+            con(if f is .DivideInteger | .QuotientInteger { quot } else { rem })
+        }
+    }
+}
+
+/// `x` followed by `y`.
+priv fn concat(m: Machine, x: Con, y: Con) -> Vec<u8> {
+    let out = std.slice.to_vec(m.arena.view(x))
+    for c in m.arena.view(y) { out.push(c) }
+    out
+}
+
+priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    match f {
+        .AppendByteString => {
+            let x = want_bytes(m, f, args[0])?
+            let y = want_bytes(m, f, args[1])?
+            charge(mut m, f, bytes_size(m, x), bytes_size(m, y), 0, 0)?
+            bytes_val(mut m, concat(m, x, y))
+        }
+        .ConsByteString => {
+            // V1 and V2 take any integer modulo 256; later languages refuse what is not a byte.
+            let strict = !pallas.quirks.cons_byte_string_wraps(m.language)
+            let n = if strict { Con.Small(want_byte(f, args[0])?.to_i64()) } else { want_bounded_int(m, f, args[0])? }
+            let b = want_bytes(m, f, args[1])?
+            charge(mut m, f, int_words(m.arena, n), bytes_size(m, b), 0, 0)?
+            let head: u8 = if n is .Small(v) { v.to_u8() } else { m.arena.big_int(n).to_u64_wrapping().to_u8() }
+            let out: Vec<u8> = [head]
+            for c in m.arena.view(b) { out.push(c) }
+            bytes_val(mut m, out)
+        }
+        .SliceByteString => {
+            let start = want_i64(f, args[0])?
+            let n = want_i64(f, args[1])?
+            let b = want_bytes(m, f, args[2])?
+            charge(mut m, f, 1, 1, bytes_size(m, b), 0)?
+            let .Bytes { from, len } = b else { return unlift(f, "expected a byte string")? }
+            let skip = std.num.min(std.num.max(start, 0).to_u64(), len)
+            let take = std.num.min(std.num.max(n, 0).to_u64(), len - skip)
+            con(.Bytes { from: from + skip, len: take })
+        }
+        .LengthOfByteString => {
+            let b = want_long_bytes(f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            int_val(m.arena.view(b).len().to_i64())
+        }
+        .IndexByteString => {
+            let b = want_bytes(m, f, args[0])?
+            let i = want_i64(f, args[1])?
+            charge(mut m, f, bytes_size(m, b), 1, 0, 0)?
+            let s = m.arena.view(b)
+            if i < 0 || i.to_u64() >= s.len() { return failed(f, "index out of bounds")? }
+            int_val(s[i.to_u64()].to_i64())
+        }
+        .EqualsByteString | .LessThanByteString | .LessThanEqualsByteString => {
+            let x = want_bytes(m, f, args[0])?
+            let y = want_bytes(m, f, args[1])?
+            charge(mut m, f, bytes_size(m, x), bytes_size(m, y), 0, 0)?
+            let order = m.arena.view(x).cmp(m.arena.view(y))
+            bool_val(match f {
+                .EqualsByteString => order is .Equal
+                .LessThanByteString => order is .Less
+                _ => !(order is .Greater)
+            })
+        }
+        .Sha2_256 | .Sha3_256 | .Blake2b_256 | .Blake2b_224 | .Keccak_256 | .Ripemd_160 => {
+            let b = want_bytes(m, f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            bytes_val(mut m, digest(f, m.arena.view(b)))
+        }
+        .VerifyEd25519Signature | .VerifyEcdsaSecp256k1Signature | .VerifySchnorrSecp256k1Signature => {
+            call_verify(mut m, f, args)?
+        }
+        .AppendString => {
+            let x = want_string(f, args[0])?
+            let y = want_string(f, args[1])?
+            charge(mut m, f, string_size(m, x), string_size(m, y), 0, 0)?
+            let joined = concat(m, x, y)
+            let from = m.arena.bytes.len()
+            m.arena.bytes.push_bytes(joined)
+            con(.Str { from, len: joined.len() })
+        }
+        .EqualsString => {
+            let x = want_string(f, args[0])?
+            let y = want_string(f, args[1])?
+            charge(mut m, f, string_size(m, x), string_size(m, y), 0, 0)?
+            bool_val(m.arena.view(x).eq(m.arena.view(y)))
+        }
+        .EncodeUtf8 => {
+            let s = want_string(f, args[0])?
+            charge(mut m, f, string_size(m, s), 0, 0, 0)?
+            let .Str { from, len } = s else { return unlift(f, "expected a string")? }
+            con(.Bytes { from, len })
+        }
+        _ => {
+            let b = want_bytes(m, f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            let .Bytes { from, len } = b else { return unlift(f, "expected a byte string")? }
+            if !m.arena.view(b).is_valid_utf8() { return failed(f, "invalid UTF-8")? }
+            con(.Str { from, len })
+        }
+    }
+}
+
+priv fn digest(f: Builtin, b: [u8]) -> Vec<u8> {
+    match f {
+        .Sha2_256 => std.slice.to_vec(std.crypto.sha256(b))
+        .Sha3_256 => std.slice.to_vec(std.crypto.sha3_256(b))
+        .Blake2b_256 => std.crypto.blake2b(b, 32) ?? []
+        .Blake2b_224 => std.crypto.blake2b(b, 28) ?? []
+        .Keccak_256 => std.slice.to_vec(pallas.digest.keccak256(b))
+        _ => std.slice.to_vec(pallas.digest.ripemd160(b))
+    }
+}
+
+priv fn call_verify(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    let key = want_long_bytes(f, args[0])?
+    // Only ECDSA takes its message, a hash, at any length; it fails below unless that is 32.
+    let ecdsa = f is .VerifyEcdsaSecp256k1Signature
+    let msg = if ecdsa { want_long_bytes(f, args[1])? } else { want_bytes(m, f, args[1])? }
+    let sig = want_long_bytes(f, args[2])?
+    charge(mut m, f, bytes_size(m, key), bytes_size(m, msg), bytes_size(m, sig), 0)?
+    let k = m.arena.view(key)
+    let t = m.arena.view(msg)
+    let s = m.arena.view(sig)
+    if f is .VerifyEd25519Signature { return bool_val(verify_ed25519(f, k, t, s)?) }
+    let outcome = if ecdsa {
+        try pallas.secp256k1.verify_ecdsa(k, t, s)
+    } else {
+        try pallas.secp256k1.verify_schnorr(k, t, s)
+    }
+    match outcome {
+        .Ok(valid) => bool_val(valid)
+        .Err(e) => failed(f, match e {
+            .PublicKey => "invalid verification key"
+            .Signature => "invalid signature"
+            .MessageHash => "invalid message hash"
+        })?
+    }
+}
+
+priv fn verify_ed25519(f: Builtin, key: [u8], msg: [u8], sig: [u8]) -> bool fails { MachineError } {
+    if key.len() != 32 { return failed(f, "invalid verification key")? }
+    if sig.len() != 64 { return failed(f, "invalid signature")? }
+    let k = pallas.crypto.ed25519.PublicKey.from_slice(key) catch { pallas.crypto.ed25519.InvalidSize { .. } => return false }
+    let s = pallas.crypto.ed25519.Signature.from_slice(sig) catch { pallas.crypto.ed25519.InvalidSize { .. } => return false }
+    k.verify(msg, s)
+}
+
+/// Booleans, unit, tracing, pairs and lists.
+priv fn call_control(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    match f {
+        .IfThenElse => {
+            let b = want_bool(f, args[0])?
+            charge(mut m, f, 1, 1, 1, 0)?
+            if b { args[1] } else { args[2] }
+        }
+        .ChooseUnit => {
+            want_unit(f, args[0])?
+            charge(mut m, f, 1, 1, 0, 0)?
+            args[1]
+        }
+        .Trace => {
+            let s = want_string(f, args[0])?
+            charge(mut m, f, 1, 1, 0, 0)?
+            m.logs.push(text_of(m.arena.view(s)))
+            args[1]
+        }
+        .FstPair => {
+            let at = want_pair(f, args[0])?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(m.arena.con(at))
+        }
+        .SndPair => {
+            let at = want_pair(f, args[0])?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(m.arena.con(at + 1))
+        }
+        .ChooseList => {
+            let l = want_list(f, args[0])?
+            charge(mut m, f, size_of_len(m.arena.list_len(l.head)), 1, 1, 0)?
+            if l.head == NIL { args[1] } else { args[2] }
+        }
+        .MkCons => {
+            let x = want_con(f, args[0])?
+            let l = want_list(f, args[1])?
+            charge(mut m, f, 1, size_of_len(m.arena.list_len(l.head)), 0, 0)?
+            if type_of(mut m.arena, x) != l.ty {
+                return unlift(f, "the value's type is not the list's element type")?
+            }
+            con(.List { ty: l.ty, head: m.arena.cons_cell(x, l.head) })
+        }
+        _ => {
+            let l = want_list(f, args[0])?
+            charge(mut m, f, size_of_len(m.arena.list_len(l.head)), 0, 0, 0)?
+            if f is .NullList { return bool_val(l.head == NIL) }
+            if l.head == NIL { return failed(f, "expected a non-empty list")? }
+            let cell = m.arena.cell(l.head)
+            con(if f is .HeadList { cell.val } else { .List { ty: l.ty, head: cell.next } })
+        }
+    }
+}
+
+priv fn call_data(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    match f {
+        .ChooseData => {
+            let d = want_data(f, args[0])?
+            charge(mut m, f, 1, 1, 1, 1)?
+            match d {
+                .DataConstr { .. } | .DataConstrBig { .. } => args[1]
+                .DataMap(_) => args[2]
+                .DataList(_) => args[3]
+                .DataSmall(_) | .DataBig(_) => args[4]
+                _ => args[5]
+            }
+        }
+        .ConstrData => {
+            let node = data_constr(mut m.arena, want_int(f, args[0])?, want_list_of(f, args[1], TY_DATA)?)
+            if node is .DataConstrBig { .. } {
+                if pallas.quirks.constr_data_tag_must_fit_u64(m.protocol_version) {
+                    return unlift(f, "constructor tag does not fit 64 bits")?
+                }
+            }
+            charge(mut m, f, 1, 1, 0, 0)?
+            con(node)
+        }
+        .MapData => {
+            let head = want_list_of(f, args[0], TY_PAIR_DATA)?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(.DataMap(head))
+        }
+        .ListData => {
+            let head = want_list_of(f, args[0], TY_DATA)?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(.DataList(head))
+        }
+        .IData => {
+            let n = want_int(f, args[0])?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(to_data(n))
+        }
+        .BData => {
+            let b = want_long_bytes(f, args[0])?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(to_data(b))
+        }
+        .UnConstrData | .UnMapData | .UnListData | .UnIData | .UnBData => {
+            let d = want_data(f, args[0])?
+            charge(mut m, f, 1, 0, 0, 0)?
+            unwrap_data(mut m, f, d)?
+        }
+        .EqualsData => {
+            let x = want_data(f, args[0])?
+            let y = want_data(f, args[1])?
+            let size = smaller_data_size(m, x, y, affordable(m, f))
+            charge(mut m, f, size, size, 0, 0)?
+            bool_val(m.arena.con_eq(x, y))
+        }
+        .SerialiseData => {
+            let d = want_data(f, args[0])?
+            let limit = affordable(m, f)
+            let w = data_walk(d)
+            while w.size <= limit && walk_data(m.arena, mut w) {}
+            charge(mut m, f, w.size, 0, 0, 0)?
+            bytes_val(mut m, m.arena.data_to_cbor(d))
+        }
+        .MkPairData => {
+            let x = want_data(f, args[0])?
+            let y = want_data(f, args[1])?
+            charge(mut m, f, 1, 1, 0, 0)?
+            con(m.arena.pair(TY_PAIR_DATA, x, y))
+        }
+        _ => {
+            want_unit(f, args[0])?
+            charge(mut m, f, 1, 0, 0, 0)?
+            con(.List { ty: if f is .MkNilData { TY_DATA } else { TY_PAIR_DATA }, head: NIL })
+        }
+    }
+}
+
+priv fn unwrap_data(mut m: Machine, f: Builtin, d: Con) -> Val fails { MachineError } {
+    match (f, d) {
+        (.UnConstrData, .DataConstr { tag, fields }) => {
+            let t = if tag <= std.i64.MAX.to_u64() {
+                Con.Small(tag.to_i64())
+            } else {
+                m.arena.integer(std.bigint.BigInt.from_u64(tag))
+            }
+            unwrapped_constr(mut m, t, fields)
+        }
+        (.UnConstrData, .DataConstrBig { tag, fields }) => {
+            unwrapped_constr(mut m, .Big(tag), fields)
+        }
+        (.UnMapData, .DataMap(head)) => con(.List { ty: TY_PAIR_DATA, head })
+        (.UnListData, .DataList(head)) => con(.List { ty: TY_DATA, head })
+        (.UnIData, .DataSmall(v)) => con(.Small(v))
+        (.UnIData, .DataBig(at)) => con(.Big(at))
+        (.UnBData, .DataBytes { from, len }) => con(.Bytes { from, len })
+        _ => failed(f, "this data has a different constructor")?
+    }
+}
+
+priv fn unwrapped_constr(mut m: Machine, tag: Con, fields: u32) -> Val {
+    let ty = m.arena.pair_type(TY_INTEGER, TY_LIST_DATA)
+    con(m.arena.pair(ty, tag, .List { ty: TY_DATA, head: fields }))
+}
+
+/// The size of the smaller of two data values, or some size above `limit`. Both are walked in
+/// step, so a small one next to a huge one is cheap to measure.
+priv fn smaller_data_size(m: Machine, x: Con, y: Con, limit: i64) -> i64 {
+    let p = data_walk(x)
+    let q = data_walk(y)
+    loop {
+        if p.size > limit && q.size > limit { return std.num.min(p.size, q.size) }
+        if p.size <= q.size {
+            if !walk_data(m.arena, mut p) { return p.size }
+        } else {
+            if !walk_data(m.arena, mut q) { return q.size }
+        }
+    }
+}
+
+priv fn call_bits(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    match f {
+        .IntegerToByteString => {
+            let big_endian = want_bool(f, args[0])?
+            let len = want_int(f, args[1])?
+            let v = want_int(f, args[2])?
+            charge(mut m, f, 1, literal_words(m.arena, len), int_words(m.arena, v), 0)?
+            let out = integer_to_bytes(big_endian, len, m.arena.big_int(v)) catch { e => return failed(f, e.msg)? }
+            bytes_val(mut m, out)
+        }
+        .ByteStringToInteger => {
+            let big_endian = want_bool(f, args[0])?
+            let b = want_bytes(m, f, args[1])?
+            charge(mut m, f, 1, bytes_size(m, b), 0, 0)?
+            con(m.arena.integer(natural_of(m.arena.view(b), big_endian)))
+        }
+        .AndByteString | .OrByteString | .XorByteString => {
+            let pad = want_bool(f, args[0])?
+            let x = want_bytes(m, f, args[1])?
+            let y = want_bytes(m, f, args[2])?
+            charge(mut m, f, 1, bytes_size(m, x), bytes_size(m, y), 0)?
+            let op: BitOp = match f {
+                .AndByteString => .And
+                .OrByteString => .Or
+                _ => .Xor
+            }
+            bytes_val(mut m, combine_bytes(op, pad, m.arena.view(x), m.arena.view(y)))
+        }
+        .ComplementByteString => {
+            let b = want_bytes(m, f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            let out = std.slice.to_vec(m.arena.view(b))
+            for c in mut out { c = ~c }
+            bytes_val(mut m, out)
+        }
+        .ReadBit => {
+            let b = want_bytes(m, f, args[0])?
+            let i = want_i64(f, args[1])?
+            charge(mut m, f, bytes_size(m, b), 1, 0, 0)?
+            bool_val(read_bit(m.arena.view(b), i) catch { e => return failed(f, e.msg)? })
+        }
+        .WriteBits => {
+            let b = want_long_bytes(f, args[0])?
+            let head = want_list_of(f, args[1], TY_INTEGER)?
+            let bit = want_bool(f, args[2])?
+            charge(mut m, f, bytes_size(m, b), size_of_len(m.arena.list_len(head)), 1, 0)?
+            if pallas.quirks.byte_string_argument_limit(f.tag(), m.protocol_version) is .Some(most) {
+                if m.arena.view(b).len() > most { return failed(f, "input too long")? }
+            }
+            let out = std.slice.to_vec(m.arena.view(b))
+            let p = head
+            while p != NIL {
+                let cell = m.arena.cell(p)
+                write_bit(mut out, cell.val, bit) catch { e => return failed(f, e.msg)? }
+                p = cell.next
+            }
+            bytes_val(mut m, out)
+        }
+        .ReplicateByte => {
+            let n = want_int(f, args[0])?
+            let c = want_byte(f, args[1])?
+            charge(mut m, f, literal_words(m.arena, n), 1, 0, 0)?
+            let len: i64 = if n is .Small(v) { v } else { -1 }
+            if len < 0 || len > MAX_OUTPUT_LEN { return failed(f, "requested length is negative or too long")? }
+            let out: Vec<u8> = Vec.filled(len.to_u64(), c)
+            bytes_val(mut m, out)
+        }
+        .ShiftByteString | .RotateByteString => {
+            let b = want_long_bytes(f, args[0])?
+            let by = want_distance(m, f, args[1], m.arena.view(b).len())?
+            charge(mut m, f, bytes_size(m, b), 1, 0, 0)?
+            let s = m.arena.view(b)
+            bytes_val(mut m, if f is .ShiftByteString { shift_bytes(s, by) } else { rotate_bytes(s, by) })
+        }
+        .CountSetBits | .FindFirstSetBit => {
+            let b = want_bytes(m, f, args[0])?
+            charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
+            let s = m.arena.view(b)
+            int_val(if f is .CountSetBits { count_set_bits(s) } else { find_first_set_bit(s) })
+        }
+        _ => {
+            let base = want_int(f, args[0])?
+            let exp = want_int(f, args[1])?
+            let modulus = want_int(f, args[2])?
+            charge(mut m, f, int_words(m.arena, base), int_words(m.arena, exp), int_words(m.arena, modulus), 0)?
+            let out = exp_mod(m.arena.big_int(base), m.arena.big_int(exp), m.arena.big_int(modulus)) catch {
+                e => return failed(f, e.msg)?
+            }
+            con(m.arena.integer(move out))
+        }
+    }
+}
+
+/// `dropList` and the arrays.
+priv fn call_array(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    match f {
+        .DropList => {
+            let n = want_int(f, args[0])?
+            let l = want_list(f, args[1])?
+            charge(mut m, f, literal_size(m.arena, n), size_of_len(m.arena.list_len(l.head)), 0, 0)?
+            if is_negative(m.arena, n) { return con(.List { ty: l.ty, head: l.head }) }
+            let left = literal_size(m.arena, n)
+            let head = l.head
+            while left > 0 && head != NIL {
+                head = m.arena.cell(head).next
+                left -= 1
+            }
+            con(.List { ty: l.ty, head })
+        }
+        .LengthOfArray => {
+            let v = want_array(f, args[0])?
+            charge(mut m, f, v.len.to_i64(), 0, 0, 0)?
+            int_val(v.len.to_i64())
+        }
+        .ListToArray => {
+            let l = want_list(f, args[0])?
+            charge(mut m, f, size_of_len(m.arena.list_len(l.head)), 0, 0, 0)?
+            let items: Vec<Con> = []
+            let p = l.head
+            while p != NIL {
+                items.push(m.arena.cell(p).val)
+                p = m.arena.cell(p).next
+            }
+            con(m.arena.array(l.ty, items))
+        }
+        .IndexArray => {
+            let v = want_array(f, args[0])?
+            let i = want_i64(f, args[1])?
+            charge(mut m, f, v.len.to_i64(), 1, 0, 0)?
+            if i < 0 || i >= v.len.to_i64() { return failed(f, "array index out of bounds")? }
+            con(m.arena.con(v.from + i.to_u32()))
+        }
+        _ => {
+            let v = want_array(f, args[0])?
+            let head = want_list_of(f, args[1], TY_INTEGER)?
+            let count = m.arena.list_len(head)
+            charge(mut m, f, v.len.to_i64(), size_of_len(count), 0, 0)?
+            let items: Vec<Con> = []
+            let p = head
+            while p != NIL {
+                let cell = m.arena.cell(p)
+                if items.len() >= MAX_INDEX_COUNT { return failed(f, "too many indices")? }
+                let i: i64 = if cell.val is .Small(n) { n } else { -1 }
+                if i < 0 || i >= v.len.to_i64() { return failed(f, "array index out of bounds")? }
+                items.push(m.arena.con(v.from + i.to_u32()))
+                p = cell.next
+            }
+            con(.List { ty: v.ty, head: m.arena.list_from(items) })
+        }
+    }
+}
+
+/// The depth measure of `lookupCoin` and `insertCoin`: both levels of the map.
+priv fn value_depth(a: Arena, root: u32) -> i64 {
+    depth_of(value_policies(a, root)) + depth_of(value_widest(a, root))
+}
+
+priv fn call_value(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
+    run_value(mut m, f, args) catch {
+        ValueError { msg } => return failed(f, msg)?
+        _ => ?
+    }
+}
+
+priv fn run_value(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError, ValueError } {
+    match f {
+        .InsertCoin => {
+            let policy = want_long_bytes(f, args[0])?
+            let token = want_long_bytes(f, args[1])?
+            let qty = want_int(f, args[2])?
+            let root = want_value(f, args[3])?
+            charge(mut m, f, 1, 1, 1, value_depth(m.arena, root))?
+            con(.Value(value_insert(mut m.arena, root, policy, token, qty)?))
+        }
+        .LookupCoin => {
+            let policy = want_long_bytes(f, args[0])?
+            let token = want_long_bytes(f, args[1])?
+            let root = want_value(f, args[2])?
+            charge(mut m, f, 1, 1, value_depth(m.arena, root), 0)?
+            con(value_lookup(m.arena, root, policy, token))
+        }
+        .UnionValue | .ValueContains => {
+            let x = want_value(f, args[0])?
+            let y = want_value(f, args[1])?
+            charge(mut m, f, size_of_len(value_coins(m.arena, x)), size_of_len(value_coins(m.arena, y)), 0, 0)?
+            if f is .UnionValue {
+                con(.Value(value_union(mut m.arena, x, y)?))
+            } else {
+                bool_val(value_contains(m.arena, x, y)?)
+            }
+        }
+        .ValueData => {
+            let root = want_value(f, args[0])?
+            charge(mut m, f, size_of_len(value_coins(m.arena, root)), 0, 0, 0)?
+            con(value_to_data(mut m.arena, root)?)
+        }
+        .UnValueData => {
+            let d = want_data(f, args[0])?
+            let limit = affordable(m, f)
+            let w = data_walk(d)
+            while w.nodes_seen <= limit && walk_data(m.arena, mut w) {}
+            charge(mut m, f, w.nodes_seen, 0, 0, 0)?
+            con(value_from_data(mut m.arena, d)?)
+        }
+        .ScaleValue => {
+            let by = want_int(f, args[0])?
+            let root = want_value(f, args[1])?
+            charge(mut m, f, int_words(m.arena, by), size_of_len(value_coins(m.arena, root)), 0, 0)?
+            con(.Value(value_scale(mut m.arena, by, root)?))
+        }
+        .Policies => {
+            let root = want_value(f, args[0])?
+            charge(mut m, f, size_of_len(value_policies(m.arena, root)), 0, 0, 0)?
+            let keys: Vec<Con> = []
+            for policy in map_entries(m.arena, root) { keys.push(policy.0) }
+            con(.List { ty: TY_BYTE_STRING, head: m.arena.list_from(keys) })
+        }
+        .AssetCount => {
+            let root = want_value(f, args[0])?
+            let coins = size_of_len(value_coins(m.arena, root))
+            charge(mut m, f, coins, 0, 0, 0)?
+            int_val(coins)
+        }
+        _ => {
+            let ids = want_list_of(f, args[0], TY_BYTE_STRING)?
+            let root = want_value(f, args[1])?
+            // The empty value still measures 1, so that a long list is paid for.
+            let depth = std.num.max(depth_of(value_policies(m.arena, root)), 1)
+            charge(mut m, f, size_of_len(m.arena.list_len(ids)), depth, 0, 0)?
+            let out = if f is .KeepPolicies {
+                value_keep(mut m.arena, ids, root)?
+            } else {
+                value_drop(mut m.arena, ids, root)?
+            }
+            con(.Value(out))
+        }
+    }
+}

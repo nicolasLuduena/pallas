@@ -1,0 +1,115 @@
+/// Differential run against amaru-uplc 0.1.0, the evaluator Rust Pallas uses, on random builtin
+/// calls and random terms (`oracle/uplc/differential`). Where the two disagree the Haskell source
+/// decides; each kind of disagreement is an entry in DEVIATIONS.md, and its count is pinned here.
+namespace pallas.uplc
+
+@derive(Copy, Eq, Show)
+priv enum Verdict {
+    Same
+    /// amaru panics; the Haskell result is ours.
+    Panic
+    /// amaru accepts an integer beyond 64 bits where the node's builtin takes an `Int`.
+    WideInt
+    /// amaru writes -2^64 as a bignum; the node writes it as a plain CBOR integer.
+    NegativeEdge
+    /// amaru leaves variables inside `constr` and `case` of a closure undischarged.
+    Discharge
+    Wrong
+}
+
+@derive(Copy, Eq, Show)
+priv struct Tally { same: u64, panic: u64, wide_int: u64, negative_edge: u64, discharge: u64, wrong: u64 }
+
+priv fn compare_with_amaru(line: str) -> Verdict fails { ParseError, LanguageNotAvailable, std.Malformed, std.Overflow, pallas.codec.flat.Error } {
+    let f = line.split("\t")
+    assert f.len() == 6
+    let language: pallas.quirks.PlutusLanguage = match f[0] {
+        "1" => .V1
+        "2" => .V2
+        _ => .V3
+    }
+    // amaru takes no protocol version for evaluation. What it does is what version 10 did.
+    let ctx = Context.with_shipped_costs(language, 10)?
+    let e = parse_program(f[4])?.eval(ctx, .Counting)
+    let ok = f[1] == "ok"
+    if e.error is .Some(why) {
+        if !ok { return if f[1] == "panic" { .Panic } else { .Same } }
+        let wide = why is .Unlifting { fun, msg }
+            && msg == "integer does not fit 64 bits"
+            && fun is .SliceByteString | .ReadBit | .IndexByteString
+        return if wide { .WideInt } else { .Wrong }
+    }
+    if !ok { return if f[1] == "panic" { .Panic } else { .Wrong } }
+    let budget = ExBudget { cpu: std.num.parse_i64(f[2])?, mem: std.num.parse_i64(f[3])? }
+    if e.spent != budget { return .Wrong }
+    let .Some(got) = e.into_program() else { return .Wrong }
+    if f[5] == "-" { return .Same }
+    let want = Program.from_flat_unrestricted(std.enc.hex_decode_vec(f[5])?)?
+    if got.same_as(want) { return .Same }
+    // 3bffffffffffffffff against c348ffffffffffffffff.
+    let fixed = want.to_text().replace("c348ffffffffffffffff", "3bffffffffffffffff")
+    if f[4].contains("serialiseData") && fixed == got.to_text() { return .NegativeEdge }
+    if same_outside_constr(got, want) { return .Discharge }
+    .Wrong
+}
+
+/// Whether two programs are equal once the subterms of every `constr` and `case` are left out. That
+/// is where amaru's `with_env` stops substituting.
+priv fn same_outside_constr(p: Program, q: Program) -> bool {
+    let todo: Vec<(u32, u32)> = [(p.term, q.term)]
+    let skipped = false
+    while (try todo.pop()).ok() is .Some(next) {
+        match (p.arena.term(next.0), q.arena.term(next.1)) {
+            (.Var(i), .Var(j)) => { if i != j { return false } }
+            (.Lambda(x), .Lambda(y)) => todo.push((x, y))
+            (.Force(x), .Force(y)) => todo.push((x, y))
+            (.Delay(x), .Delay(y)) => todo.push((x, y))
+            (.Apply { function: f, argument: x }, .Apply { function: g, argument: y }) => {
+                todo.push((x, y))
+                todo.push((f, g))
+            }
+            (.Constant(x), .Constant(y)) => {
+                if !con_same(p.arena, p.arena.con(x), q.arena, q.arena.con(y), false) { return false }
+            }
+            (.Builtin(f), .Builtin(g)) => { if f != g { return false } }
+            (.Error, .Error) => {}
+            (.Constr { tag: s, from: _, len: m }, .Constr { tag: t, from: _, len: n }) => {
+                if s != t || m != n { return false }
+                skipped = true
+            }
+            (.Case { scrutinee: _, from: _, len: m }, .Case { scrutinee: _, from: _, len: n }) => {
+                if m != n { return false }
+                skipped = true
+            }
+            _ => { return false }
+        }
+    }
+    skipped
+}
+
+priv fn tally(text: str) -> Tally fails { ParseError, LanguageNotAvailable, std.Malformed, std.Overflow, pallas.codec.flat.Error } {
+    let t = Tally { same: 0, panic: 0, wide_int: 0, negative_edge: 0, discharge: 0, wrong: 0 }
+    for line in text.trim().lines() {
+        match compare_with_amaru(line)? {
+            .Same => { t.same += 1 }
+            .Panic => { t.panic += 1 }
+            .WideInt => { t.wide_int += 1 }
+            .NegativeEdge => { t.negative_edge += 1 }
+            .Discharge => { t.discharge += 1 }
+            .Wrong => {
+                t.wrong += 1
+                let _ = dbg(line.clone())
+            }
+        }
+    }
+    t
+}
+
+test "amaru-uplc agrees at protocol version 10, but for the listed deviations" {
+    provide { std.sys.Host } {
+        let t = tally(std.sys.Fs.read_text("pkg/uplc/vectors/amaru.tsv")?)?
+        let want = Tally { same: 2029, panic: 8, wide_int: 2, negative_edge: 0, discharge: 9, wrong: 0 }
+        if t != want { let _ = dbg(t) }
+        assert t == want
+    }
+}

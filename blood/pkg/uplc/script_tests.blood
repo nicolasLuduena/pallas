@@ -1,0 +1,359 @@
+namespace pallas.uplc
+
+priv const LANGUAGES: [pallas.quirks.PlutusLanguage; 4] = [.V1, .V2, .V3, .V4]
+
+/// The script the ledger holds for a program: its flat form as a CBOR byte string.
+priv fn script_of(text: str) -> Vec<u8> fails { ParseError, pallas.codec.flat.Error } {
+    wrap_flat(parse_program(text)?.to_flat()?)
+}
+
+priv fn wrap_flat(flat: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    if flat.len() < 24 {
+        b.push_byte(0x40 + flat.len().to_u8())
+    } else if flat.len() < 256 {
+        b.push_byte(0x58)
+        b.push_byte(flat.len().to_u8())
+    } else {
+        b.push_byte(0x59)
+        b.push_u16_be(flat.len().to_u16())
+    }
+    b.push_bytes(flat)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// "ill-formed", "ok", or the error, for a script run without arguments.
+priv fn run_text(text: str, l: pallas.quirks.PlutusLanguage, pv: u64) -> str fails { ParseError, pallas.codec.flat.Error, LanguageNotAvailable, DataError } {
+    let r = try decode_script(script_of(text)?, l, pv)
+    let .Ok(p) = r else { return "ill-formed" }
+    outcome_of(p.run_script(Context.with_shipped_costs(l, pv)?, .Counting, [])?)
+}
+
+priv fn outcome_of(r: ScriptResult) -> str {
+    let .Some(why) = r.error else { return "ok" }
+    match why {
+        .VersionNotAvailable { .. } => "version"
+        .FreeVariable(at) => "free variable $at"
+        .InvalidReturnValue => "return value"
+        .Machine(e) => match e {
+            .OutOfBudget { .. } => "budget"
+            .ExplicitError => "error"
+            .OpenTermEvaluated { .. } => "open term"
+            .CaseBuiltin { .. } => "case on a constant"
+            .Unlifting { .. } => "unlifting"
+            .BuiltinFailure { .. } => "builtin failure"
+            _ => "machine"
+        }
+    }
+}
+
+test "Haskell: ledger languages" {
+    // testLedgerLanguages in plutus-ledger-api/test/Spec/Versions.hs.
+    let script = script_of("(program 1.0.0 (error))")?
+    let since: [u64; 4] = [5, 7, 9, 12]
+    for i in 0..4 {
+        for pv in 1u64..15 {
+            let r = try decode_script(script, LANGUAGES[i], pv)
+            if pv >= since[i] {
+                assert r.is_ok()
+                assert Context.with_shipped_costs(LANGUAGES[i], pv)?.protocol_version == pv
+            } else {
+                let want = LanguageNotAvailable { language: LANGUAGES[i], protocol_version: pv }
+                assert r.err() == .Some(.LanguageNotAvailable { language: LANGUAGES[i], protocol_version: pv })
+                assert (try Context.with_shipped_costs(LANGUAGES[i], pv)).err() == .Some(want)
+                assert (try Context.new(LANGUAGES[i], pv, [])).err() == .Some(want)
+            }
+        }
+    }
+}
+
+test "Haskell: Plutus Core versions" {
+    // testLanguageVersions: the first protocol version for 1.0.0, 1.1.0 and 1.2.0 per language. An
+    // unavailable version is a failure of the run, not of the decoder.
+    let since: [[u64; 3]; 4] = [[5, 11, 12], [7, 11, 12], [9, 9, 12], [12, 12, 12]]
+    let programs: [str; 3] = ["(program 1.0.0 (con unit ()))", "(program 1.1.0 (constr 0))", "(program 1.2.0 (constr 0))"]
+    for i in 0..4 {
+        for v in 0..3 {
+            for pv in 5u64..13 {
+                let r: Option<str> = try run_text(programs[v], LANGUAGES[i], pv)
+                let got = r ?? "none"
+                if pv < since[i][0] {
+                    assert got == "ill-formed"
+                } else if pv < since[i][v] {
+                    assert got == "version"
+                } else {
+                    // From V3 on a script must return unit.
+                    assert got == (if v == 0 || i < 2 { "ok" } else { "return value" })
+                }
+            }
+        }
+        // Versions nobody released.
+        for v in ["0.0.0", "1.0.1", "1.1.1", "1.3.0", "2.0.0"] {
+            assert run_text("(program $v (con unit ()))", LANGUAGES[i], 12)? == "version"
+        }
+        // `case` and `constr` are not part of 1.0.0, ever, and that is a failure of the decoder.
+        for pv in since[i][0]..13 {
+            for term in ["(constr 0)", "(case (error))"] {
+                let newer = parse_program("(program 1.1.0 $term)")?.to_flat()?
+                newer[1] = 0
+                assert (try decode_script(wrap_flat(newer), LANGUAGES[i], pv)).is_err()
+                newer[1] = 1
+                assert (try decode_script(wrap_flat(newer), LANGUAGES[i], pv)).is_ok()
+            }
+        }
+    }
+}
+
+/// `testPermittedBuiltins` lists batches; these are their first and last flat tags.
+priv const BATCHES: [(u64, u64); 8] = [(0, 50), (51, 51), (52, 53), (54, 72), (73, 74), (75, 86), (87, 100), (101, 105)]
+
+test "Haskell: builtins per language and protocol version" {
+    // The protocol versions from which each language has batches 1, 2, 3, 4a, 4b, 5, 6 and 7.
+    let since: [[u64; 8]; 4] = [
+        [5, 11, 11, 11, 11, 11, 11, 12]
+        [7, 7, 8, 11, 10, 11, 11, 12]
+        [9, 9, 9, 9, 9, 10, 11, 12]
+        [12, 12, 12, 12, 12, 12, 12, 12]
+    ]
+    let seen: u64 = 0
+    for b in 0..8 {
+        for tag in BATCHES[b].0..BATCHES[b].1 + 1 {
+            seen += 1
+            let .Some(fun) = Builtin.from_tag(tag) else {
+                assert false
+                return
+            }
+            let script = script_of("(program 1.0.0 (builtin ${fun.name()}))")?
+            for i in 0..4 {
+                for pv in 1u64..14 {
+                    assert (try decode_script(script, LANGUAGES[i], pv)).is_ok() == (pv >= since[i][b])
+                    assert fun.is_available_in(LANGUAGES[i], pv) == (pv >= since[i][b])
+                }
+            }
+        }
+    }
+    assert seen == 106 && seen == ALL_BUILTINS.len()
+}
+
+test "Haskell: bytes after a script" {
+    // testRmdr. The bytes are after the byte string; inside it nothing may follow the program.
+    let script = script_of("(program 1.0.0 (error))")?
+    for more in ["remdr1", "", "0123456789abcdef"] {
+        let data = script.clone()
+        for c in std.bytes.of_str(more) { data.push(c) }
+        for pv in [8u64, 9, 12] {
+            assert (try decode_script(data, .V1, pv)).is_ok()
+            assert (try decode_script(data, .V2, pv)).is_ok()
+        }
+        let want: Option<ScriptError> = if more == "" { .None } else { .Some(.TrailingBytes(more.len())) }
+        for pv in [9u64, 10, 11, 12] { assert (try decode_script(data, .V3, pv)).err() == want }
+        assert (try decode_script(data, .V4, 12)).err() == want
+    }
+    let inside = parse_program("(program 1.0.0 (error))")?.to_flat()?
+    inside.push(0)
+    for l in LANGUAGES { assert (try decode_script(wrap_flat(inside), l, 12)).is_err() }
+}
+
+test "scripts that are not a CBOR byte string" {
+    let flat = parse_program("(program 1.0.0 (error))")?.to_flat()?
+    let script = wrap_flat(flat)
+    let n = flat.len().to_u8()
+    for l in LANGUAGES {
+        for cut in 0..script.len() { assert (try decode_script(script[..cut], l, 12)).is_err() }
+        // Heads: an integer, a string, a list, a tag, an indefinite string in pieces, reserved bits.
+        for head in [n, 0x60 + n, 0x80 + n, 0xc0 + n, 0x5f, 0x5c, 0xf6] {
+            let data = script.clone()
+            data[0] = head
+            assert (try decode_script(data, l, 12)).is_err()
+        }
+        let pieces: Vec<u8> = [0x5f]
+        pieces.append_copy(script)
+        pieces.push(0xff)
+        assert (try decode_script(pieces, l, 12)).is_err()
+        // A longer head than needed is fine, a length beyond the input is not.
+        for width in 0u64..4 {
+            let data: Vec<u8> = [0x58 + width.to_u8()]
+            for _ in 0..(1u64 << width) - 1 { data.push(0) }
+            data.push(n)
+            data.append_copy(flat)
+            assert (try decode_script(data, l, 12)).is_ok()
+            data[1] = 0xff
+            assert (try decode_script(data, l, 12)).is_err()
+        }
+    }
+}
+
+test "Haskell: scripts with free variables" {
+    // testAPI in Spec/Eval.hs, with the terms of UntypedPlutusCore.Test.DeBruijn.Bad.
+    let ite = "(force (builtin ifThenElse)) (con bool True) (con unit ())"
+    let cases: Vec<str> = [
+        "(delay VAR)"
+        "(lam x VAR)"
+        "[(lam x (lam y x)) (con unit ()) (lam x VAR)]"
+        "(force [$ite (delay VAR)])"
+        "[$ite VAR]"
+    ]
+    // Free variables cannot be written, so an error stands in for one and is replaced.
+    for text in cases {
+        let p = parse_program("(program 1.0.0 ${text.replace("VAR", "(error)")})")?
+        for i in 0..p.arena.terms.len() { if p.arena.terms[i] is .Error { p.arena.terms[i] = .Var(0) } }
+        let script = wrap_flat(p.to_flat()?)
+        for i in 0..4 {
+            for pv in pallas.quirks.plutus_language_introduced_in(LANGUAGES[i])..13 {
+                let q = decode_script(script, LANGUAGES[i], pv)?
+                let r = q.run_script(Context.with_shipped_costs(LANGUAGES[i], pv)?, .Counting, [])?
+                assert outcome_of(r) == "free variable 0"
+                assert r.spent == ExBudget { cpu: 0, mem: 0 }
+            }
+        }
+    }
+}
+
+test "free variables inside constr and case" {
+    // Below version 12 nobody looks there, so a branch that is never taken does no harm.
+    let runs: Vec<(str, str, str)> = [
+        ("(case (constr 0) (con unit ()) (error))", "ok", "free variable 7")
+        ("(case (constr 1) (con unit ()) (error))", "open term", "free variable 7")
+        ("[(lam x (con unit ())) (constr 0 (error))]", "open term", "free variable 7")
+        ("[(lam x (con unit ())) (delay (constr 0 (error)))]", "ok", "free variable 7")
+        ("[(lam x (con unit ())) (delay (case (error) (con unit ())))]", "ok", "free variable 7")
+    ]
+    for c in runs {
+        let p = parse_program("(program 1.1.0 ${c.0})")?
+        for i in 0..p.arena.terms.len() { if p.arena.terms[i] is .Error { p.arena.terms[i] = .Var(7) } }
+        let script = wrap_flat(p.to_flat()?)
+        for pv in [9u64, 11, 12] {
+            let r = decode_script(script, .V3, pv)?.run_script(Context.with_shipped_costs(.V3, pv)?, .Counting, [])?
+            assert outcome_of(r) == (if pv < 12 { c.1 } else { c.2 })
+        }
+    }
+}
+
+test "Haskell: case on data needs version 12 and Plutus Core 1.2.0" {
+    // dataCaseRequiresCore120.
+    let data = "(case (con data (Constr 0 [])) (lam x (con unit ())))"
+    let unit = "(case (con unit ()) (con unit ()))"
+    for l in LANGUAGES {
+        assert run_text("(program 1.1.0 $unit)", l, 12)? == "ok"
+        assert run_text("(program 1.1.0 $data)", l, 12)? == "case on a constant"
+        assert run_text("(program 1.2.0 $data)", l, 12)? == "ok"
+        if l != .V4 {
+            assert run_text("(program 1.1.0 $unit)", l, 11)? == "ok"
+            assert run_text("(program 1.1.0 $data)", l, 11)? == "case on a constant"
+            assert run_text("(program 1.2.0 $data)", l, 11)? == "version"
+        }
+    }
+    // Before version 11 no constant had branches.
+    for pv in [9u64, 10] {
+        assert run_text("(program 1.1.0 $unit)", .V3, pv)? == "case on a constant"
+        assert run_text("(program 1.1.0 (case (constr 0) (con unit ())))", .V3, pv)? == "ok"
+    }
+}
+
+test "what a script must return" {
+    for i in 0..4 {
+        let want = if i < 2 { "ok" } else { "return value" }
+        for term in ["(con integer 1)", "(con bool True)", "(lam x x)", "(delay (con unit ()))", "(builtin addInteger)"] {
+            assert run_text("(program 1.0.0 $term)", LANGUAGES[i], 12)? == want
+        }
+        assert run_text("(program 1.0.0 (con unit ()))", LANGUAGES[i], 12)? == "ok"
+        assert run_text("(program 1.0.0 (error))", LANGUAGES[i], 12)? == "error"
+    }
+}
+
+/// Runs a script on arguments given as `data` in text.
+priv fn run_args(text: str, l: pallas.quirks.PlutusLanguage, pv: u64, args: [str]) -> ScriptResult fails { ParseError, pallas.codec.flat.Error, ScriptError, LanguageNotAvailable, DataError } {
+    let cbor: Vec<Vec<u8>> = []
+    for a in args {
+        let (arena, d) = data_of(a)?
+        cbor.push(arena.data_to_cbor(d))
+    }
+    decode_script(script_of(text)?, l, pv)?.run_script(Context.with_shipped_costs(l, pv)?, .Counting, cbor)?
+}
+
+test "Pallas: phase-2 evaluator" {
+    // The tests of pallas-validate/src/phase2/evaluator.rs, at its version 9.
+    // script_cbor_decode_failure_is_typed
+    assert (try decode_script([0x01], .V3, 9)).err() is .Some(.Cbor { .. })
+    // flat_decode_failure_is_typed
+    assert (try decode_script([0x41, 0xff], .V3, 9)).err() is .Some(.Flat { .. })
+    // machine_failure_keeps_logs
+    let logging = "(program 1.1.0 (lam ctx [[(builtin addInteger) (con integer 1)]
+        [[(force (builtin trace)) (con string \"phase2-log\")] (con unit ())]]))"
+    let r = run_args(logging, .V3, 9, ["I 0"])?
+    assert outcome_of(r) == "unlifting"
+    assert r.logs == ["phase2-log"]
+    assert r.spent.cpu > 0 && r.spent.mem > 0
+    // serialise_data_v3_script_evaluates_without_panic
+    let serialise = "(program 1.1.0 (lam ctx [(lam discard (con unit ())) [(builtin serialiseData) (con data (I 0))]]))"
+    assert outcome_of(run_args(serialise, .V3, 9, ["I 0"])?) == "ok"
+    // plutus_v2_applies_datum_then_redeemer_then_context
+    let three = "(program 1.0.0 (lam d (lam r (lam c [(lam di [(lam lr [(lam bc (con unit ()))
+        [(builtin unBData) c]]) [(builtin unListData) r]]) [(builtin unIData) d]]))))"
+    assert outcome_of(run_args(three, .V2, 9, ["I 1", "List [I 2]", "B #03"])?) == "ok"
+    assert outcome_of(run_args(three, .V2, 9, ["List [I 2]", "I 1", "B #03"])?) == "builtin failure"
+    // plutus_v2_skips_missing_datum_and_applies_redeemer_then_context
+    let two = "(program 1.0.0 (lam r (lam c [(lam lr [(lam bc (con unit ())) [(builtin unBData) c]]) [(builtin unListData) r]])))"
+    assert outcome_of(run_args(two, .V2, 9, ["List [I 2]", "B #03"])?) == "ok"
+}
+
+test "arguments that are not data" {
+    let p = decode_script(script_of("(program 1.0.0 (lam x x))")?, .V1, 9)?
+    assert (try p.run_script(Context.with_shipped_costs(.V1, 9)?, .Counting, [[0xff]])).is_err()
+}
+
+priv fn language_named(n: str) -> pallas.quirks.PlutusLanguage {
+    match n { "1" => .V1, "2" => .V2, _ => .V3 }
+}
+
+test "scripts taken from the chain" {
+    // Every distinct script of a few blocks per protocol version, most of them mainnet's.
+    provide { std.sys.Host } {
+        let seen: Map<str, u64> = Map.new()
+        for line in std.sys.Fs.read_text("pkg/uplc/vectors/chain-scripts.tsv")?.trim().lines() {
+            let f = line.split("\t")
+            let l = language_named(f[1])
+            let pv = std.num.parse_u64(f[2])?
+            let script = hex(f[8])?
+            // The hash the script is known by, which covers its language and all its bytes.
+            let tagged: Vec<u8> = [f[1].byte(0) - '0']
+            tagged.append_copy(script)
+            assert std.enc.hex_str(std.crypto.blake2b(tagged, 28) ?? []) == f[6]
+            let p = decode_script(script, l, pv)?
+            // Compilers write programs the way we do, and amaru-uplc agrees.
+            assert f[7] == "same"
+            assert wrap_flat(p.to_flat()?) == script
+            assert p.version.is_available_in(l, pv)
+            assert p.free_variable(.Full) == .None
+            // And they survive the textual form.
+            assert parse_program(p.to_text())?.same_as(p)
+            let key = "V${f[1]} at ${f[2]}"
+            let before = seen.get_cloned(key) ?? 0
+            seen.insert(move key, before + 1)
+        }
+        let want: Vec<(str, u64)> = [
+            ("V1 at 6", 16), ("V1 at 7", 12), ("V1 at 8", 9), ("V1 at 9", 2), ("V1 at 10", 1), ("V1 at 11", 2)
+            ("V2 at 8", 1), ("V2 at 9", 4), ("V2 at 10", 2), ("V2 at 11", 2), ("V3 at 10", 1), ("V3 at 11", 2)
+        ]
+        assert seen.len() == want.len()
+        for w in want { assert seen.get_cloned(w.0) == .Some(w.1) }
+    }
+}
+
+test "every truncation of a script from the chain is refused" {
+    provide { std.sys.Host } {
+        let done = false
+        for line in std.sys.Fs.read_text("pkg/uplc/vectors/chain-scripts.tsv")?.trim().lines() {
+            let f = line.split("\t")
+            if done || f[8].len() < 2000 || f[8].len() > 4000 { continue }
+            done = true
+            let script = hex(f[8])?
+            for n in 0..script.len() {
+                assert (try decode_script(script[..n], language_named(f[1]), std.num.parse_u64(f[2])?)).is_err()
+                // The program itself, cut short inside a byte string that is whole.
+                if n >= 3 { assert (try decode_script(wrap_flat(script[3..n]), language_named(f[1]), std.num.parse_u64(f[2])?)).is_err() }
+            }
+        }
+        assert done
+    }
+}

@@ -1,0 +1,68 @@
+/// Integer arithmetic on constants, with a fast path for the ones that fit an `i64`.
+namespace pallas.uplc
+
+priv fn add_ints(mut a: Arena, x: Con, y: Con) -> Con {
+    if x is .Small(p) && y is .Small(q) {
+        let sum = try p.checked_add(q)
+        if sum is .Ok(r) { return .Small(r) }
+    }
+    a.integer(std.bigint.BigInt.add(a.big_int(x), a.big_int(y)))
+}
+
+priv fn sub_ints(mut a: Arena, x: Con, y: Con) -> Con {
+    if x is .Small(p) && y is .Small(q) {
+        let diff = try p.checked_sub(q)
+        if diff is .Ok(r) { return .Small(r) }
+    }
+    a.integer(std.bigint.BigInt.sub(a.big_int(x), a.big_int(y)))
+}
+
+priv fn mul_ints(mut a: Arena, x: Con, y: Con) -> Con {
+    if x is .Small(p) && y is .Small(q) {
+        let product = try p.checked_mul(q)
+        if product is .Ok(r) { return .Small(r) }
+    }
+    a.integer(std.bigint.BigInt.mul(a.big_int(x), a.big_int(y)))
+}
+
+priv fn cmp_ints(a: Arena, x: Con, y: Con) -> Ordering {
+    if x is .Small(p) && y is .Small(q) { return p.cmp(q) }
+    a.big_int(x).cmp(a.big_int(y))
+}
+
+priv fn is_zero_int(x: Con) -> bool { x is .Small(v) && v == 0 }
+
+priv fn is_negative_int(a: Arena, x: Con) -> bool { is_negative(a, x) }
+
+/// Quotient and remainder of `x / y`, `y` not zero. `floor` rounds towards negative infinity
+/// (Haskell's `divMod`), otherwise towards zero (`quotRem`).
+priv fn divide_ints(mut a: Arena, x: Con, y: Con, floor: bool) -> (Con, Con) {
+    if x is .Small(p) && y is .Small(q) && !(p == std.i64.MIN && q == -1) {
+        let quot = p / q
+        let rem = p % q
+        if floor && rem != 0 && (rem < 0) != (q < 0) { return (.Small(quot - 1), .Small(rem + q)) }
+        return (.Small(quot), .Small(rem))
+    }
+    let d = a.big_int(y)
+    let r = try std.bigint.BigInt.div_rem(a.big_int(x), d)
+    let .Ok((quot, rem)) = r else { return (.Small(0), .Small(0)) }
+    if floor && !rem.is_zero() && rem.is_neg() != d.is_neg() {
+        let q = a.integer(std.bigint.BigInt.sub(quot, std.bigint.BigInt.one()))
+        let m = a.integer(std.bigint.BigInt.add(rem, d))
+        return (q, m)
+    }
+    let q = a.integer(quot.clone())
+    let m = a.integer(rem.clone())
+    (q, m)
+}
+
+/// Views a plain constant as `data`: integers, byte strings and lists of data.
+priv fn to_data(c: Con) -> Con {
+    match c {
+        .Small(v) => .DataSmall(v)
+        .Big(at) => .DataBig(at)
+        .Bytes { from, len } => .DataBytes { from, len }
+        .List { ty: _, head } => .DataList(head)
+        _ => c
+    }
+}

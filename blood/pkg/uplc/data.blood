@@ -1,0 +1,371 @@
+/// The CBOR form of `data`, as `encodeData` and `decodeData` of `PlutusCore.Data` have it. Nesting
+/// is unbounded in both directions, so neither recurses.
+namespace pallas.uplc
+
+@derive(Eq, Show)
+pub struct DataError {
+    pub at: u64
+    pub msg: str
+}
+
+/// Longest byte string that may appear in one piece.
+const CHUNK_LEN: u64 = 64
+
+/// Appends a CBOR head: major type and argument, in the shortest form.
+priv fn push_head(mut out: std.bytes.Bytes, major: u8, n: u64) {
+    let m = major << 5
+    if n < 24 {
+        out.push_byte(m | n.to_u8())
+    } else if n < 0x100 {
+        out.push_byte(m | 24)
+        out.push_byte(n.to_u8())
+    } else if n < 0x1_0000 {
+        out.push_byte(m | 25)
+        out.push_u16_be(n.to_u16())
+    } else if n < 0x1_0000_0000 {
+        out.push_byte(m | 26)
+        out.push_u32_be(n.to_u32())
+    } else {
+        out.push_byte(m | 27)
+        out.push_u64_be(n)
+    }
+}
+
+/// A byte string, in 64-byte pieces when it is longer than that.
+priv fn push_chunked(mut out: std.bytes.Bytes, b: [u8]) {
+    if b.len() <= CHUNK_LEN {
+        push_head(mut out, 2, b.len())
+        out.push_bytes(b)
+        return
+    }
+    out.push_byte(0x5f)
+    let at: u64 = 0
+    while at < b.len() {
+        let to = std.num.min(at + CHUNK_LEN, b.len())
+        push_head(mut out, 2, to - at)
+        out.push_bytes(b[at..to])
+        at = to
+    }
+    out.push_byte(0xff)
+}
+
+priv fn push_cbor_int(mut out: std.bytes.Bytes, v: std.bigint.BigInt) {
+    // A negative number is stored as `-1 - v`.
+    let n = if v.is_neg() { std.bigint.BigInt.sub(v.abs(), std.bigint.BigInt.one()) } else { v.clone() }
+    let word = try n.to_u64_checked()
+    if word is .Ok(w) {
+        push_head(mut out, if v.is_neg() { 1 } else { 0 }, w)
+    } else {
+        push_head(mut out, 6, if v.is_neg() { 3 } else { 2 })
+        push_chunked(mut out, magnitude_be(n))
+    }
+}
+
+/// The head of a list. An empty one has a definite length; any other is indefinite and ends with a
+/// break, as `cborg`'s list instance writes them.
+priv fn push_list_head(mut out: std.bytes.Bytes, items: u32) {
+    out.push_byte(if items == NIL { 0x80 } else { 0x9f })
+}
+
+/// The bytes `serialiseData` produces: shortest heads, lists as `push_list_head` has them, maps
+/// with a definite length, constructors as tags.
+pub fn Arena.data_to_cbor(a: Arena, d: Con) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let node = d
+    // Per open container: the cells left, the second half of the map entry whose first is being
+    // written, and whether a break ends it.
+    let open: Vec<OpenOut> = []
+    loop {
+        let children = NIL
+        let breaks = true
+        match node {
+            .DataConstr { tag, fields } => {
+                if tag < 7 {
+                    push_head(mut out, 6, 121 + tag)
+                } else if tag < 128 {
+                    push_head(mut out, 6, 1280 + tag - 7)
+                } else {
+                    push_head(mut out, 6, 102)
+                    push_head(mut out, 4, 2)
+                    push_head(mut out, 0, tag)
+                }
+                push_list_head(mut out, fields)
+                children = fields
+            }
+            .DataConstrBig { tag, fields } => {
+                // The node writes such a tag too, though it could not read it back.
+                push_head(mut out, 6, 102)
+                push_head(mut out, 4, 2)
+                push_big_tag(mut out, a.ints[tag.to_u64()])
+                push_list_head(mut out, fields)
+                children = fields
+            }
+            .DataMap(head) => {
+                push_head(mut out, 5, a.list_len(head))
+                children = head
+                breaks = false
+            }
+            .DataList(head) => {
+                push_list_head(mut out, head)
+                children = head
+            }
+            .DataBytes { .. } => push_chunked(mut out, a.view(node))
+            _ => push_cbor_int(mut out, a.big_int(node))
+        }
+        if children != NIL { open.push(OpenOut { rest: children, second: .None, breaks }) }
+        // Find the next node.
+        loop {
+            let n = open.len()
+            if n == 0 { return std.bytes.Bytes.into_vec(move out) }
+            let top = open[n - 1]
+            if top.second is .Some(second) {
+                open[n - 1] = OpenOut { rest: top.rest, second: .None, breaks: top.breaks }
+                node = second
+                break
+            }
+            if top.rest == NIL {
+                if top.breaks { out.push_byte(0xff) }
+                open.truncate(n - 1)
+                continue
+            }
+            let cell = a.cell(top.rest)
+            node = cell.val
+            let second: Option<Con> = .None
+            if cell.val is .Pair { ty: _, at } {
+                node = a.con(at)
+                second = .Some(a.con(at + 1))
+            }
+            open[n - 1] = OpenOut { rest: cell.next, second, breaks: top.breaks }
+            break
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OpenOut {
+    rest: u32
+    second: Option<Con>
+    breaks: bool
+}
+
+/// A constructor tag outside 64 bits goes through `cborg`'s own integer encoding, which never
+/// splits long numbers into chunks.
+priv fn push_big_tag(mut out: std.bytes.Bytes, v: std.bigint.BigInt) {
+    let n = if v.is_neg() { std.bigint.BigInt.sub(v.abs(), std.bigint.BigInt.one()) } else { v.clone() }
+    let word = try n.to_u64_checked()
+    if word is .Ok(w) {
+        push_head(mut out, if v.is_neg() { 1 } else { 0 }, w)
+        return
+    }
+    let b = magnitude_be(n)
+    push_head(mut out, 6, if v.is_neg() { 3 } else { 2 })
+    push_head(mut out, 2, b.len())
+    out.push_bytes(b)
+}
+
+/// One CBOR head. `len` is `.None` for an indefinite length.
+@derive(Copy)
+priv struct Head {
+    major: u8
+    arg: Option<u64>
+    /// Where the item goes on after the head.
+    next: u64
+}
+
+priv fn data_fail<T>(at: u64, msg: str) -> T fails { DataError } { fail DataError { at, msg: msg.clone() } }
+
+/// Heads need not be in their shortest form. A lone break is not a head.
+priv fn read_head(s: [u8], at: u64) -> Head fails { DataError } {
+    if at >= s.len() { return data_fail(at, "end of input")? }
+    let major = s[at] >> 5
+    let info = s[at] & 31
+    if info < 24 { return Head { major, arg: .Some(info.to_u64()), next: at + 1 } }
+    if info == 31 && major >= 2 && major <= 5 { return Head { major, arg: .None, next: at + 1 } }
+    if info > 27 { return data_fail(at, "malformed head")? }
+    let width: u64 = 1 << (info - 24).to_u64()
+    if s.len() - at - 1 < width { return data_fail(at, "end of input")? }
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | s[at + 1 + i].to_u64() }
+    Head { major, arg: .Some(n), next: at + 1 + width }
+}
+
+priv fn is_break(s: [u8], at: u64) -> bool fails { DataError } {
+    if at >= s.len() { return data_fail(at, "end of input")? }
+    s[at] == 0xff
+}
+
+/// Reads the byte string at `at` into `out`: one piece of at most 64 bytes, or any number of them
+/// in an indefinite string. Returns where it ends.
+priv fn read_chunks(s: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 fails { DataError } {
+    let h = read_head(s, at)?
+    if h.major != 2 { return data_fail(at, "expected a byte string")? }
+    if h.arg is .Some(n) { return read_chunk(s, at, n, h.next, mut out)? }
+    let p = h.next
+    while !is_break(s, p)? {
+        let c = read_head(s, p)?
+        let .Some(n) = c.arg else { return data_fail(p, "nested indefinite byte string")? }
+        if c.major != 2 { return data_fail(p, "expected a byte string chunk")? }
+        p = read_chunk(s, p, n, c.next, mut out)?
+    }
+    p + 1
+}
+
+priv fn read_chunk(s: [u8], at: u64, n: u64, from: u64, mut out: std.bytes.Bytes) -> u64 fails { DataError } {
+    if n > CHUNK_LEN { return data_fail(at, "byte string exceeds 64 bytes")? }
+    if s.len() - from < n { return data_fail(at, "end of input")? }
+    out.push_bytes(s[from..from + n])
+    from + n
+}
+
+/// A container being read. `left` counts what is to come, or is `.None` until a break.
+@derive(Copy)
+priv struct OpenData {
+    kind: DataKind
+    left: Option<u64>
+    /// Where its finished items start on the stack.
+    from: u64
+}
+
+@derive(Copy)
+priv enum DataKind {
+    List
+    /// Items come in pairs.
+    Map
+    /// `closes` when an indefinite pair around tag and fields has to be ended by a break.
+    Constr { tag: u64, closes: bool }
+}
+
+/// Decodes one `data` value that fills `s`.
+pub fn Arena.data_from_cbor(mut a: Arena, s: [u8]) -> Con fails { DataError } {
+    let (d, end) = read_data(mut a, s)?
+    if end != s.len() { return data_fail(end, "trailing bytes")? }
+    d
+}
+
+/// Decodes the value at the front of `s` and returns where it ends.
+priv fn read_data(mut a: Arena, s: [u8]) -> (Con, u64) fails { DataError } {
+    let open: Vec<OpenData> = []
+    let items: Vec<Con> = []
+    let at: u64 = 0
+    loop {
+        // One leaf, or the head of a container.
+        let h = read_head(s, at)?
+        let leaf: Option<Con> = .None
+        match h.major {
+            0 | 1 => {
+                let n = std.bigint.BigInt.from_u64(h.arg ?? 0)
+                leaf = .Some(data_int(mut a, move n, h.major == 1))
+                at = h.next
+            }
+            2 => {
+                let from = a.bytes.len()
+                let end = read_chunks(s, at, mut a.bytes)?
+                leaf = .Some(.DataBytes { from, len: a.bytes.len() - from })
+                at = end
+            }
+            4 => {
+                open.push(OpenData { kind: .List, left: h.arg, from: items.len() })
+                at = h.next
+            }
+            5 => {
+                // Twice the pairs. More of them than there are bytes cannot be there.
+                if h.arg is .Some(n) && n > s.len() { return data_fail(at, "end of input")? }
+                let left: Option<u64> = if h.arg is .Some(n) { .Some(n * 2) } else { .None }
+                open.push(OpenData { kind: .Map, left, from: items.len() })
+                at = h.next
+            }
+            6 => {
+                if s[at] == 0xc2 || s[at] == 0xc3 {
+                    let digits = std.bytes.Bytes.new()
+                    let end = read_chunks(s, h.next, mut digits)?
+                    leaf = .Some(data_int(mut a, natural_of(digits, true), s[at] == 0xc3))
+                    at = end
+                } else {
+                    let (frame, next) = open_constr(s, at, h.arg ?? 0, h.next, items.len())?
+                    open.push(frame)
+                    at = next
+                }
+            }
+            _ => return data_fail(at, "unexpected type")?
+        }
+        if leaf is .Some(c) { items.push(c) }
+        let counted = leaf.is_some()
+        // Close every container that is complete.
+        loop {
+            let n = open.len()
+            if n == 0 { return (items[0], at) }
+            let top = open[n - 1]
+            let left = top.left
+            if counted && left is .Some(k) {
+                left = .Some(k - 1)
+                open[n - 1] = OpenData { kind: top.kind, left, from: top.from }
+            }
+            if left is .Some(k) {
+                if k > 0 { break }
+            } else {
+                if !is_break(s, at)? { break }
+                at += 1
+            }
+            let whole = close_data(mut a, top, items, s, at)?
+            if top.kind is .Constr { tag: _, closes } && closes {
+                if !is_break(s, at)? { return data_fail(at, "expected exactly two elements")? }
+                at += 1
+            }
+            items.truncate(top.from)
+            items.push(whole)
+            open.truncate(n - 1)
+            counted = true
+        }
+    }
+}
+
+/// `n`, or `-1 - n`.
+priv fn data_int(mut a: Arena, move n: std.bigint.BigInt, negative: bool) -> Con {
+    let v = if negative { std.bigint.BigInt.sub(std.bigint.BigInt.zero().sub(n), std.bigint.BigInt.one()) } else { move n }
+    to_data(a.integer(move v))
+}
+
+/// The head of a constructor: tags 121 to 127, 1280 to 1400, or 102 around a pair.
+priv fn open_constr(s: [u8], at: u64, tag: u64, next: u64, from: u64) -> (OpenData, u64) fails { DataError } {
+    let alternative: u64 = 0
+    let closes = false
+    let p = next
+    if tag >= 121 && tag < 128 {
+        alternative = tag - 121
+    } else if tag >= 1280 && tag < 1401 {
+        alternative = tag - 1280 + 7
+    } else if tag == 102 {
+        let pair = read_head(s, p)?
+        if pair.major != 4 { return data_fail(p, "expected a list")? }
+        if pair.arg is .Some(n) { if n != 2 { return data_fail(p, "expected exactly two elements")? } }
+        closes = pair.arg.is_none()
+        let word = read_head(s, pair.next)?
+        if word.major != 0 { return data_fail(pair.next, "expected an unsigned integer")? }
+        alternative = word.arg ?? 0
+        p = word.next
+    } else {
+        return data_fail(at, "unrecognized tag")?
+    }
+    let fields = read_head(s, p)?
+    if fields.major != 4 { return data_fail(p, "expected a list")? }
+    (OpenData { kind: .Constr { tag: alternative, closes }, left: fields.arg, from }, fields.next)
+}
+
+priv fn close_data(mut a: Arena, top: OpenData, items: Vec<Con>, s: [u8], at: u64) -> Con fails { DataError } {
+    let own = items.view_of()[top.from..]
+    match top.kind {
+        .List => .DataList(a.list_from(own))
+        .Constr { tag, closes: _ } => .DataConstr { tag, fields: a.list_from(own) }
+        .Map => {
+            if own.len() % 2 != 0 { return data_fail(at, "map without a last value")? }
+            let head = NIL
+            let i = own.len()
+            while i > 0 {
+                i -= 2
+                let entry = a.pair(TY_PAIR_DATA, own[i], own[i + 1])
+                head = a.cons_cell(entry, head)
+            }
+            .DataMap(head)
+        }
+    }
+}

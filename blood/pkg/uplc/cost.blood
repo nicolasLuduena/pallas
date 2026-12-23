@@ -1,0 +1,210 @@
+/// Cost models: what each machine step and builtin call costs, by language and protocol version.
+/// All arithmetic saturates at the `i64` range, like the node's `SatInt`.
+namespace pallas.uplc
+
+@derive(Copy, Eq, Show)
+pub struct ExBudget {
+    pub cpu: i64
+    pub mem: i64
+}
+
+/// The shapes of `CostingFun.Core`; the order matches the generated tables.
+@derive(Copy)
+priv enum Shape {
+    Constant
+    LinearInX
+    LinearInY
+    LinearInZ
+    LinearInU
+    AddedSizes
+    SubtractedSizes
+    MultipliedSizes
+    MinSize
+    MaxSize
+    LinearOnDiagonal
+    LinearInXAndY
+    LinearInYAndZ
+    LinearInMaxYZ
+    LiteralInYOrLinearInZ
+    QuadraticInX
+    QuadraticInY
+    QuadraticInZ
+    QuadraticInXAndY
+    ExpMod
+    WithInteraction
+}
+
+const SHAPES: [Shape; 21] = [
+    .Constant, .LinearInX, .LinearInY, .LinearInZ, .LinearInU, .AddedSizes, .SubtractedSizes,
+    .MultipliedSizes, .MinSize, .MaxSize, .LinearOnDiagonal, .LinearInXAndY, .LinearInYAndZ,
+    .LinearInMaxYZ, .LiteralInYOrLinearInZ, .QuadraticInX, .QuadraticInY, .QuadraticInZ,
+    .QuadraticInXAndY, .ExpMod, .WithInteraction
+]
+
+/// What happens off the main area of a two-argument function.
+@derive(Copy)
+priv enum Area { Whole, ConstAboveDiagonal, AboveAndBelowDiagonal }
+
+/// One costing function. Slot 0 is an intercept or constant term, 1 and 2 slopes, 6 a minimum,
+/// 7 the constant of an area; quadratics use 0 to 5 for c00, c10, c01, c20, c11, c02.
+@derive(Copy)
+priv struct CostFn {
+    shape: Shape
+    area: Area
+    c: [i64; 8]
+}
+
+priv fn mul(a: i64, b: i64) -> i64 { std.i64.saturating_mul(a, b) }
+
+priv fn add(a: i64, b: i64) -> i64 { std.i64.saturating_add(a, b) }
+
+priv fn sub(a: i64, b: i64) -> i64 { std.i64.saturating_sub(a, b) }
+
+/// Sizes of the arguments of a builtin call.
+@derive(Copy)
+priv struct Sizes { x: i64, y: i64, z: i64, u: i64 }
+
+priv fn CostFn.linear(f: CostFn, n: i64) -> i64 { add(mul(f.c[1], n), f.c[0]) }
+
+priv fn CostFn.quadratic(f: CostFn, n: i64) -> i64 {
+    add(add(f.c[0], mul(f.c[1], n)), mul(mul(f.c[2], n), n))
+}
+
+priv fn CostFn.quadratic2(f: CostFn, x: i64, y: i64) -> i64 {
+    let c = f.c
+    let sum = add(add(c[0], mul(c[1], x)), mul(c[2], y))
+    sum = add(add(sum, mul(mul(c[3], x), x)), mul(mul(c[4], x), y))
+    std.num.max(c[6], add(sum, mul(mul(c[5], y), y)))
+}
+
+priv fn CostFn.run(f: CostFn, s: Sizes) -> i64 {
+    let x = s.x
+    let y = s.y
+    if f.area is .ConstAboveDiagonal && x < y { return f.c[7] }
+    if f.area is .AboveAndBelowDiagonal {
+        x = std.num.max(s.x, s.y)
+        y = std.num.min(s.x, s.y)
+    }
+    match f.shape {
+        .Constant => f.c[0]
+        .LinearInX => f.linear(x)
+        .LinearInY => f.linear(y)
+        .LinearInZ => f.linear(s.z)
+        .LinearInU => f.linear(s.u)
+        .AddedSizes => f.linear(add(x, y))
+        .SubtractedSizes => f.linear(std.num.max(f.c[6], sub(x, y)))
+        .MultipliedSizes => f.linear(mul(x, y))
+        .MinSize => f.linear(std.num.min(x, y))
+        .MaxSize => f.linear(std.num.max(x, y))
+        .LinearOnDiagonal => if x == y { f.linear(x) } else { f.c[7] }
+        .LinearInXAndY => add(f.c[0], add(mul(f.c[1], x), mul(f.c[2], y)))
+        .LinearInYAndZ => add(f.c[0], add(mul(f.c[1], y), mul(f.c[2], s.z)))
+        .LinearInMaxYZ => f.linear(std.num.max(y, s.z))
+        .LiteralInYOrLinearInZ => if y == 0 { f.linear(s.z) } else { y }
+        .QuadraticInX => f.quadratic(x)
+        .QuadraticInY => f.quadratic(y)
+        .QuadraticInZ => f.quadratic(s.z)
+        .QuadraticInXAndY => f.quadratic2(x, y)
+        .ExpMod => {
+            // Sizes of the base, the exponent and the modulus.
+            let cost = add(f.c[0], mul(mul(f.c[1], y), s.z))
+            cost = add(cost, mul(mul(mul(f.c[2], y), s.z), s.z))
+            if x <= s.z { cost } else { add(cost, cost / 2) }
+        }
+        .WithInteraction => {
+            let sum = add(add(mul(f.c[1], x), mul(f.c[2], y)), mul(f.c[4], mul(x, y)))
+            add(sum, f.c[0])
+        }
+    }
+}
+
+/// Costs of the nine machine steps, the startup cost, and the costing functions of all builtins.
+pub struct CostModel {
+    /// Constant, variable, lambda, apply, delay, force, builtin, constr, case; then startup.
+    priv steps: [ExBudget; 10]
+    /// Cpu then memory, by flat tag.
+    priv funs: Vec<CostFn>
+}
+
+priv const STARTUP: u64 = 9
+/// Parameter codes from here on are machine steps.
+priv const STEP_CODES: u64 = 4096
+
+priv fn CostModel.of_shapes(shapes: [u8]) -> CostModel {
+    let funs: Vec<CostFn> = Vec.with_capacity(shapes.len())
+    for code in shapes {
+        let area: Area = match code / 32 {
+            0 => .Whole
+            1 => .ConstAboveDiagonal
+            _ => .AboveAndBelowDiagonal
+        }
+        funs.push(CostFn { shape: SHAPES[(code % 32).to_u64()], area, c: [0; 8] })
+    }
+    CostModel { steps: [ExBudget { cpu: 0, mem: 0 }; 10], funs }
+}
+
+/// Overwrites coefficients: `values[i]` goes where `codes[i]` says. A value the ledger does not
+/// supply is `i64.MAX`, which prices the builtin out; values beyond the known ones are ignored.
+priv fn CostModel.set(mut m: CostModel, codes: [u16], values: [i64]) {
+    for i in 0..codes.len() {
+        let code = codes[i].to_u64()
+        let v = if i < values.len() { values[i] } else { pallas.quirks.MISSING_COST_MODEL_PARAMETER }
+        if code >= STEP_CODES {
+            let step = (code - STEP_CODES) / 2
+            if code % 2 == 0 { m.steps[step].cpu = v } else { m.steps[step].mem = v }
+        } else {
+            m.funs[code / 8].c[code % 8] = v
+        }
+    }
+}
+
+/// The cost model shipped with the Plutus sources for a variant. The chain may use other numbers;
+/// those are protocol parameters, see `CostModel.from_params`.
+pub fn CostModel.shipped(s: pallas.quirks.SemanticsVariant) -> CostModel {
+    match s {
+        .A => shipped_model(SHAPES_A, PARAMS_V1, VALUES_A)
+        .B => shipped_model(SHAPES_B, PARAMS_V1, VALUES_B)
+        .C => shipped_model(SHAPES_C, PARAMS_V3, VALUES_C)
+        .D | .F => shipped_model(SHAPES_D, PARAMS_V1, VALUES_D)
+        .E | .G => shipped_model(SHAPES_E, PARAMS_V3, VALUES_E)
+    }
+}
+
+priv fn shipped_model(shapes: [u8], codes: [u16], values: [i64]) -> CostModel {
+    let m = CostModel.of_shapes(shapes)
+    m.set(codes, values)
+    m
+}
+
+/// The cost model for a language at a protocol version, with the parameters the ledger holds for
+/// that language, in the order of its `ParamName`. The list grew over time: a shorter one leaves
+/// later builtins priced out, and extra values are ignored, as `tagWithParamNames` does.
+pub fn CostModel.from_params(l: pallas.quirks.PlutusLanguage, pv: u64, params: [i64]) -> CostModel {
+    let m = CostModel.shipped(pallas.quirks.semantics_variant(l, pv))
+    match l {
+        .V1 => m.set(PARAMS_V1, params)
+        .V2 => m.set(PARAMS_V2, params)
+        .V3 | .V4 => m.set(PARAMS_V3, params)
+    }
+    m
+}
+
+/// How many parameters this package has names for, whatever the protocol version.
+pub fn known_param_count(l: pallas.quirks.PlutusLanguage) -> u64 {
+    match l {
+        .V1 => PARAMS_V1.len()
+        .V2 => PARAMS_V2.len()
+        .V3 | .V4 => PARAMS_V3.len()
+    }
+}
+
+/// The cost of a call to `b` whose arguments measure `x`, `y`, `z` and `u`; the ones it lacks do
+/// not matter.
+pub fn CostModel.call(m: CostModel, b: Builtin, x: i64, y: i64, z: i64, u: i64) -> ExBudget {
+    let at = b.tag() * 2
+    let s = Sizes { x, y, z, u }
+    ExBudget { cpu: m.funs[at].run(s), mem: m.funs[at + 1].run(s) }
+}
+
+/// The cost of one machine step, by the `STEP_` constants, or of starting.
+pub fn CostModel.step(m: CostModel, kind: u64) -> ExBudget { m.steps[kind] }

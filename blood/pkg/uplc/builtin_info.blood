@@ -1,0 +1,33 @@
+/// What is known about a builtin apart from what it computes. When it may be used is in
+/// `pallas.quirks`.
+namespace pallas.uplc
+
+/// The builtin with this flat tag.
+pub fn Builtin.from_tag(tag: u64) -> Option<Builtin> {
+    if tag < ALL_BUILTINS.len() { .Some(ALL_BUILTINS[tag]) } else { .None }
+}
+
+/// Its name in the textual syntax.
+pub fn Builtin.name(b: Builtin) -> str { BUILTIN_NAMES[b.tag()].clone() }
+
+pub fn Builtin.from_name(name: str) -> Option<Builtin> {
+    for i in 0..BUILTIN_NAMES.len() { if BUILTIN_NAMES[i] == name { return .Some(ALL_BUILTINS[i]) } }
+    .None
+}
+
+/// How many times it must be forced, all before its first argument.
+pub fn Builtin.force_count(b: Builtin) -> u64 { BUILTIN_FORCES[b.tag()].to_u64() }
+
+/// How many arguments it takes.
+pub fn Builtin.arity(b: Builtin) -> u64 { BUILTIN_ARITY[b.tag()].to_u64() }
+
+/// Whether a script may use this builtin in language `l` at major protocol version `pv`.
+pub fn Builtin.is_available_in(b: Builtin, l: pallas.quirks.PlutusLanguage, pv: u64) -> bool {
+    pallas.quirks.builtin_is_available(l, b.tag(), pv)
+}
+
+/// Whether a script in `l` may declare version `v` at major protocol version `pv`.
+pub fn Version.is_available_in(v: Version, l: pallas.quirks.PlutusLanguage, pv: u64) -> bool {
+    if v.major != 1 || v.patch != 0 { return false }
+    if pallas.quirks.plutus_core_introduced_in(l, v.minor) is .Some(first) { pv >= first } else { false }
+}

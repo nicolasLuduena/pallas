@@ -1,0 +1,457 @@
+/// The grammar of the textual syntax. Nesting is unbounded, so everything open lives on explicit
+/// stacks.
+namespace pallas.uplc
+
+/// A type while its arguments are still being read.
+@derive(Copy)
+priv enum Kinded {
+    Full { ty: u32 }
+    List
+    Array
+    Pair
+    PairOf { fst: u32 }
+}
+
+/// What an open term waits for. `from` is where its finished subterms start on the stack.
+@derive(Copy)
+priv enum OpenTerm {
+    Apply { from: u64 }
+    /// `hidden` is the depth `unique` referred to outside.
+    Lambda { unique: u64, hidden: u64 }
+    Force
+    Delay
+    Constr { tag: u64, from: u64 }
+    Case { from: u64 }
+}
+
+/// What an open constant waits for. `from` is where its finished elements start on the stack.
+@derive(Copy)
+priv enum OpenCon {
+    List { elem: u32, from: u64 }
+    Array { elem: u32, from: u64 }
+    PairFst { ty: u32 }
+    PairSnd { ty: u32, fst: Con }
+    /// The closing parenthesis of a top-level `data` constant.
+    DataParens
+    DataList { from: u64 }
+    DataMap { from: u64 }
+    DataConstr { tag: Con, from: u64 }
+}
+
+/// Either a finished constant or the type of the one to read next.
+@derive(Copy)
+priv enum ConStep {
+    Leaf { c: Con }
+    Want { ty: u32 }
+}
+
+/// Parses a whole program. A free variable is an error, as it is for the flat decoder.
+pub fn parse_program(text: str) -> Program fails { ParseError } {
+    let s: [u8] = text
+    let p = Parser {
+        at: 0, arena: Arena.new(), version: VERSION_100
+        names: Map.new(), scope: Map.new(), depth: 0
+    }
+    skip_space(mut p, s)?
+    expect(mut p, s, "(")?
+    expect(mut p, s, "program")?
+    let major = version_part(mut p, s)?
+    expect_tight(mut p, s, ".")?
+    let minor = version_part(mut p, s)?
+    expect_tight(mut p, s, ".")?
+    let patch = version_part(mut p, s)?
+    p.version = Version { major, minor, patch }
+    skip_space(mut p, s)?
+    let term = parse_term(mut p, s)?
+    expect(mut p, s, ")")?
+    if p.at < s.len() { return fail_at(p, "expected end of input")? }
+    Program { version: p.version, arena: std.mem.replace(mut p.arena, Arena.new()), term }
+}
+
+/// Any natural. One beyond 64 bits stops at the largest, which is no released version either.
+priv fn version_part(mut p: Parser, s: [u8]) -> u64 fails { ParseError } {
+    let from = digits(mut p, s)?
+    let n: u64 = 0
+    for i in from..p.at { n = n.saturating_mul(10).saturating_add((s[i] - '0').to_u64()) }
+    n
+}
+
+priv fn parse_term(mut p: Parser, s: [u8]) -> u32 fails { ParseError } {
+    let open: Vec<OpenTerm> = []
+    // Finished subterms of the open terms, oldest first.
+    let ids: Vec<u32> = []
+    loop {
+        let leaf = open_term(mut p, s, mut open, ids.len())?
+        let .Some(id) = leaf else { continue }
+        ids.push(id)
+        // Close whatever that term completes.
+        while open.len() > 0 && close_term(mut p, s, open[open.len() - 1], mut ids)? {
+            open.truncate(open.len() - 1)
+        }
+        if open.is_empty() { return ids[0] }
+    }
+}
+
+/// Reads a leaf, or pushes the term that opens here and answers `.None`.
+priv fn open_term(mut p: Parser, s: [u8], mut open: Vec<OpenTerm>, from: u64) -> Option<u32> fails { ParseError } {
+    if accept(mut p, s, "[")? {
+        open.push(.Apply(from))
+        return .None
+    }
+    if !accept(mut p, s, "(")? {
+        let at = p.at
+        let unique = parse_name(mut p, s)?
+        let bound = p.scope.get_cloned(unique) ?? UNBOUND
+        if bound == UNBOUND { fail ParseError { at, msg: "free variable" } }
+        return .Some(p.arena.push_term(.Var(p.depth - bound)))
+    }
+    // In the order the Haskell parser tries them: `constr` before its prefix `con`.
+    if accept(mut p, s, "builtin")? {
+        let at = p.at
+        let name = name_run(mut p, s)
+        let .Some(fun) = Builtin.from_name(name) else {
+            fail ParseError { at, msg: "unknown builtin `$name`" }
+        }
+        skip_space(mut p, s)?
+        expect(mut p, s, ")")?
+        return .Some(p.arena.push_term(.Builtin(fun)))
+    }
+    if accept(mut p, s, "lam")? {
+        let unique = parse_name(mut p, s)?
+        let hidden = p.scope.get_cloned(unique) ?? UNBOUND
+        p.scope.insert(unique, p.depth)
+        p.depth += 1
+        open.push(.Lambda { unique, hidden })
+        return .None
+    }
+    if accept(mut p, s, "constr")? {
+        if p.version < VERSION_110 { return fail_at(p, "`constr` is not allowed before version 1.1.0")? }
+        let tag = small_decimal(mut p, s, "constr tag")?
+        skip_space(mut p, s)?
+        if accept(mut p, s, ")")? { return .Some(p.arena.push_term(.Constr { tag, from: 0, len: 0 })) }
+        open.push(.Constr { tag, from })
+        return .None
+    }
+    if accept(mut p, s, "con")? {
+        let ty = parse_type(mut p, s)?
+        let c = parse_con(mut p, s, ty)?
+        expect(mut p, s, ")")?
+        return .Some(p.arena.constant(c))
+    }
+    if accept(mut p, s, "delay")? {
+        open.push(.Delay)
+        return .None
+    }
+    if accept(mut p, s, "force")? {
+        open.push(.Force)
+        return .None
+    }
+    if accept(mut p, s, "error")? {
+        expect(mut p, s, ")")?
+        return .Some(p.arena.push_term(.Error))
+    }
+    if accept(mut p, s, "case")? {
+        if p.version < VERSION_110 { return fail_at(p, "`case` is not allowed before version 1.1.0")? }
+        open.push(.Case(from))
+        return .None
+    }
+    fail_at(p, "expected a term keyword")?
+}
+
+/// Tries to finish the innermost open term after one more subterm. `false` means it wants another.
+priv fn close_term(mut p: Parser, s: [u8], top: OpenTerm, mut ids: Vec<u32>) -> bool fails { ParseError } {
+    let last = ids[ids.len() - 1]
+    match top {
+        .Apply(from) => {
+            if ids.len() - from < 2 || !accept(mut p, s, "]")? { return false }
+            let term = ids[from]
+            for i in from + 1..ids.len() {
+                term = p.arena.push_term(.Apply { function: term, argument: ids[i] })
+            }
+            ids.truncate(from)
+            ids.push(term)
+        }
+        .Lambda { unique, hidden } => {
+            expect(mut p, s, ")")?
+            p.depth -= 1
+            p.scope.insert(unique, hidden)
+            ids[ids.len() - 1] = p.arena.push_term(.Lambda(last))
+        }
+        .Force => {
+            expect(mut p, s, ")")?
+            ids[ids.len() - 1] = p.arena.push_term(.Force(last))
+        }
+        .Delay => {
+            expect(mut p, s, ")")?
+            ids[ids.len() - 1] = p.arena.push_term(.Delay(last))
+        }
+        .Constr { tag, from } => {
+            if !accept(mut p, s, ")")? { return false }
+            let start = p.arena.push_kids(ids[from..])
+            let len = (ids.len() - from).to_u32()
+            ids.truncate(from)
+            ids.push(p.arena.push_term(.Constr { tag, from: start, len }))
+        }
+        .Case(from) => {
+            if !accept(mut p, s, ")")? { return false }
+            let scrutinee = ids[from]
+            let start = p.arena.push_kids(ids[from + 1..])
+            let len = (ids.len() - from - 1).to_u32()
+            ids.truncate(from)
+            ids.push(p.arena.push_term(.Case { scrutinee, from: start, len }))
+        }
+    }
+    true
+}
+
+/// In the order the Haskell parser tries them.
+const TYPE_NAMES: [str; 13] = [
+    "integer", "bytestring", "string", "unit", "bool", "list", "array", "pair", "data",
+    "bls12_381_G1_element", "bls12_381_G2_element", "bls12_381_mlresult", "value"
+]
+
+priv fn parse_type(mut p: Parser, s: [u8]) -> u32 fails { ParseError } {
+    // One entry per open parenthesis: the head applied to the arguments read so far.
+    let open: Vec<Option<Kinded>> = []
+    loop {
+        if accept(mut p, s, "(")? {
+            open.push(.None)
+            continue
+        }
+        let done: Option<Kinded> = .None
+        if open.len() > 0 && accept(mut p, s, ")")? {
+            done = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+        } else {
+            for i in 0..TYPE_NAMES.len() {
+                if done.is_none() && accept(mut p, s, TYPE_NAMES[i])? { done = .Some(named_type(i)) }
+            }
+        }
+        let .Some(kinded) = done else { return fail_at(p, "expected a type")? }
+        let n = open.len()
+        if n == 0 {
+            if kinded is .Full(ty) { return ty }
+            return fail_at(p, "a constant needs a full type")?
+        }
+        let head = open[n - 1]
+        open[n - 1] = .Some(if head is .Some(h) { apply_type(mut p, h, kinded)? } else { kinded })
+    }
+}
+
+priv fn named_type(i: u64) -> Kinded {
+    match i {
+        0 => .Full(TY_INTEGER)
+        1 => .Full(TY_BYTE_STRING)
+        2 => .Full(TY_STRING)
+        3 => .Full(TY_UNIT)
+        4 => .Full(TY_BOOL)
+        5 => .List
+        6 => .Array
+        7 => .Pair
+        8 => .Full(TY_DATA)
+        9 => .Full(TY_G1)
+        10 => .Full(TY_G2)
+        11 => .Full(TY_ML_RESULT)
+        _ => .Full(TY_VALUE)
+    }
+}
+
+priv fn apply_type(mut p: Parser, head: Kinded, arg: Kinded) -> Kinded fails { ParseError } {
+    let applied = apply_kind(mut p.arena, head, arg)
+    if applied is .Some(k) { k } else { return fail_at(p, "ill-kinded type")? }
+}
+
+/// `head arg`, unless the kinds do not fit.
+priv fn apply_kind(mut a: Arena, head: Kinded, arg: Kinded) -> Option<Kinded> {
+    let .Full(ty) = arg else { return .None }
+    match head {
+        .List => .Some(.Full(a.list_type(ty)))
+        .Array => .Some(.Full(a.array_type(ty)))
+        .Pair => .Some(.PairOf(ty))
+        .PairOf(fst) => .Some(.Full(a.pair_type(fst, ty)))
+        .Full(_) => .None
+    }
+}
+
+/// Reads a constant of type `ty`.
+priv fn parse_con(mut p: Parser, s: [u8], ty: u32) -> Con fails { ParseError } {
+    let open: Vec<OpenCon> = []
+    // Finished elements of the open constants, oldest first.
+    let items: Vec<Con> = []
+    let want = ty
+    if ty == TY_DATA {
+        expect(mut p, s, "(")?
+        open.push(.DataParens)
+    }
+    loop {
+        let step = open_con(mut p, s, want, mut open, items.len())?
+        while step is .Leaf(value) {
+            let n = open.len()
+            if n == 0 { return value }
+            let top = open[n - 1]
+            open.truncate(n - 1)
+            step = close_con(mut p, s, top, value, mut open, mut items)?
+        }
+        if step is .Want(next) { want = next }
+    }
+}
+
+priv fn open_con(mut p: Parser, s: [u8], ty: u32, mut open: Vec<OpenCon>, from: u64) -> ConStep fails { ParseError } {
+    match p.arena.ty(ty) {
+        .Integer => .Leaf(parse_integer(mut p, s)?)
+        .ByteString => .Leaf(parse_hex(mut p, s, "#")?)
+        .String => .Leaf(parse_string(mut p, s)?)
+        .Unit => {
+            expect(mut p, s, "(")?
+            expect(mut p, s, ")")?
+            .Leaf(.Unit)
+        }
+        .Bool => {
+            if accept(mut p, s, "True")? { return .Leaf(.Bool(true)) }
+            expect(mut p, s, "False")?
+            .Leaf(.Bool(false))
+        }
+        .List(elem) => {
+            expect(mut p, s, "[")?
+            if accept(mut p, s, "]")? { return .Leaf(.List { ty: elem, head: NIL }) }
+            open.push(.List { elem, from })
+            .Want(elem)
+        }
+        .Array(elem) => {
+            expect(mut p, s, "[")?
+            if accept(mut p, s, "]")? { return .Leaf(.Array { ty: elem, from: 0, len: 0 }) }
+            open.push(.Array { elem, from })
+            .Want(elem)
+        }
+        .Pair { fst, snd: _ } => {
+            expect(mut p, s, "(")?
+            open.push(.PairFst(ty))
+            .Want(fst)
+        }
+        .Data => open_data(mut p, s, mut open, from)?
+        .Value => .Leaf(parse_value(mut p, s)?)
+        .Bls12_381G1Element => .Leaf(parse_g1(mut p, s)?)
+        .Bls12_381G2Element => .Leaf(parse_g2(mut p, s)?)
+        .Bls12_381MlResult => fail_at(p, "constants of type bls12_381_mlresult are not supported")?
+    }
+}
+
+priv fn open_data(mut p: Parser, s: [u8], mut open: Vec<OpenCon>, from: u64) -> ConStep fails { ParseError } {
+    if accept(mut p, s, "Constr")? {
+        let tag = parse_integer(mut p, s)?
+        expect(mut p, s, "[")?
+        if accept(mut p, s, "]")? { return .Leaf(data_constr(mut p.arena, tag, NIL)) }
+        open.push(.DataConstr { tag, from })
+        return .Want(TY_DATA)
+    }
+    if accept(mut p, s, "Map")? {
+        expect(mut p, s, "[")?
+        if accept(mut p, s, "]")? { return .Leaf(.DataMap(NIL)) }
+        open.push(.DataMap(from))
+        return .Want(TY_PAIR_DATA)
+    }
+    if accept(mut p, s, "List")? {
+        expect(mut p, s, "[")?
+        if accept(mut p, s, "]")? { return .Leaf(.DataList(NIL)) }
+        open.push(.DataList(from))
+        return .Want(TY_DATA)
+    }
+    if accept(mut p, s, "I")? { return .Leaf(to_data(parse_integer(mut p, s)?)) }
+    if accept(mut p, s, "B")? { return .Leaf(to_data(parse_hex(mut p, s, "#")?)) }
+    fail_at(p, "expected a data constructor")?
+}
+
+/// Hands `value` to the constant that was waiting for it. It either finishes, or goes back on the
+/// stack and names the type it wants next.
+priv fn close_con(
+    mut p: Parser, s: [u8], top: OpenCon, value: Con, mut open: Vec<OpenCon>, mut items: Vec<Con>
+) -> ConStep fails { ParseError } {
+    match top {
+        .DataParens => {
+            expect(mut p, s, ")")?
+            .Leaf(value)
+        }
+        .PairFst(ty) => {
+            expect(mut p, s, ",")?
+            let .Pair { fst: _, snd } = p.arena.ty(ty) else { return fail_at(p, "malformed pair type")? }
+            open.push(.PairSnd { ty, fst: value })
+            .Want(snd)
+        }
+        .PairSnd { ty, fst } => {
+            expect(mut p, s, ")")?
+            .Leaf(p.arena.pair(ty, fst, value))
+        }
+        .List { elem, from } => {
+            if another(mut p, s, value, top, mut open, mut items)? { return .Want(elem) }
+            .Leaf(.List { ty: elem, head: end_list(mut p, mut items, from) })
+        }
+        .Array { elem, from } => {
+            if another(mut p, s, value, top, mut open, mut items)? { return .Want(elem) }
+            let array = p.arena.array(elem, items[from..])
+            items.truncate(from)
+            .Leaf(array)
+        }
+        .DataList(from) => {
+            if another(mut p, s, value, top, mut open, mut items)? { return .Want(TY_DATA) }
+            .Leaf(.DataList(end_list(mut p, mut items, from)))
+        }
+        .DataMap(from) => {
+            if another(mut p, s, value, top, mut open, mut items)? { return .Want(TY_PAIR_DATA) }
+            .Leaf(.DataMap(end_list(mut p, mut items, from)))
+        }
+        .DataConstr { tag, from } => {
+            if another(mut p, s, value, top, mut open, mut items)? { return .Want(TY_DATA) }
+            let fields = end_list(mut p, mut items, from)
+            .Leaf(data_constr(mut p.arena, tag, fields))
+        }
+    }
+}
+
+/// Keeps `value` as an element of the sequence `top`. Answers whether a comma promises another;
+/// otherwise the closing bracket is consumed.
+priv fn another(
+    mut p: Parser, s: [u8], value: Con, top: OpenCon, mut open: Vec<OpenCon>, mut items: Vec<Con>
+) -> bool fails { ParseError } {
+    items.push(value)
+    if accept(mut p, s, ",")? {
+        open.push(top)
+        return true
+    }
+    expect(mut p, s, "]")?
+    false
+}
+
+priv fn end_list(mut p: Parser, mut items: Vec<Con>, from: u64) -> u32 {
+    let head = p.arena.list_from(items[from..])
+    items.truncate(from)
+    head
+}
+
+/// A literal value, which must be in canonical form.
+priv fn parse_value(mut p: Parser, s: [u8]) -> Con fails { ParseError } {
+    let b = value_builder()
+    expect(mut p, s, "[")?
+    let more = !accept(mut p, s, "]")?
+    while more {
+        expect(mut p, s, "(")?
+        let policy = parse_hex(mut p, s, "#")?
+        expect(mut p, s, ",")?
+        expect(mut p, s, "[")?
+        let coins = !accept(mut p, s, "]")?
+        while coins {
+            expect(mut p, s, "(")?
+            let token = parse_hex(mut p, s, "#")?
+            expect(mut p, s, ",")?
+            let qty = parse_integer(mut p, s)?
+            expect(mut p, s, ")")?
+            value_coin(p.arena, mut b, token, qty) catch { e => fail ParseError { at: p.at, msg: e.msg.clone() } }
+            coins = accept(mut p, s, ",")?
+            if !coins { expect(mut p, s, "]")? }
+        }
+        expect(mut p, s, ")")?
+        value_policy(mut p.arena, mut b, policy) catch { e => fail ParseError { at: p.at, msg: e.msg.clone() } }
+        more = accept(mut p, s, ",")?
+        if !more { expect(mut p, s, "]")? }
+    }
+    value_finish(mut p.arena, b)
+}

@@ -1,0 +1,94 @@
+/// Running programs.
+namespace pallas.uplc
+
+/// Everything that depends on the ledger rather than on the script: the language, the major
+/// protocol version, and the cost model. There is no default: a run has to say when it takes place.
+pub struct Context {
+    pub language: pallas.quirks.PlutusLanguage
+    pub protocol_version: u64
+    pub costs: CostModel
+}
+
+/// The language did not exist yet at this protocol version.
+@derive(Copy, Eq, Show)
+pub struct LanguageNotAvailable {
+    pub language: pallas.quirks.PlutusLanguage
+    pub protocol_version: u64
+}
+
+/// The context for scripts in `l` at major protocol version `pv`, with the cost model parameters
+/// the chain had then. See `CostModel.from_params` for lists of another length.
+pub fn Context.new(l: pallas.quirks.PlutusLanguage, pv: u64, params: [i64]) -> Context fails { LanguageNotAvailable } {
+    if pv < pallas.quirks.plutus_language_introduced_in(l) { fail LanguageNotAvailable { language: l, protocol_version: pv } }
+    Context { language: l, protocol_version: pv, costs: CostModel.from_params(l, pv, params) }
+}
+
+/// The context with the cost model that ships with the Plutus sources instead of the chain's.
+pub fn Context.with_shipped_costs(l: pallas.quirks.PlutusLanguage, pv: u64) -> Context fails { LanguageNotAvailable } {
+    if pv < pallas.quirks.plutus_language_introduced_in(l) { fail LanguageNotAvailable { language: l, protocol_version: pv } }
+    Context { language: l, protocol_version: pv, costs: CostModel.shipped(pallas.quirks.semantics_variant(l, pv)) }
+}
+
+/// A finished run. It keeps the machine's tables, from which `result_term` can rebuild a term.
+pub struct Evaluation {
+    /// What went wrong, if anything did.
+    pub error: Option<MachineError>
+    /// The cost so far. After a failure it is what had been charged by then.
+    pub spent: ExBudget
+    /// Messages of `trace`, oldest first.
+    pub logs: Vec<str>
+    priv version: Version
+    priv machine: Machine
+    priv result: Val
+}
+
+priv fn case_mode(pv: u64, v: Version) -> CaseMode {
+    if !pallas.quirks.case_on_builtin_is_available(pv) { return .Unavailable }
+    if v.major == 1 && pallas.quirks.case_on_data_is_available(pv, v.minor) { .Full } else { .NoData }
+}
+
+/// Evaluates a program, consuming it. Neither its version nor its scoping is checked here; the
+/// ledger's checks are in `script.blood`.
+pub fn Program.eval(move p: Program, ctx: Context, budget: Budget) -> Evaluation {
+    let version = p.version
+    let root = p.term
+    let limit = if budget is .Restricting(b) { b } else { ExBudget { cpu: 0, mem: 0 } }
+    let m = Machine {
+        arena: std.mem.replace(mut p.arena, Arena.new())
+        envs: [], fields: [], links: [], frames: []
+        costs: ctx.costs.clone()
+        language: ctx.language
+        protocol_version: ctx.protocol_version
+        cases: case_mode(ctx.protocol_version, version)
+        counting: budget is .Counting
+        budget: limit
+        steps: [0; 9], unpaid: 0, logs: []
+    }
+    let outcome = try run_machine(mut m, root)
+    let spent = if m.counting {
+        m.budget
+    } else {
+        ExBudget { cpu: sub(limit.cpu, m.budget.cpu), mem: sub(limit.mem, m.budget.mem) }
+    }
+    let logs = std.mem.replace(mut m.logs, [])
+    let result: Val = if outcome is .Ok(v) { v } else { .Con(.Unit) }
+    let error: Option<MachineError> = if outcome is .Err(e) { .Some(e.clone()) } else { .None }
+    Evaluation { error: move error, spent, logs: move logs, version, machine: move m, result }
+}
+
+/// The result when it is a constant. Read it with `arena`.
+pub fn Evaluation.result_constant(e: Evaluation) -> Option<Con> {
+    if e.error.is_none() && e.result is .Con(c) { .Some(c) } else { .None }
+}
+
+/// The arena the result's parts are in.
+pub fn Evaluation.arena(e: Evaluation) -> view Arena { e.machine.arena }
+
+/// The result as a program of its own, with every variable of its closures replaced by its value.
+/// The ledger never needs this. `.None` after a failure.
+pub fn Evaluation.into_program(move e: Evaluation) -> Option<Program> {
+    if e.error.is_some() { return .None }
+    let result = e.result
+    let term = discharge(mut e.machine, result)
+    .Some(Program { version: e.version, arena: std.mem.replace(mut e.machine.arena, Arena.new()), term })
+}

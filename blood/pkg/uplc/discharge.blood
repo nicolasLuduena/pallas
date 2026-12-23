@@ -1,0 +1,214 @@
+/// Turning a machine value back into a term.
+namespace pallas.uplc
+
+@derive(Copy)
+priv enum Discharge {
+    Val { v: Val }
+    /// A subterm under `shift` lambdas of a closure over `env`.
+    Term { id: u32, env: u32, shift: u64 }
+    /// Rebuild `id` from the terms on the result stack.
+    Rebuild { id: u32 }
+    /// Remember the last result for the key.
+    Keep { memo: Memo, key: u64 }
+    Lambda
+    Delay
+    Force
+    Apply
+    Constr { tag: u64, len: u64 }
+}
+
+@derive(Copy)
+priv enum Memo { Lambda, Delay, Chain, Fields }
+
+/// Results shared by several places are built once and shared in the arena, which keeps this
+/// linear in the machine's tables even when the term written out in full would be exponential.
+priv fn discharge(mut m: Machine, v: Val) -> u32 {
+    let todo: Vec<Discharge> = [.Val(v)]
+    let done: Vec<u32> = []
+    let lambdas: Map<u64, u32> = Map.new()
+    let delays: Map<u64, u32> = Map.new()
+    let chains: Map<u64, u32> = Map.new()
+    let fields: Map<u64, u32> = Map.new()
+    while (try todo.pop()).ok() is .Some(next) {
+        match next {
+            .Val(val) => match val {
+                .Con(c) => done.push(m.arena.constant(c))
+                .Lambda { body, env } => {
+                    let key = closure_key(body, env)
+                    let known = lambdas.get_cloned(key)
+                    if known is .Some(id) {
+                        done.push(id)
+                    } else {
+                        todo.push(.Keep { memo: .Lambda, key })
+                        todo.push(.Lambda)
+                        todo.push(.Term { id: body, env, shift: 1 })
+                    }
+                }
+                .Delay { body, env } => {
+                    let key = closure_key(body, env)
+                    let known = delays.get_cloned(key)
+                    if known is .Some(id) {
+                        done.push(id)
+                    } else {
+                        todo.push(.Keep { memo: .Delay, key })
+                        todo.push(.Delay)
+                        todo.push(.Term { id: body, env, shift: 0 })
+                    }
+                }
+                .Builtin { fun, forces, taken, args } => {
+                    let known = chains.get_cloned(args.to_u64())
+                    if taken > 0 && known is .Some(id) {
+                        done.push(id)
+                    } else if taken > 0 {
+                        let link = m.links[args.to_u64()]
+                        todo.push(.Keep { memo: .Chain, key: args.to_u64() })
+                        todo.push(.Apply)
+                        todo.push(.Val(link.val))
+                        todo.push(.Val(.Builtin { fun, forces, taken: taken - 1, args: link.next }))
+                    } else {
+                        for _ in 0..forces { todo.push(.Force) }
+                        done.push(m.arena.push_term(.Builtin(fun)))
+                    }
+                }
+                .Constr { tag, from, len } => {
+                    let known = fields.get_cloned(from)
+                    if len > 0 && known is .Some(id) {
+                        done.push(id)
+                    } else {
+                        if len > 0 { todo.push(.Keep { memo: .Fields, key: from }) }
+                        todo.push(.Constr { tag, len })
+                        let i = len
+                        while i > 0 {
+                            i -= 1
+                            todo.push(.Val(m.fields[from + i]))
+                        }
+                    }
+                }
+            }
+            .Term { id, env, shift } => {
+                let t = m.arena.term(id)
+                match t {
+                    .Var(at) => {
+                        // Bound inside the closure, or by nothing at all, it stays as it is.
+                        let node: Option<u32> = if at > shift { find_var(m, env, at - shift) } else { .None }
+                        if node is .Some(n) {
+                            todo.push(.Val(m.envs[n.to_u64()].val))
+                        } else {
+                            done.push(id)
+                        }
+                    }
+                    .Lambda(body) => {
+                        todo.push(.Rebuild(id))
+                        todo.push(.Term { id: body, env, shift: shift + 1 })
+                    }
+                    .Force(body) => {
+                        todo.push(.Rebuild(id))
+                        todo.push(.Term { id: body, env, shift })
+                    }
+                    .Delay(body) => {
+                        todo.push(.Rebuild(id))
+                        todo.push(.Term { id: body, env, shift })
+                    }
+                    .Apply { function, argument } => {
+                        todo.push(.Rebuild(id))
+                        todo.push(.Term { id: argument, env, shift })
+                        todo.push(.Term { id: function, env, shift })
+                    }
+                    .Constr { tag: _, from, len } => {
+                        if len == 0 {
+                            done.push(id)
+                        } else {
+                            todo.push(.Rebuild(id))
+                            push_kid_terms(m, from, len, env, shift, mut todo)
+                        }
+                    }
+                    .Case { scrutinee, from, len } => {
+                        todo.push(.Rebuild(id))
+                        push_kid_terms(m, from, len, env, shift, mut todo)
+                        todo.push(.Term { id: scrutinee, env, shift })
+                    }
+                    .Constant(_) | .Builtin(_) | .Error => done.push(id)
+                }
+            }
+            .Rebuild(id) => rebuild(mut m.arena, id, mut done)
+            .Keep { memo, key } => {
+                let id = done[done.len() - 1]
+                match memo {
+                    .Lambda => lambdas.insert(key, id)
+                    .Delay => delays.insert(key, id)
+                    .Chain => chains.insert(key, id)
+                    .Fields => fields.insert(key, id)
+                }
+            }
+            .Lambda => replace_last(mut m.arena, mut done, .Lambda(done[done.len() - 1]))
+            .Delay => replace_last(mut m.arena, mut done, .Delay(done[done.len() - 1]))
+            .Force => replace_last(mut m.arena, mut done, .Force(done[done.len() - 1]))
+            .Apply => {
+                let argument = done[done.len() - 1]
+                done.truncate(done.len() - 1)
+                replace_last(mut m.arena, mut done, .Apply { function: done[done.len() - 1], argument })
+            }
+            .Constr { tag, len } => {
+                let at = done.len() - len
+                let from = m.arena.push_kids(done[at..])
+                done.truncate(at)
+                done.push(m.arena.push_term(.Constr { tag, from, len: len.to_u32() }))
+            }
+        }
+    }
+    done[0]
+}
+
+priv fn closure_key(body: u32, env: u32) -> u64 { (body.to_u64() << 32) | env.to_u64() }
+
+priv fn push_kid_terms(m: Machine, from: u32, len: u32, env: u32, shift: u64, mut todo: Vec<Discharge>) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        todo.push(.Term { id: m.arena.kid(from + i), env, shift })
+    }
+}
+
+priv fn replace_last(mut a: Arena, mut done: Vec<u32>, t: Term) {
+    let last = done.len() - 1
+    done[last] = a.push_term(t)
+}
+
+/// Takes the new subterms of `id`, at least one, off `done` and leaves the term with them in place.
+/// A term whose subterms did not change is kept.
+priv fn rebuild(mut a: Arena, id: u32, mut done: Vec<u32>) {
+    let last = done[done.len() - 1]
+    match a.term(id) {
+        .Lambda(body) => {
+            if last == body { done[done.len() - 1] = id } else { replace_last(mut a, mut done, .Lambda(last)) }
+        }
+        .Force(body) => {
+            if last == body { done[done.len() - 1] = id } else { replace_last(mut a, mut done, .Force(last)) }
+        }
+        .Delay(body) => {
+            if last == body { done[done.len() - 1] = id } else { replace_last(mut a, mut done, .Delay(last)) }
+        }
+        .Apply { function, argument } => {
+            done.truncate(done.len() - 1)
+            let f = done[done.len() - 1]
+            if f == function && last == argument {
+                done[done.len() - 1] = id
+            } else {
+                replace_last(mut a, mut done, .Apply { function: f, argument: last })
+            }
+        }
+        .Constr { tag, from: _, len } => {
+            let at = done.len() - len.to_u64()
+            let from = a.push_kids(done[at..])
+            done.truncate(at)
+            done.push(a.push_term(.Constr { tag, from, len }))
+        }
+        .Case { scrutinee: _, from: _, len } => {
+            let at = done.len() - len.to_u64()
+            let from = a.push_kids(done[at..])
+            done.truncate(at)
+            replace_last(mut a, mut done, .Case { scrutinee: done[done.len() - 1], from, len })
+        }
+        _ => {}
+    }
+}
