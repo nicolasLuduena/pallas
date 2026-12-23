@@ -1,0 +1,17 @@
+[package]
+name = "quirks-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+exclude = ["PALLAS"]
+
+# PALLAS is a copy of the Rust workspace with `context.patch` applied: see src/main.rs.
+[dependencies]
+hex = "0.4"
+pallas-addresses = { path = "PALLAS/pallas-addresses" }
+pallas-codec = { path = "PALLAS/pallas-codec" }
+pallas-primitives = { path = "PALLAS/pallas-primitives" }
+pallas-traverse = { path = "PALLAS/pallas-traverse" }
+pallas-validate = { path = "PALLAS/pallas-validate", features = ["phase2"] }
