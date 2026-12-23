@@ -1,0 +1,24 @@
+/// The UTxOs a Shelley genesis creates.
+namespace pallas.configs.shelley
+
+@derive(Eq, Show)
+pub struct GenesisUtxo {
+    /// The id of the output: Blake2b-256 of the address bytes. Its index is 0.
+    pub tx_id: pallas.crypto.Hash32
+    pub address: pallas.addresses.Address
+    pub lovelace: u64
+}
+
+/// The initial funds, in the order of the file.
+pub fn shelley_utxos(config: GenesisFile) -> Vec<GenesisUtxo> fails { pallas.configs.Error } {
+    let out: Vec<GenesisUtxo> = []
+    if config.initial_funds is .Some(funds) {
+        funds.for_each { hex, lovelace =>
+            let address = pallas.addresses.Address.from_hex(hex) catch {
+                _ => fail pallas.configs.Error.new("initialFunds", "the key `$hex` is not an address")
+            }
+            out.push(GenesisUtxo { tx_id: pallas.crypto.Hasher256.hash(address.to_vec()), address: move address, lovelace })
+        }?
+    }
+    out
+}

@@ -1,0 +1,61 @@
+/// The UTxOs a Byron genesis creates.
+namespace pallas.configs.byron
+
+@derive(Eq, Show)
+pub struct GenesisUtxo {
+    /// The id of the output: Blake2b-256 of the address in CBOR. Its index is 0.
+    pub tx_id: pallas.crypto.Hash32
+    pub address: pallas.addresses.ByronAddress
+    pub lovelace: u64
+}
+
+priv fn genesis_utxo(address: pallas.addresses.ByronAddress, lovelace: u64) -> GenesisUtxo {
+    GenesisUtxo { tx_id: pallas.crypto.Hasher256.hash(address.to_vec()), address: address.clone(), lovelace }
+}
+
+/// The pre-sale vouchers, in the order of the file.
+///
+/// `network_tag` goes into the addresses. It is `.None` for mainnet and every network whose node
+/// configuration says `RequiresNoMagic`, and the protocol magic for one that says `RequiresMagic`.
+/// The genesis file does not say which.
+pub fn genesis_avvm_utxos(
+    config: GenesisFile,
+    network_tag: Option<u32>,
+) -> Vec<GenesisUtxo> fails { pallas.configs.Error } {
+    let out: Vec<GenesisUtxo> = Vec.with_capacity(config.avvm_distr.len())
+    config.avvm_distr.for_each { key, lovelace =>
+        let pubkey: [u8; 32] = [0; 32]
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(key), .UrlSafe) catch {
+            _ => fail pallas.configs.Error.new("avvmDistr", "the key `$key` is not base64url")
+        }
+        if bytes.len() != 32 {
+            fail pallas.configs.Error.new("avvmDistr", "the key `$key` is not 32 bytes long")
+        }
+        for i in 0u64..32 { pubkey[i] = bytes[i] }
+        let payload = pallas.addresses.AddressPayload.new_redeem(pubkey, network_tag)
+        out.push(genesis_utxo(pallas.addresses.ByronAddress.from_decoded(payload), lovelace))
+    }?
+    out
+}
+
+/// The balances given by address, in the order of the file.
+pub fn genesis_non_avvm_utxos(config: GenesisFile) -> Vec<GenesisUtxo> fails { pallas.configs.Error } {
+    let out: Vec<GenesisUtxo> = Vec.with_capacity(config.non_avvm_balances.len())
+    config.non_avvm_balances.for_each { text, lovelace =>
+        let address = pallas.addresses.ByronAddress.from_base58(text) catch {
+            _ => fail pallas.configs.Error.new("nonAvvmBalances", "the key `$text` is not a Byron address")
+        }
+        out.push(genesis_utxo(address, lovelace))
+    }?
+    out
+}
+
+/// Both kinds, vouchers first. See [[genesis_avvm_utxos]] for `network_tag`.
+pub fn genesis_utxos(
+    config: GenesisFile,
+    network_tag: Option<u32>,
+) -> Vec<GenesisUtxo> fails { pallas.configs.Error } {
+    let out = genesis_avvm_utxos(config, network_tag)?
+    out.append_move(genesis_non_avvm_utxos(config)?)
+    out
+}
