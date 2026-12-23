@@ -16,7 +16,8 @@ Types every era shares are in `pallas.primitives`; each era has its own namespac
 | `byron/wire.blood` | Byron's `ByteVec` and `Attributes`, and the readers for its strict CBOR |
 | `byron/tx.blood`, `ssc.blood`, `update.blood`, `block.blood` | the Byron ledger types |
 
-`vectors/` is written by `oracle/primitives` from Rust Pallas and the ledger's golden files.
+`vectors/` is written by `oracle/primitives` from Rust Pallas and the ledger's golden files, except
+`byron_mainnet_txs.txt`: mainnet transactions fetched through Ogmios.
 
 `PORTING.md` maps every Rust item and test to its place here. `DEVIATIONS.md` lists where we follow
 the ledger and not Pallas.

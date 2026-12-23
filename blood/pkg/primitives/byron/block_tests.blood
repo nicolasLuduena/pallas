@@ -61,6 +61,29 @@ test "transactions re-encode byte for byte" {
     }
 }
 
+/// `vectors/byron_mainnet_txs.txt`: `<slot> <block hash> <transaction id> <bytes>`, original bytes
+/// from mainnet, by Ogmios, at five points of `test_data`.
+test "mainnet transactions re-encode byte for byte and hash to their ids" {
+    provide { std.sys.Host } {
+        let lines = hex_lines("byron_mainnet_txs.txt")?
+        assert lines.len() == 11
+        let redeemed: u64 = 0
+        for line in lines {
+            let parts = line.split(" ")
+            let input = from_hex(parts[3])
+            let tx = pallas.codec.decode_full<TxPayload>(input)?
+            assert tx_id(tx).to_hex() == parts[2]
+            assert pallas.codec.to_vec(tx) == input
+            tx.transaction.clear_raw()
+            tx.witness.clear_raw()
+            assert pallas.codec.to_vec(tx) == input
+            assert tx.witness.inner.items.len() == tx.transaction.inner.inputs.len()
+            if tx.witness.inner.items[0] is .RedeemWitness(_) { redeemed += 1 }
+        }
+        assert redeemed == 1
+    }
+}
+
 test "values without their raw bytes re-encode byte for byte" {
     provide { std.sys.Host } {
         for name in MAIN_BLOCKS {

@@ -86,7 +86,7 @@ impl pallas.codec.TreeDecode<PartialMetadatum> for Metadatum {
             }
             .Map => {
                 let len = d.map(data)?
-                arity = map_arity(start, len)?
+                arity = map_arity(len)
                 .Map(map_like(len is .None, []))
             }
             _ => fail start.error("unexpected CBOR type for metadata")

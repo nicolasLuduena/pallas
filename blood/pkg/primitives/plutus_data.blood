@@ -205,7 +205,7 @@ impl pallas.codec.TreeDecode<PartialData> for PlutusData {
             }
             .Map => {
                 let len = d.map(data)?
-                arity = map_arity(start, len)?
+                arity = map_arity(len)
                 .Map(map_like(len is .None, []))
             }
             .Tag => {
@@ -247,14 +247,10 @@ impl pallas.codec.TreeDecode<PartialData> for PlutusData {
     }
 }
 
-/// Children of a map: two for each pair.
-priv fn map_arity(
-    start: pallas.codec.Decoder,
-    len: Option<u64>,
-) -> pallas.codec.Arity fails { pallas.codec.Error } {
-    let .Some(pairs) = len else { return .Indefinite }
-    if pairs > std.u64.MAX / 2 { fail start.error("map too long") }
-    .Fixed(pairs * 2)
+/// Children of a map: two for each pair. `Decoder.map` refuses more pairs than the input can hold, so
+/// the product fits.
+priv fn map_arity(len: Option<u64>) -> pallas.codec.Arity {
+    match len { .Some(pairs) => .Fixed(pairs * 2), .None => .Indefinite }
 }
 
 impl pallas.codec.Cbor for PlutusData {

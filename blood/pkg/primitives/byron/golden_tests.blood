@@ -39,6 +39,7 @@ impl<T: pallas.codec.Cbor> pallas.codec.Cbor for ListOf<T> {
 }
 
 /// `[u64]`.
+@derive(Copy)
 priv struct Difficulty { n: u64 }
 
 impl pallas.codec.Cbor for Difficulty {

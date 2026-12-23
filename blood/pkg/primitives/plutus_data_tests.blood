@@ -322,7 +322,8 @@ test "the node's limits on datums" {
     // A big integer's tag in more than one byte.
     assert !refuses_data("d8024101")
     assert !plutus_data_is_bounded(from_hex("d8024101"))
-    assert !plutus_data_is_bounded(from_hex("d903e741"))
+    assert !refuses_data("d900034101")
+    assert !plutus_data_is_bounded(from_hex("d900034101"))
 }
 
 test "consuming accessors give the payload or the value back" {
