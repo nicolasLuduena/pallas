@@ -3,7 +3,7 @@ namespace pallas.network.handshake.n2n
 
 /// Parameters of a node-to-node version. `peer_sharing` and `query` exist from version 11 on, and
 /// `peras_support` from version 17.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct VersionData {
     pub network_magic: u64
     pub initiator_only_diffusion_mode: bool

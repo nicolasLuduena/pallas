@@ -3,7 +3,7 @@
 namespace pallas.network.handshake.n2c
 
 /// The network magic and, from version 15 on, whether the client only asks for the version table.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct VersionData {
     pub network_magic: u64
     pub query: Option<bool> = .None
