@@ -104,9 +104,9 @@ priv fn fits(path: [str], pattern: str) -> bool {
     true
 }
 
-/// Every place of every genesis, edited in 16 ways: we accept what Rust Pallas accepts and refuse
+/// 836 places of the 15 genesis files, each edited in 16 ways: we accept what Rust Pallas accepts and refuse
 /// what it refuses, but for the rows of `verdict-deviations.tsv`, which name the ledger's rule.
-test "edited genesis files are accepted and refused like Rust Pallas, but for the listed rules" {
+test "13,376 edited genesis files are accepted and refused like Rust Pallas, but for the listed rules" {
     provide { std.sys.Host } {
         let listed = table("verdict-deviations.tsv")?
         let seen: Set<str> = Set.new()
@@ -347,7 +347,7 @@ priv fn restated(key: str, theirs: str) -> str fails { Error, std.json.Bad } {
     theirs.clone()
 }
 
-test "every field of every genesis equals what Rust Pallas reads" {
+test "every field but the relays equals what Rust Pallas reads, in all 15 genesis files" {
     provide { std.sys.Host } {
         let file = ""
         let ours: Map<str, str> = Map.new()

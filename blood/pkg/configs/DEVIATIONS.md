@@ -2,7 +2,7 @@
 
 Ledger paths are in `cardano-ledger`. `vectors/verdict-deviations.tsv` lists every edit of the
 fixtures that Rust Pallas and this package judge differently, 1224 of 13,376, with the ledger's rule for
-each. The test "edited genesis files are accepted and refused like Rust Pallas, but for the listed
+each. The test "13,376 edited genesis files are accepted and refused like Rust Pallas, but for the listed
 rules" checks that the list is complete and has nothing stale.
 
 ## Values Rust Pallas gets wrong

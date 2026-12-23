@@ -122,8 +122,8 @@ test "hostile documents are refused, not trapped on" {
     assert (try Read.read<u64>(json(digits)?, "")).is_err()
 }
 
-/// Every proper prefix of a real file is refused, and none traps.
-test "a genesis cut at any byte is refused" {
+/// Every proper prefix is refused, and none traps.
+test "four genesis files cut at any byte are refused" {
     provide { std.sys.Host } {
         for file in ["mainnet-conway", "generated-shelley", "mainnet-alonzo", "preview-byron"] {
             let bytes = std.sys.Fs.read("$DATA/$file-genesis.json")?
