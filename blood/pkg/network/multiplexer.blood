@@ -108,9 +108,10 @@ priv struct Ingress {
 pub struct Demuxer {
     priv rx: std.bytes.Bytes
     priv ingress: Vec<Ingress>
+    priv stray: Option<u16>
 }
 
-pub fn Demuxer.new() -> Demuxer { Demuxer { rx: std.bytes.Bytes.new(), ingress: [] } }
+pub fn Demuxer.new() -> Demuxer { Demuxer { rx: std.bytes.Bytes.new(), ingress: [], stray: .None } }
 
 /// Opens a queue for segments that carry `protocol`, direction bit included, and returns its index.
 /// A second subscription to the same protocol never receives anything.
@@ -134,14 +135,22 @@ pub fn Demuxer.outbound(d: Demuxer, index: u64) -> u16 { d.ingress[index].protoc
 
 /// Takes in `bytes` as they came off the bearer, hands out every whole segment and keeps what
 /// follows them. Returns how many segments that completed.
+///
+/// It stops at a segment for a protocol nobody subscribed to, which may merely be early: a peer
+/// that reads our handshake answer can speak before we have set up the protocols agreed on. While
+/// [[Demuxer.stray]] names one, push nothing but `[]`, which tries again.
 pub fn Demuxer.push(mut d: Demuxer, bytes: [u8]) -> u64 fails { Error } {
     d.rx.push_bytes(bytes)
     let count: u64 = 0
     let at: u64 = 0
+    d.stray = .None
     while Header.from_bytes(d.rx.view_range(at, d.rx.len())) is .Some(h) {
         if h.payload_len == 0 { fail .ShortSegment }
         // Refused before its payload is awaited, so an unwanted segment is never buffered whole.
-        let index = d.index_of(h.protocol)?
+        let .Some(index) = d.index_of(h.protocol) else {
+            d.stray = .Some(h.protocol)
+            break
+        }
         let from = at + HEADER_LEN
         if d.rx.len() - from < h.payload_len.to_u64() { break }
         let to = from + h.payload_len.to_u64()
@@ -153,11 +162,14 @@ pub fn Demuxer.push(mut d: Demuxer, bytes: [u8]) -> u64 fails { Error } {
     count
 }
 
-priv fn Demuxer.index_of(d: Demuxer, protocol: u16) -> u64 fails { Error } {
+/// The protocol of the next segment, as received, when nobody subscribed to it.
+pub fn Demuxer.stray(d: Demuxer) -> Option<u16> { d.stray }
+
+priv fn Demuxer.index_of(d: Demuxer, protocol: u16) -> Option<u64> {
     for i in 0..d.ingress.len() {
-        if d.ingress[i].protocol == protocol { return i }
+        if d.ingress[i].protocol == protocol { return .Some(i) }
     }
-    fail .UnknownProtocol(protocol)
+    .None
 }
 
 priv fn deliver(mut c: Ingress, payload: [u8]) fails { Error } {

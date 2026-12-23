@@ -134,14 +134,33 @@ test "an empty segment is refused" {
     assert why(try d.push(segment(2, b""))) == .Some(.ShortSegment)
 }
 
-test "a segment for a protocol nobody runs is refused at its header" {
+test "a segment for a protocol nobody runs stops the demuxer at its header" {
     let d = waiting(100)?
     // The other direction of a protocol we do run is just as unknown.
     for p in [4u16, 0, 0x7fff, 2 | RESPONDER] {
         let header = segment(p, b"\x00").view_of()[..8].to_vec()
-        assert why(try d.push(header)) == .Some(.UnknownProtocol(p))
+        assert d.push(header)? == 0 && d.stray() == .Some(p)
         d = waiting(100)?
     }
+}
+
+test "a segment that comes before its protocol waits for it" {
+    let d = Demuxer.new()
+    let first = d.subscribe(0, 100)
+    d.expect(first, .Some(100))?
+    let bytes = segment(0, b"\x05")
+    bytes.push_bytes(segment(2, b"\x07"))
+    bytes.push_bytes(segment(0, b"\x06"))
+    assert d.push(bytes)? == 1 && d.stray() == .Some(2)
+    assert d.take<u64>(first)? == .Some(5)
+    // Trying again changes nothing until somebody runs protocol 2.
+    d.expect(first, .Some(100))?
+    assert d.push([])? == 0 && d.stray() == .Some(2) && !d.has_message(first)
+    let second = d.subscribe(2, 100)
+    d.expect(second, .Some(100))?
+    assert d.push([])? == 2 && d.stray().is_none() && !d.is_mid_segment()
+    assert d.take<u64>(second)? == .Some(7)
+    assert d.take<u64>(first)? == .Some(6)
 }
 
 test "unread segments queue up to the ingress limit, headers included" {

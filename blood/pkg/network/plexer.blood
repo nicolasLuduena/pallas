@@ -110,6 +110,7 @@ pub linear struct Plexer {
     priv beats: Vec<Beat>
     priv started: u64
     priv watching_writes: bool
+    priv ignoring_reads: bool
     priv ended: bool
     priv first_served: u64
 }
@@ -142,6 +143,7 @@ pub fn Plexer.new(move b: Bearer) -> Plexer needs { pallas.network.Io } fails { 
             beats: []
             started: std.sys.Clock.now()
             watching_writes: false
+            ignoring_reads: false
             ended: false
             first_served: 0
         }
@@ -236,6 +238,10 @@ pub fn Plexer.ready(mut p: Plexer, timeout_ns: Option<u64>) -> Option<AgentChann
                 return .Some(AgentChannel { index: i, outbound: p.demux.outbound(i) })
             }
         }
+        if p.demux.stray().is_some() {
+            refuse_stray(mut p)?
+            continue
+        }
         if p.ended { fail .EmptyBearer }
         let due: Option<u64> = .None
         for d in p.due { due = earlier(due, d) }
@@ -261,6 +267,10 @@ priv fn Plexer.is_beat(p: Plexer, index: u64) -> bool {
 
 /// One round of waiting for a message on `index`; fails once it is overdue.
 priv fn wait_for_peer(mut p: Plexer, index: u64) needs { pallas.network.Io } fails { Error } {
+    if p.demux.stray().is_some() {
+        refuse_stray(mut p)?
+        return
+    }
     if p.ended { fail .EmptyBearer }
     let by = p.due[index]
     let is_late = by is .Some(t) && std.sys.Clock.now() >= t
@@ -332,6 +342,11 @@ priv fn Plexer.write_some(mut p: Plexer) -> bool needs { pallas.network.Io } fai
 }
 
 priv fn Plexer.read_some(mut p: Plexer) -> bool needs { pallas.network.Io } fails { Error } {
+    if p.demux.stray().is_some() {
+        // Perhaps the protocol has been subscribed to since. Until then nothing more is read.
+        if digest(mut p.demux, mut p.segment_by, p.segment_limit, [])? > 0 { return true }
+        if p.demux.stray().is_some() { return false }
+    }
     if p.ended { return false }
     p.inbox.clear()
     let got = std.sys.Net.recv_upto(p.fd, mut p.inbox, READ_CHUNK) catch {
@@ -344,13 +359,27 @@ priv fn Plexer.read_some(mut p: Plexer) -> bool needs { pallas.network.Io } fail
         p.ended = true
         return false
     }
-    let completed = p.demux.push(p.inbox)?
-    if !p.demux.is_mid_segment() {
-        p.segment_by = .None
-    } else if completed > 0 || p.segment_by.is_none() {
-        p.segment_by = .Some(std.u64.saturating_add(std.sys.Clock.now(), p.segment_limit))
-    }
+    let _ = digest(mut p.demux, mut p.segment_by, p.segment_limit, p.inbox)?
     true
+}
+
+/// Hands `bytes` to the queues, and starts or ends the time limit of the segment they end in.
+priv fn digest(mut demux: Demuxer, mut by: Option<u64>, limit: u64, bytes: [u8]) -> u64 needs { std.sys.Clock } fails { Error } {
+    let completed = demux.push(bytes)?
+    if !demux.is_mid_segment() || demux.stray().is_some() {
+        by = .None
+    } else if completed > 0 || by.is_none() {
+        by = .Some(std.u64.saturating_add(std.sys.Clock.now(), limit))
+    }
+    completed
+}
+
+/// Fails if the next segment is for a protocol still not subscribed to, now that somebody waits
+/// for what comes after it.
+priv fn refuse_stray(mut p: Plexer) needs { pallas.network.Io } fails { Error } {
+    if p.demux.stray().is_none() { return }
+    let _ = digest(mut p.demux, mut p.segment_by, p.segment_limit, [])?
+    if p.demux.stray() is .Some(protocol) { fail .UnknownProtocol(protocol) }
 }
 
 priv fn is_not_ready(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.is_interrupted() }
@@ -378,12 +407,15 @@ priv fn Plexer.beat(mut p: Plexer, now: u64) needs { pallas.network.Io } fails {
 
 priv fn Plexer.wait(mut p: Plexer, timeout_ns: Option<u64>) needs { pallas.network.Io } fails { Error } {
     let want_writes = p.is_sending()
-    if want_writes != p.watching_writes || p.ended {
-        let interest = if p.ended { std.sys.Interest.of(.Writable) }
+    // Nothing more is read while a segment waits for its protocol.
+    let writes_only = p.ended || p.demux.stray().is_some()
+    if want_writes != p.watching_writes || writes_only != p.ignoring_reads {
+        let interest = if writes_only { std.sys.Interest.of(.Writable) }
             else if want_writes { std.sys.Interest.of(.Readable).with(.Writable) }
             else { std.sys.Interest.of(.Readable) }
         std.sys.Poll.modify_fd(mut p.poll, p.fd.borrow(), BEARER_TOKEN, interest) catch { e => fail .BearerIo(e) }
         p.watching_writes = want_writes
+        p.ignoring_reads = writes_only
     }
     let n = std.sys.Poll.wait(mut p.poll, mut p.events, timeout_ns) catch {
         e => {

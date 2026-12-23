@@ -245,6 +245,37 @@ test "a hostile segment ends the connection from any wait" {
     }
 }
 
+test "a peer may speak on a protocol before we have set it up" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for is_known in [true, false] {
+            let (s, raw) = sim_raw()?
+            defer s.close()
+            defer std.sys.Net.close_quiet(move raw)
+            let s0 = s.subscribe_server(0, 1_000)
+            s.expect(s0, .Some(100), .None)?
+            // One read finds the end of the handshake and what the peer sent on the strength of it.
+            std.sys.Net.send(raw, segment(0, b"\x05"))?
+            std.sys.Net.send(raw, segment(2, b"\x07"))?
+            assert s.recv<u64>(s0)? == 5
+            s.send(s0, b"\x06")?
+            assert sent_by(raw)? == segment_at(RESPONDER, 0, b"\x06")
+            if is_known {
+                let s2 = s.subscribe_server(2, 1_000)
+                s.expect(s2, .Some(100), .Some(5))?
+                assert s.recv<u64>(s2)? == 7
+                // Reading goes on as before.
+                std.sys.Net.send(raw, segment(2, b"\x08"))?
+                s.expect(s2, .Some(100), .Some(5))?
+                assert s.ready(.Some(5))? == .Some(s2)
+                assert s.recv<u64>(s2)? == 8
+            } else {
+                assert (try s.ready(.Some(5))) is .Err(.UnknownProtocol(2))
+                assert (try s.recv<u64>(s0)) is .Err(.UnknownProtocol(2))
+            }
+        }
+    }
+}
+
 test "keep-alive runs beside a long wait" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let (c, raw) = sim_raw()?
