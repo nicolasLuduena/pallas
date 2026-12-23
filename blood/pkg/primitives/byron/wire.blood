@@ -80,9 +80,12 @@ priv fn text(mut d: pallas.codec.Decoder, data: [u8]) -> str fails { pallas.code
 /// `[* T]`, always indefinite (`decodeListWith`).
 priv fn list<T: pallas.codec.Cbor>(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<T> fails { pallas.codec.Error } {
     let start = d
-    if !(d.array(data)? is .None) { fail start.error("expected an indefinite array") }
+    let ahead = d
+    if !(ahead.array(data)? is .None) { fail start.error("expected an indefinite array") }
+    let a = pallas.codec.ArrayFields.open(mut d, data)?
     let out: Vec<T> = []
-    while !d.take_break(data)? { out.push(T.decode(mut d, data)?) }
+    while !a.at_end(d, data)? { out.push(a.next<T>(mut d, data)?) }
+    a.close(mut d, data)?
     out
 }
 

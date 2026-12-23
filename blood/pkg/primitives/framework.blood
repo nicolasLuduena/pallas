@@ -73,15 +73,19 @@ pub trait PlutusVersion {
     fn number() -> u64;
 }
 
+@derive(Copy)
 pub struct PlutusV1 {}
 impl PlutusVersion for PlutusV1 { fn number() -> u64 { 1 } }
 
+@derive(Copy)
 pub struct PlutusV2 {}
 impl PlutusVersion for PlutusV2 { fn number() -> u64 { 2 } }
 
+@derive(Copy)
 pub struct PlutusV3 {}
 impl PlutusVersion for PlutusV3 { fn number() -> u64 { 3 } }
 
+@derive(Copy)
 pub struct PlutusV4 {}
 impl PlutusVersion for PlutusV4 { fn number() -> u64 { 4 } }
 
@@ -119,8 +123,11 @@ pub struct ProtocolVersion {
     pub minor: u64
 }
 
-/// A network endpoint of a stake pool. Name lengths are not checked: the ledger's limit is 64 bytes
-/// before protocol version 9 and 128 from then on.
+/// A network endpoint of a stake pool.
+///
+/// Name lengths are not checked: the ledger's limit is 64 bytes before protocol version 9 and 128
+/// from then on. An address may be followed by extra bytes, which nodes ignored before Conway: see
+/// `Relay.addresses_are_exact`.
 @derive(Eq, Show)
 pub enum Relay {
     /// Port, IPv4 (4 bytes) and IPv6 (16 bytes).
@@ -186,10 +193,17 @@ priv fn ip_address(
 ) -> Option<pallas.codec.Bytes> fails { pallas.codec.Error } {
     let start = d
     let ip: Option<pallas.codec.Bytes> = a.next(mut d, data)?
-    if ip is .Some(bytes) && bytes.len() != size {
-        fail start.error("expected an address of $size bytes")
-    }
+    if ip is .Some(bytes) && bytes.len() < size { fail start.error("expected an address of $size bytes") }
     ip
+}
+
+/// Whether no address has bytes after its 4 or 16. Today's node refuses those in every era; the ones
+/// before April 2026 took them before Conway (HISTORY.md H-27).
+pub fn Relay.addresses_are_exact(x: Relay) -> bool {
+    let .SingleHostAddr(_, ipv4, ipv6) = x else { return true }
+    let four = if ipv4 is .Some(ip) { ip.len() == 4 } else { true }
+    let sixteen = if ipv6 is .Some(ip) { ip.len() == 16 } else { true }
+    four && sixteen
 }
 
 /// Who controls a stake address: `[0, key hash]` or `[1, script hash]`.

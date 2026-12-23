@@ -3,8 +3,11 @@
 //! `cargo run -- <cardano-ledger checkout> ../../pkg/primitives/vectors`
 use pallas_codec::minicbor::{self, Decode, Encode, Encoder};
 use pallas_crypto::hash::Hasher;
-use pallas_primitives::{Metadatum, PlutusData, RationalNumber, alonzo::NativeScript, byron};
-use std::{cmp::Ordering, fmt::Write as _, fs, path::Path};
+use pallas_primitives::{
+    Metadatum, PlutusData, RationalNumber, ToCanonicalJson, alonzo::NativeScript, byron, conway::DatumOption,
+};
+use pallas_traverse::{MultiEraBlock, MultiEraTx};
+use std::{cmp::Ordering, collections::BTreeSet, fmt::Write as _, fs, path::Path};
 
 /// xorshift64*, so a run is repeatable without a dependency.
 struct Rng(u64);
@@ -155,7 +158,9 @@ fn metadatum(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
 fn script(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
     let variant = if depth == 0 { [0, 4, 5][r.below(3) as usize] } else { r.below(6) };
     let indefinite = r.one_in(2);
-    out.push(if indefinite { 0x9f } else if variant == 3 { 0x83 } else { 0x82 });
+    // Pallas skips elements it does not know; the ledger refuses them.
+    let extra = r.one_in(20) as u8;
+    out.push(if indefinite { 0x9f } else if variant == 3 { 0x83 + extra } else { 0x82 + extra });
     head(r, out, 0, variant);
     match variant {
         0 => {
@@ -175,6 +180,9 @@ fn script(r: &mut Rng, out: &mut Vec<u8>, depth: u64) {
             let n = number(r);
             head(r, out, 0, n);
         }
+    }
+    if extra == 1 {
+        out.push(0xf6);
     }
     if indefinite {
         out.push(0xff);
@@ -312,6 +320,80 @@ fn byron_hashes(test_data: &Path) -> String {
     text
 }
 
+/// The datums and native scripts of alonzo9.block in the order of `alonzo9.datums` and
+/// `alonzo9.native`: `<kind> <hex>`.
+fn alonzo9(test_data: &Path) -> String {
+    let bytes = hex::decode(fs::read_to_string(test_data.join("alonzo9.block")).unwrap().trim()).unwrap();
+    let block = MultiEraBlock::decode(&bytes).unwrap();
+    let mut text = String::new();
+    for tx in block.txs() {
+        for datum in tx.plutus_data() {
+            writeln!(text, "datum {}", hex::encode(datum.raw_cbor())).unwrap();
+        }
+        for script in tx.native_scripts() {
+            writeln!(text, "native {}", hex::encode(script.raw_cbor())).unwrap();
+        }
+    }
+    text
+}
+
+/// Every datum, native script and metadata value in the Shelley to Conway blocks of `test_data`:
+/// `<kind> <hex>`, sorted and without repeats. Metadata and redeemer data have no raw bytes in
+/// Pallas, so those stand as Pallas encodes them.
+fn chain_items(test_data: &Path) -> String {
+    let mut lines = BTreeSet::new();
+    let mut add = |kind: &str, bytes: &[u8]| {
+        lines.insert(format!("{kind} {}\n", hex::encode(bytes)));
+    };
+    let mut names: Vec<_> = fs::read_dir(test_data).unwrap().map(|x| x.unwrap().path()).collect();
+    names.sort();
+    for path in names {
+        if path.extension().is_none_or(|x| x != "block") {
+            continue;
+        }
+        let bytes = hex::decode(fs::read_to_string(&path).unwrap().trim()).unwrap();
+        let Ok(block) = MultiEraBlock::decode(&bytes) else {
+            eprintln!("skipped {}", path.display());
+            continue;
+        };
+        for tx in block.txs() {
+            let tx: MultiEraTx = tx;
+            for datum in tx.plutus_data() {
+                add("datum", datum.raw_cbor());
+            }
+            for redeemer in tx.redeemers() {
+                add("redeemer", &minicbor::to_vec(redeemer.data()).unwrap());
+            }
+            for output in tx.outputs() {
+                if let Some(DatumOption::Data(data)) = output.datum() {
+                    add("datum", data.0.raw_cbor());
+                }
+            }
+            for script in tx.native_scripts() {
+                add("native", script.raw_cbor());
+            }
+            for script in tx.aux_native_scripts() {
+                add("native", &minicbor::to_vec(script).unwrap());
+            }
+            if let Some(metadata) = tx.metadata().as_alonzo() {
+                for value in metadata.values() {
+                    add("metadatum", &minicbor::to_vec(value).unwrap());
+                }
+            }
+        }
+    }
+    lines.into_iter().collect()
+}
+
+/// `<value, as Pallas encodes it> <json>`.
+fn json_file<T: for<'b> Decode<'b, ()> + Encode<()> + ToCanonicalJson>(inputs: &[Vec<u8>]) -> String {
+    let line = |x: &Vec<u8>| {
+        let value: T = minicbor::decode(x).unwrap();
+        format!("{} {}\n", hex::encode(minicbor::to_vec(&value).unwrap()), value.to_json_string())
+    };
+    inputs.iter().map(line).collect()
+}
+
 /// The ledger's Byron golden files as `<name> <hex>`; they are hex dumps with an offset per line.
 fn byron_golden(ledger: &Path) -> String {
     let root = ledger.join("eras/byron/ledger/impl/golden/cbor");
@@ -420,8 +502,12 @@ fn main() {
     let (text, metadatum_inputs) = codec_file::<Metadatum>(0xB100E, 400, |r, out| metadatum(r, out, 3));
     save("metadatum.txt", &text);
     save("metadatum_order.txt", &order_file::<Metadatum>(&metadatum_inputs[..90]));
-    let (text, _) = codec_file::<NativeScript>(0xB100F, 400, |r, out| script(r, out, 3));
+    save("plutus_data_json.txt", &json_file::<PlutusData>(&plutus_inputs[..200]));
+    let (text, script_inputs) = codec_file::<NativeScript>(0xB100F, 400, |r, out| script(r, out, 3));
     save("native_script.txt", &text);
+    save("native_script_json.txt", &json_file::<NativeScript>(&script_inputs[..100]));
+    save("alonzo9_items.txt", &alonzo9(Path::new("../../../test_data")));
+    save("chain_items.txt", &chain_items(Path::new("../../../test_data")));
     let (text, _) = codec_file::<RationalNumber>(0xB1010, 600, rational);
     save("rational.txt", &text);
     save("byron_hashes.txt", &byron_hashes(Path::new("../../../test_data")));

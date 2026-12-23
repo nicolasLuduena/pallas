@@ -182,7 +182,11 @@ test "parameter updates hold naturals of any size, and portions up to one" {
     // The MPC threshold, seventh.
     check<BVerMod>("8e808080808080811b00038d7ea4c68000${none[0..14]}", "decoded")
     check<BVerMod>("8e808080808080811b00038d7ea4c68001${none[0..14]}", "portion above 1e15")
-    check<SoftForkRule>("8300001b00038d7ea4c68001", "portion above 1e15")
+    let (one, above) = ("1b00038d7ea4c68000", "1b00038d7ea4c68001")
+    check<SoftForkRule>("83${one}${one}$one", "decoded")
+    check<SoftForkRule>("83${above}0000", "portion above 1e15")
+    check<SoftForkRule>("8300${above}00", "portion above 1e15")
+    check<SoftForkRule>("830000$above", "portion above 1e15")
     assert PORTION_DENOMINATOR == 0x3_8d7e_a4c6_8000
 }
 
@@ -196,6 +200,15 @@ test "an update proposal has no attributes and sorted systems" {
     check<UpProp>("${head}a26161${installer}6161${installer}a0${key}$key", "system tags out of order")
     check<UpProp>("${head}a0a10040${key}$key", "expected empty attributes")
     check<UpData>("8441005821${"cd".repeat(33)}4040", "expected a hash of 32 bytes")
+}
+
+test "a vote keeps its direction" {
+    let key = "5840${"ab".repeat(64)}"
+    for (hex, vote) in [("f5", true), ("f4", false)] {
+        let input = from_hex("84${key}5820${"cd".repeat(32)}${hex}$key")
+        assert pallas.codec.decode_full<UpVote>(input)?.vote == vote
+        assert is_exact<UpVote>(input)
+    }
 }
 
 test "votes and certificates are indefinite arrays" {

@@ -30,7 +30,7 @@ priv fn difficulty(mut d: pallas.codec.Decoder, data: [u8]) -> u64 fails { palla
 }
 
 /// `[transaction count, Merkle root of the transactions, hash of the witnesses]`
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct TxProof {
     pub number: u32
     pub root: pallas.crypto.Hash32
@@ -76,7 +76,7 @@ impl pallas.codec.Cbor for BlockProof {
         let ssc_proof: SscProof = next(mut d, data)?
         let dlg_proof = hash32(mut d, data)?
         let upd_proof = hash32(mut d, data)?
-        BlockProof { tx_proof, ssc_proof: move ssc_proof, dlg_proof, upd_proof }
+        BlockProof { tx_proof: move tx_proof, ssc_proof: move ssc_proof, dlg_proof, upd_proof }
     }
 }
 

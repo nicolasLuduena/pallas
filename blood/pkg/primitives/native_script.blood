@@ -1,0 +1,190 @@
+namespace pallas.primitives
+
+/// A native script, for every era from Shelley on: later eras only added variants, so one type reads
+/// them all and a validator refuses what its era lacks. `InvalidBefore` and `InvalidHereafter` came
+/// with Allegra (`uses_time_locks`), `ScriptRequireGuard` with Dijkstra (`uses_guards`).
+///
+/// A script's hash is over its original bytes: keep it in a `KeepRaw`.
+///
+/// Decoding, encoding and comparing do not recurse. Copy a deep script with
+/// `NativeScript.deep_clone`.
+pub enum NativeScript {
+    ScriptPubkey(pallas.crypto.Hash28)
+    ScriptAll(Vec<NativeScript>)
+    ScriptAny(Vec<NativeScript>)
+    /// The threshold is signed in every era: scripts with a negative one are on chain.
+    ScriptNOfK(i64, Vec<NativeScript>)
+    /// Valid from this slot on.
+    InvalidBefore(u64)
+    /// Valid before this slot.
+    InvalidHereafter(u64)
+    ScriptRequireGuard(StakeCredential)
+}
+
+impl pallas.codec.IndexedNode for NativeScript {
+    fn child_count(x: Self) -> u64 {
+        match x {
+            .ScriptAll(xs) => xs.len()
+            .ScriptAny(xs) => xs.len()
+            .ScriptNOfK(_, xs) => xs.len()
+            _ => 0
+        }
+    }
+    fn child_at(x: Self, index: u64) -> view Self {
+        match x {
+            .ScriptAll(xs) => xs[index]
+            .ScriptAny(xs) => xs[index]
+            .ScriptNOfK(_, xs) => xs[index]
+            _ => x
+        }
+    }
+}
+
+/// `x` over other children; a leaf ignores them.
+priv fn NativeScript.with_children(x: NativeScript, move children: Vec<NativeScript>) -> NativeScript {
+    match x {
+        .ScriptPubkey(hash) => .ScriptPubkey(hash)
+        .ScriptAll(_) => .ScriptAll(move children)
+        .ScriptAny(_) => .ScriptAny(move children)
+        .ScriptNOfK(n, _) => .ScriptNOfK(n, move children)
+        .InvalidBefore(slot) => .InvalidBefore(slot)
+        .InvalidHereafter(slot) => .InvalidHereafter(slot)
+        .ScriptRequireGuard(credential) => .ScriptRequireGuard(credential)
+    }
+}
+
+/// A copy, made without recursion.
+pub fn NativeScript.deep_clone(x: NativeScript) -> NativeScript {
+    pallas.codec.fold_tree(x) { node, move children => NativeScript.with_children(node, move children) }
+}
+
+/// A script whose children are still being read.
+priv struct PartialScript {
+    /// Without its children.
+    shell: NativeScript
+    children: Vec<NativeScript>
+    /// The array the script itself is written as.
+    fields: pallas.codec.ArrayFields
+}
+
+impl pallas.codec.TreeDecode<PartialScript> for NativeScript {
+    fn begin(
+        mut d: pallas.codec.Decoder,
+        data: [u8],
+    ) -> (PartialScript, pallas.codec.Arity) fails { pallas.codec.Error } {
+        let start = d
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let variant: u64 = a.next(mut d, data)?
+        let shell: NativeScript = match variant {
+            0 => .ScriptPubkey(a.next<pallas.crypto.Hash28>(mut d, data)?)
+            1 => .ScriptAll([])
+            2 => .ScriptAny([])
+            3 => .ScriptNOfK(a.next<i64>(mut d, data)?, [])
+            4 => .InvalidBefore(a.next<u64>(mut d, data)?)
+            5 => .InvalidHereafter(a.next<u64>(mut d, data)?)
+            6 => .ScriptRequireGuard(a.next<StakeCredential>(mut d, data)?)
+            _ => fail start.error("unknown variant $variant for a native script")
+        }
+        let arity: pallas.codec.Arity = .Leaf
+        if variant >= 1 && variant <= 3 {
+            a.step(d, data)?
+            arity = pallas.codec.Arity.of(d.array(data)?)
+        }
+        (PartialScript { shell: move shell, children: [], fields: a }, arity)
+    }
+    fn child(mut builder: PartialScript, move child: Self) fails { pallas.codec.Error } {
+        builder.children.push(move child)
+    }
+    fn end(
+        move builder: PartialScript,
+        mut d: pallas.codec.Decoder,
+        data: [u8],
+    ) -> Self fails { pallas.codec.Error } {
+        builder.fields.close(mut d, data)?
+        match move builder {
+            PartialScript { shell, children, .. } => NativeScript.with_children(shell, move children)
+        }
+    }
+}
+
+impl pallas.codec.Cbor for NativeScript {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        pallas.codec.walk_tree(x) { visit, node => if visit is .Enter { put_script_head(mut e, node) } }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.codec.decode_tree_with_max_depth<NativeScript, PartialScript>(
+            mut d,
+            data,
+            pallas.codec.MAX_DECODE_DEPTH,
+        )?
+    }
+}
+
+/// Writes a script up to and including the header of its child list.
+priv fn put_script_head(mut e: cbor.Encoder, x: NativeScript) {
+    e.array(if x is .ScriptNOfK(_, _) { 3 } else { 2 })
+    match x {
+        .ScriptPubkey(hash) => {
+            e.u64(0)
+            pallas.codec.Cbor.encode(hash, mut e)
+        }
+        .ScriptAll(xs) => {
+            e.u64(1)
+            e.array(xs.len())
+        }
+        .ScriptAny(xs) => {
+            e.u64(2)
+            e.array(xs.len())
+        }
+        .ScriptNOfK(n, xs) => {
+            e.u64(3)
+            e.i64(n)
+            e.array(xs.len())
+        }
+        .InvalidBefore(slot) => {
+            e.u64(4)
+            e.u64(slot)
+        }
+        .InvalidHereafter(slot) => {
+            e.u64(5)
+            e.u64(slot)
+        }
+        .ScriptRequireGuard(credential) => {
+            e.u64(6)
+            pallas.codec.Cbor.encode(credential, mut e)
+        }
+    }
+}
+
+impl Eq for NativeScript {
+    fn eq(a: Self, b: Self) -> bool {
+        pallas.codec.eq_tree(a, b) { x, y =>
+            match x {
+                .ScriptPubkey(m) => if y is .ScriptPubkey(n) { m == n } else { false }
+                .ScriptAll(_) => y is .ScriptAll(_)
+                .ScriptAny(_) => y is .ScriptAny(_)
+                .ScriptNOfK(m, _) => if y is .ScriptNOfK(n, _) { m == n } else { false }
+                .InvalidBefore(m) => if y is .InvalidBefore(n) { m == n } else { false }
+                .InvalidHereafter(m) => if y is .InvalidHereafter(n) { m == n } else { false }
+                .ScriptRequireGuard(m) => if y is .ScriptRequireGuard(n) { m == n } else { false }
+            }
+        }
+    }
+}
+
+/// Whether `pick` holds for `x` or any part of it.
+priv fn any_node(x: NativeScript, pick: NativeScript -> bool) -> bool {
+    let found = false
+    pallas.codec.walk_tree(x) { visit, node => if visit is .Enter { found = found || pick(node) } }
+    found
+}
+
+/// Whether the script or a part of it depends on the slot. Shelley has no such scripts.
+pub fn NativeScript.uses_time_locks(x: NativeScript) -> bool {
+    any_node(x) { node => node is .InvalidBefore(_) | .InvalidHereafter(_) }
+}
+
+/// Whether the script or a part of it requires a guard. Only Dijkstra has such scripts.
+pub fn NativeScript.uses_guards(x: NativeScript) -> bool {
+    any_node(x) { node => node is .ScriptRequireGuard(_) }
+}

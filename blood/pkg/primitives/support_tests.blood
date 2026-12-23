@@ -88,3 +88,35 @@ priv fn full_message<T: pallas.codec.Cbor>(input: [u8]) -> str {
     let result = try pallas.codec.decode_full<T>(input)
     match result { .Ok(_) => "decoded", .Err(e) => e.msg.clone() }
 }
+
+/// `prefix` `depth` times, `leaf`, then `suffix` `depth` times, all given in hex.
+priv fn nested_hex(prefix: str, leaf: str, suffix: str, depth: u64) -> Vec<u8> {
+    from_hex("${prefix.repeat(depth)}$leaf${suffix.repeat(depth)}")
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.append_copy(part) }
+    out
+}
+
+/// Port of `check_cap` and `lifecycle`: a value nested one level under the cap decodes and encodes
+/// back to itself, and at the cap or ten times deeper it is refused for its depth.
+priv fn check_deep<T: pallas.codec.Cbor>(prefix: str, leaf: str, suffix: str) {
+    let cap = pallas.codec.MAX_DECODE_DEPTH
+    let deep = nested_hex(prefix, leaf, suffix, cap - 1)
+    assert is_whole<T>(deep)
+    for depth in [cap, 10 * cap] {
+        let why = message<T>(nested_hex(prefix, leaf, suffix, depth))
+        assert why == "CBOR nesting exceeds the decode depth limit"
+    }
+}
+
+/// Whether `input` is one `T` that encodes back to it.
+priv fn is_whole<T: pallas.codec.Cbor>(input: [u8]) -> bool {
+    let result = try pallas.codec.decode_full<T>(input)
+    match result {
+        .Ok(x) => std.slice.eq(pallas.codec.to_vec(x), input)
+        .Err(_) => false
+    }
+}

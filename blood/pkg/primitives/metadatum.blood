@@ -1,0 +1,243 @@
+namespace pallas.primitives
+
+/// A transaction metadata value.
+///
+/// Lists and maps keep their length form; integers and strings lose an unusual head or chunking, so
+/// hash the raw bytes of the auxiliary data and never a fresh encoding.
+///
+/// Decoding, encoding and comparing do not recurse. Copy a deep value with `Metadatum.deep_clone`.
+pub enum Metadatum {
+    Int(pallas.codec.Int)
+    Bytes(pallas.codec.Bytes)
+    Text(str)
+    Array(pallas.codec.MaybeIndefArray<Metadatum>)
+    Map(pallas.codec.KeyValuePairs<Metadatum, Metadatum>)
+}
+
+impl pallas.codec.IndexedNode for Metadatum {
+    fn child_count(x: Self) -> u64 {
+        match x {
+            .Array(items) => items.len()
+            .Map(pairs) => pairs.len() * 2
+            .Int(_) | .Bytes(_) | .Text(_) => 0
+        }
+    }
+    fn child_at(x: Self, index: u64) -> view Self {
+        let i = index / 2
+        match x {
+            .Array(.Def(xs)) => xs[index]
+            .Array(.Indef(xs)) => xs[index]
+            .Map(.Def(xs)) => if index % 2 == 0 { xs[i].0 } else { xs[i].1 }
+            .Map(.Indef(xs)) => if index % 2 == 0 { xs[i].0 } else { xs[i].1 }
+            .Int(_) | .Bytes(_) | .Text(_) => x
+        }
+    }
+}
+
+/// The node `x` alone, without its children.
+priv fn metadatum_shell(x: Metadatum) -> Metadatum {
+    match x {
+        .Int(n) => .Int(n)
+        .Bytes(b) => .Bytes(b.clone())
+        .Text(s) => .Text(s.clone())
+        .Array(items) => .Array(array_like(items is .Indef(_), []))
+        .Map(pairs) => .Map(map_like(pairs is .Indef(_), []))
+    }
+}
+
+/// `shell` with its children; a leaf ignores them.
+priv fn metadatum_over(move shell: Metadatum, move children: Vec<Metadatum>) -> Metadatum {
+    match move shell {
+        .Array(items) => .Array(array_like(items is .Indef(_), move children))
+        .Map(pairs) => .Map(map_like(pairs is .Indef(_), move children))
+        leaf => leaf
+    }
+}
+
+/// A copy, made without recursion.
+pub fn Metadatum.deep_clone(x: Metadatum) -> Metadatum {
+    pallas.codec.fold_tree(x) { node, move children =>
+        metadatum_over(metadatum_shell(node), move children)
+    }
+}
+
+/// A node whose children are still being read.
+priv struct PartialMetadatum {
+    shell: Metadatum
+    /// A map's keys and values alternate.
+    children: Vec<Metadatum>
+}
+
+impl pallas.codec.TreeDecode<PartialMetadatum> for Metadatum {
+    fn begin(
+        mut d: pallas.codec.Decoder,
+        data: [u8],
+    ) -> (PartialMetadatum, pallas.codec.Arity) fails { pallas.codec.Error } {
+        let start = d
+        let arity: pallas.codec.Arity = .Leaf
+        let shell: Metadatum = match d.peek(data)? {
+            .Unsigned | .Negative => .Int(d.int(data)?)
+            .Bytes => .Bytes(pallas.codec.Bytes.decode(mut d, data)?)
+            .Text => .Text(d.text(data)?)
+            .Array => {
+                let len = d.array(data)?
+                arity = pallas.codec.Arity.of(len)
+                .Array(array_like(len is .None, []))
+            }
+            .Map => {
+                let len = d.map(data)?
+                arity = map_arity(len)
+                .Map(map_like(len is .None, []))
+            }
+            _ => fail start.error("unexpected CBOR type for metadata")
+        }
+        (PartialMetadatum { shell: move shell, children: [] }, arity)
+    }
+    fn child(mut builder: PartialMetadatum, move child: Self) fails { pallas.codec.Error } {
+        builder.children.push(move child)
+    }
+    fn end(
+        move builder: PartialMetadatum,
+        mut d: pallas.codec.Decoder,
+        _data: [u8],
+    ) -> Self fails { pallas.codec.Error } {
+        if builder.shell is .Map(_) && builder.children.len() % 2 == 1 {
+            fail d.error("map ended after a key")
+        }
+        match move builder {
+            PartialMetadatum { shell, children } => metadatum_over(move shell, move children)
+        }
+    }
+}
+
+impl pallas.codec.Cbor for Metadatum {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        pallas.codec.walk_tree(x) { visit, node =>
+            match visit {
+                .Enter => match node {
+                    .Int(n) => pallas.codec.Cbor.encode(n, mut e)
+                    .Bytes(b) => pallas.codec.Cbor.encode(b, mut e)
+                    .Text(s) => e.text(s)
+                    .Array(items) => if items is .Indef(_) { e.begin_array() } else { e.array(items.len()) }
+                    .Map(pairs) => if pairs is .Indef(_) { e.begin_map() } else { e.map(pairs.len()) }
+                }
+                .Between => {}
+                .Exit => if node is .Array(.Indef(_)) | .Map(.Indef(_)) { e.end_indef() }
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.codec.decode_tree_with_max_depth<Metadatum, PartialMetadatum>(
+            mut d,
+            data,
+            pallas.codec.MAX_DECODE_DEPTH,
+        )?
+    }
+}
+
+/// Order of the Haskell type: maps, lists, integers, bytes, text; then by value. The length form of a
+/// list or map does not count.
+impl Ord for Metadatum {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        pallas.codec.cmp_tree(a, b) { x, y =>
+            match x {
+                .Int(m) => if y is .Int(n) { return m.cmp(n) }
+                .Bytes(m) => if y is .Bytes(n) { return m.cmp(n) }
+                .Text(m) => if y is .Text(n) { return m.cmp(n) }
+                .Array(_) | .Map(_) => {}
+            }
+            metadatum_rank(x).cmp(metadatum_rank(y))
+        }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn metadatum_rank(x: Metadatum) -> u64 {
+    match x {
+        .Map(_) => 0
+        .Array(_) => 1
+        .Int(_) => 2
+        .Bytes(_) => 3
+        .Text(_) => 4
+    }
+}
+
+impl Eq for Metadatum {
+    fn eq(a: Self, b: Self) -> bool { Ord.cmp(a, b) is .Equal }
+}
+
+/// CBOR diagnostic notation, without escapes: `{1: [h'0102', "a"]}`.
+impl std.Show for Metadatum {
+    fn show(x: Self, mut s: str) {
+        // Children written so far of each open map, innermost last: keys and values alternate.
+        let written: Vec<u64> = []
+        pallas.codec.walk_tree(x) { visit, node =>
+            match visit {
+                .Enter => match node {
+                    .Int(n) => std.Show.show(n, mut s)
+                    .Bytes(b) => s.push("h'${b.to_hex()}'")
+                    .Text(t) => s.push("\"$t\"")
+                    .Array(_) => s.push("[")
+                    .Map(_) => {
+                        s.push("{")
+                        written.push(0)
+                    }
+                }
+                .Between => if node is .Map(_) {
+                    let top = written.len() - 1
+                    written[top] += 1
+                    s.push(if written[top] % 2 == 0 { ", " } else { ": " })
+                } else {
+                    s.push(", ")
+                }
+                .Exit => match node {
+                    .Array(_) => s.push("]")
+                    .Map(_) => {
+                        s.push("}")
+                        written.truncate(written.len() - 1)
+                    }
+                    .Int(_) | .Bytes(_) | .Text(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// The byte string, or the value unchanged.
+pub fn Metadatum.into_bytes(move x: Metadatum) -> Result<pallas.codec.Bytes, Metadatum> {
+    match move x { .Bytes(b) => .Ok(move b), other => .Err(move other) }
+}
+
+/// The text, or the value unchanged.
+pub fn Metadatum.into_text(move x: Metadatum) -> Result<str, Metadatum> {
+    match move x { .Text(s) => .Ok(move s), other => .Err(move other) }
+}
+
+/// The items of a list, or the value unchanged.
+pub fn Metadatum.into_array(move x: Metadatum) -> Result<pallas.codec.MaybeIndefArray<Metadatum>, Metadatum> {
+    match move x { .Array(items) => .Ok(move items), other => .Err(move other) }
+}
+
+/// The entries of a map, or the value unchanged.
+pub fn Metadatum.into_map(
+    move x: Metadatum,
+) -> Result<pallas.codec.KeyValuePairs<Metadatum, Metadatum>, Metadatum> {
+    match move x { .Map(pairs) => .Ok(move pairs), other => .Err(move other) }
+}
+
+/// Whether every byte string and text holds at most 64 bytes. The ledger demands it from Allegra on;
+/// Shelley took any length (`pallas.quirks.metadatum_size_is_limited`, HISTORY.md H-26). The length
+/// is that of the whole string, however it was chunked.
+pub fn Metadatum.sizes_are_limited(x: Metadatum) -> bool {
+    let limited = true
+    pallas.codec.walk_tree(x) { visit, node =>
+        if visit is .Enter {
+            match node {
+                .Bytes(b) => { limited = limited && b.len() <= 64 }
+                .Text(s) => { limited = limited && s.len() <= 64 }
+                .Int(_) | .Array(_) | .Map(_) => {}
+            }
+        }
+    }
+    limited
+}

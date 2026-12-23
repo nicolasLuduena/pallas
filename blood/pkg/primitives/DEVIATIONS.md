@@ -16,9 +16,18 @@ No ledger rule listed here depends on the protocol version, so they hold for old
 | `RationalNumber` with denominator 0 | kept when both fit `u64` | refused, same function | refused | same |
 | `ExUnits` | any `u64` | at most the largest `i64`, `core/Plutus/ExUnits.hs:217` | as the ledger | "execution units fit an i64" |
 | `TransactionInput.index` | any `u64` | 16 bits, `core/BaseTypes.hs:925` `TxIx` | 16 bits; the field stays `u64` | "a transaction input holds a 16-bit index" |
-| `Relay` port | 32 bits | 16 bits, `core/BaseTypes.hs:700` `Port` | `u16` | "a relay refuses ports, addresses and variants the ledger refuses" |
-| `Relay` addresses | any length | 4 and 16 bytes, `binary/Decoding/DecCBOR.hs:245` | as the ledger | same |
+| `Relay` port | 32 bits | 16 bits, `core/BaseTypes.hs:700` `Port` | `u16` | "a relay refuses ports, addresses and variants no node took" |
+| `Relay` addresses | any length | shorter than 4 and 16 bytes refused, `binary/Decoding/DecCBOR.hs:245`; longer ones, see "Historical behaviour" | shorter refused | same |
 | `Nonce` | `[0, hash]` and `[1]` are read | refused, `core/BaseTypes.hs:580` | refused | "a nonce is neutral or a hash" |
+
+## Plutus data, metadata and native scripts
+
+| Item | Pallas | Ledger | Here | Test |
+|---|---|---|---|---|
+| Order and equality of integers under tag 3 | compares the `n` of `-1 - n` with the absolute value of an integer in another form, so `3(h'00')` equals 0 | by value: `Data` holds an `Integer`, plutus `PlutusCore/Data.hs` | by value | "ordering", "big integers order by value whatever their form" |
+| Order of `Metadatum` | integers, bytes, text, lists, maps; negative integers above the others; a map's length form counts | maps, lists, integers, bytes, text, each by value: `deriving Ord` in `core/Metadata.hs:60` | as the ledger | "metadata orders as the ledger's type does", "the metadata order of Rust Pallas differs only in ranks, map forms and negative integers" |
+| Native script arrays | extra elements skipped | refused, `eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:246`, `binary/Decoding/Coders.hs` | refused | "native scripts read either form of their arrays and refuse extra elements" |
+| Lists in `Metadatum` | always written definite | not re-encoded: the bytes are kept | keep their length form | "metadata agrees with Rust Pallas, which writes every list definite" |
 
 ## Byron
 
@@ -56,6 +65,26 @@ Read but refused by the node, because the CDDL and Pallas have them: the `Other`
 Not checked here: what is inside an address (`pallas_addresses` reads it), and that the fee
 coefficients round to a valid amount (`Common/TxSizeLinear.hs`).
 
+## Historical behaviour
+
+Decoders take what some version of the node took. What a validator has to ask, and the source:
+
+- **Metadata strings** (HISTORY.md H-26): at most 64 bytes from Allegra on, any length in Shelley,
+  `core/Metadata.hs:155`. Ask `Metadatum.sizes_are_limited` when
+  `pallas.quirks.metadatum_size_is_limited`.
+- **Plutus data** (H-29): byte strings and chunks above 64 bytes, and a big integer's tag in more than
+  one byte, are refused in every era with Plutus: plutus `PlutusCore/Data.hs` `decodeBoundedBytes`, and
+  `TypeInteger` in cborg's `Codec/CBOR/Read.hs`. Pallas takes both, and so does the decoder here, for
+  values that never were on chain. Ask `plutus_data_is_bounded` with the raw bytes; it holds for the 192
+  datums and redeemers in `../test_data`.
+- **Native scripts**: time locks came with Allegra (`uses_time_locks`), guards with Dijkstra
+  (`uses_guards`, `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs:298`). Rust has one type
+  for Alonzo to Conway and another for Dijkstra; here one type reads all eras.
+- **Relay addresses** (H-27): bytes after an IPv4 or IPv6 address were ignored before Conway until the
+  node of April 2026 refused them in every era. Ask `Relay.addresses_are_exact`.
+- **URLs and DNS names** (H-27): 64 bytes before Conway, 128 from it. Not checked.
+- **Byron**: today's node replays all of it with one set of decoders, so there is nothing to gate.
+
 ## Lenient like Pallas
 
 - URLs, DNS names and byte strings are read in either length form. The ledger refused the indefinite
@@ -69,6 +98,11 @@ coefficients round to a valid amount (`Common/TxSizeLinear.hs`).
 - `PlutusScript<const VERSION>` is `PlutusScript<V>`, with the version as a type: `PlutusV1` to `PlutusV4`.
 - `ProtocolVersion` is a struct with its own codec, not a pair with a `decode_with` module.
 - `Nonce` is an enum. Rust has a variant tag beside an optional hash, which can disagree.
+- Copy deep values with `deep_clone`: `.clone()` cannot be replaced, and recurses.
+- `ToCanonicalJson` has only `to_json_string`; parse the text for a `std.json.Value`. `PlutusData` and
+  `NativeScript` show as that JSON, `Metadatum` in CBOR diagnostic notation. The JSON of a Dijkstra
+  guard is ours: Pallas has none.
+- `Constr::constr_index` panics in Rust on a tag that means nothing; `constructor_value` gives `.None`.
 - `VrfCert` names its fields `output` and `proof`.
 - Serde impls are not ported.
 - Byron: tuples are structs with named fields (`SlotId`, `BVer`, `TxProof`, `SscComm`, ...), lists are
