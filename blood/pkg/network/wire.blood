@@ -30,14 +30,11 @@ pub fn indefinite_array(mut d: pallas.codec.Decoder, data: [u8]) fails { pallas.
 
 /// True at the break that ends an indefinite array, which it steps over.
 pub fn at_break(mut d: pallas.codec.Decoder, data: [u8]) -> bool fails { pallas.codec.Error } {
-    if !(d.peek(data)? is cbor.Kind.Break) { return false }
-    d.skip(data)?
-    true
+    d.take_break(data)?
 }
 
-/// Steps over one item. A break is not one, though `Decoder.skip` takes it, as minicbor does.
+/// Steps over one item. A break is not one.
 pub fn skip_item(mut d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
-    if d.peek(data)? is cbor.Kind.Break { fail d.error("unexpected break") }
     d.skip(data)?
 }
 
