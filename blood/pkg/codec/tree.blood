@@ -175,7 +175,7 @@ pub fn walk_tree<S: IndexedNode>(root: S, visit: (Visit, S) -> () fails E) fails
 /// Structural equality. `same_node` compares two nodes' own data, without their children.
 pub fn eq_tree<S: IndexedNode>(left: S, right: S, same_node: (S, S) -> bool) -> bool {
     let order = cmp_tree(left, right) { a, b =>
-        if S.child_count(a) == S.child_count(b) && same_node(a, b) { Ordering.Equal } else { Ordering.Less }
+        if same_node(a, b) { Ordering.Equal } else { Ordering.Less }
     }
     order is .Equal
 }

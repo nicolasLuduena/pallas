@@ -129,3 +129,23 @@ test "every block of the test data is one item" {
         assert seen > 60
     }
 }
+
+test "a break is refused wherever an item is expected" {
+    // At the top, in arrays, as a map key or value, under tags, and after a whole item.
+    check_refused<AnyCbor>([
+        "ff", "81ff", "8200ff", "82ff00", "9fc1ffff", "a101ff", "a1ff01", "bf01ff", "bf01ffff", "bf0102ffff",
+        "c1ff", "9fc1ff", "c1c2ff", "81c1ff", "a101c1ff", "bf01c1ff", "bfc1ff01ff", "d818ff", "5fc1ffff",
+    ])
+    check_refused<KeepRaw<AnyCbor>>(["ff", "81ff", "a101ff", "c1ff", "bf01ff"])
+    check_refused<Vec<KeepRaw<AnyCbor>>>(["81ff", "8200ff", "9fc1ffff"])
+    check_refused<CborWrap<AnyCbor>>(["d818ff", "d81841ff", "d8184281ff", "d81842c1ff", "d81843a101ff", "d81843bf01ff", "d8184200ff", "d8185f41ffff"])
+    check_refused<TagWrap<AnyCbor, Tag24>>(["d818ff", "d818c1ff", "d81881ff", "d818bf01ff"])
+    check_refused<KeyValuePairs<AnyCbor, AnyCbor>>(["a101ff", "a1ff01", "bf01ff", "bf01ffff", "a101c1ff", "a1c1ff01"])
+    check_refused<MaybeIndefArray<AnyCbor>>(["81ff", "9fc1ff", "9fc1ffff", "82ffff"])
+    check_refused<Set<AnyCbor>>(["81ff", "d9010281ff", "d90102ff", "9fc1ffff"])
+    check_refused<Option<AnyCbor>>(["ff", "c1ff"])
+    check_refused<Nullable<AnyCbor>>(["ff", "c1ff"])
+    check_refused<ZeroOrOneArray<AnyCbor>>(["81ff", "81c1ff"])
+    check_refused<(AnyCbor, AnyCbor)>(["8200ff", "82ff00", "9f00ff", "9f00ffff", "9f00c1ffff"])
+    check_refused<EmptyMap>(["ff", "a101ff", "bf01ff", "c1ff"])
+}
