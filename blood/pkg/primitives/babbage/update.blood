@@ -1,0 +1,66 @@
+namespace pallas.primitives.babbage
+
+/// `{? 0: V1 cost model, ? 1: V2 cost model}`.
+///
+/// Before Conway a V1 model holds exactly 166 numbers and a V2 model 175; that is not checked here
+/// (`pallas.quirks.legacy_cost_model_length`).
+@derive(Eq, Show)
+pub struct CostModels {
+    pub plutus_v1: Option<Vec<i64>>
+    pub plutus_v2: Option<Vec<i64>>
+}
+
+impl pallas.codec.Cbor for CostModels {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.map(pallas.codec.present(x.plutus_v1) + pallas.codec.present(x.plutus_v2))
+        pallas.codec.encode_optional(mut e, 0, x.plutus_v1)
+        pallas.codec.encode_optional(mut e, 1, x.plutus_v2)
+    }
+    /// The ledger reads a map here, not a record, so the last model of a repeated language counts
+    /// (`Plutus/CostModels.hs`, `decodeCostModelsFailing`). Other languages are refused.
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let models: pallas.codec.KeyValuePairs<pallas.primitives.alonzo.Language, Vec<i64>> = pallas.codec.Cbor.decode(mut d, data)?
+        let out = CostModels { plutus_v1: .None, plutus_v2: .None }
+        for model in models.pairs() {
+            match model.0 {
+                .PlutusV1 => { out.plutus_v1 = .Some(model.1.clone()) }
+                .PlutusV2 => { out.plutus_v2 = .Some(model.1.clone()) }
+            }
+        }
+        out
+    }
+}
+
+/// Proposed changes to the protocol parameters.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct ProtocolParamUpdate {
+    @pallas.codec.Cbor(key: 0) pub minfee_a: Option<u64>
+    @pallas.codec.Cbor(key: 1) pub minfee_b: Option<u64>
+    @pallas.codec.Cbor(key: 2) pub max_block_body_size: Option<u32>
+    @pallas.codec.Cbor(key: 3) pub max_transaction_size: Option<u32>
+    @pallas.codec.Cbor(key: 4) pub max_block_header_size: Option<u32>
+    @pallas.codec.Cbor(key: 5) pub key_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 6) pub pool_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 7) pub maximum_epoch: Option<u64>
+    @pallas.codec.Cbor(key: 8) pub desired_number_of_stake_pools: Option<u32>
+    @pallas.codec.Cbor(key: 9) pub pool_pledge_influence: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 10) pub expansion_rate: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 11) pub treasury_growth_rate: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 14) pub protocol_version: Option<pallas.primitives.ProtocolVersion>
+    @pallas.codec.Cbor(key: 16) pub min_pool_cost: Option<u64>
+    @pallas.codec.Cbor(key: 17) pub ada_per_utxo_byte: Option<u64>
+    @pallas.codec.Cbor(key: 18) pub cost_models_for_script_languages: Option<CostModels>
+    @pallas.codec.Cbor(key: 19) pub execution_costs: Option<pallas.primitives.ExUnitPrices>
+    @pallas.codec.Cbor(key: 20) pub max_tx_ex_units: Option<pallas.primitives.ExUnits>
+    @pallas.codec.Cbor(key: 21) pub max_block_ex_units: Option<pallas.primitives.ExUnits>
+    @pallas.codec.Cbor(key: 22) pub max_value_size: Option<u32>
+    @pallas.codec.Cbor(key: 23) pub collateral_percentage: Option<u32>
+    @pallas.codec.Cbor(key: 24) pub max_collateral_inputs: Option<u32>
+}
+
+/// `[{* genesis key hash => changes}, target epoch]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Update {
+    pub proposed_protocol_parameter_updates: pallas.codec.KeyValuePairs<pallas.crypto.Hash28, ProtocolParamUpdate>
+    pub epoch: u64
+}

@@ -1,0 +1,69 @@
+namespace pallas.primitives.babbage
+
+/// As in Alonzo, and V2 scripts.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct WitnessSet {
+    @pallas.codec.Cbor(key: 0) pub vkeywitness: Option<Vec<pallas.primitives.alonzo.VKeyWitness>>
+    @pallas.codec.Cbor(key: 1) pub native_script: Option<Vec<pallas.codec.KeepRaw<pallas.primitives.NativeScript>>>
+    @pallas.codec.Cbor(key: 2) pub bootstrap_witness: Option<Vec<pallas.primitives.alonzo.BootstrapWitness>>
+    @pallas.codec.Cbor(key: 3) pub plutus_v1_script: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>>>
+    @pallas.codec.Cbor(key: 4) pub plutus_data: Option<pallas.codec.KeepRaw<Vec<pallas.codec.KeepRaw<pallas.primitives.PlutusData>>>>
+    @pallas.codec.Cbor(key: 5) pub redeemer: Option<pallas.codec.KeepRaw<Vec<pallas.primitives.alonzo.Redeemer>>>
+    @pallas.codec.Cbor(key: 6) pub plutus_v2_script: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV2>>>
+    @pallas.codec.Cbor(key: 7) pub plutus_v3_script: Option<pallas.primitives.alonzo.NoScripts>
+}
+
+/// `{? 0: metadata, ? 1: native scripts, ? 2: V1 scripts, ? 3: V2 scripts}`. `AuxiliaryData` writes
+/// tag 259 in front of it.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct PostAlonzoAuxiliaryData {
+    @pallas.codec.Cbor(key: 0) pub metadata: Option<pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>>
+    @pallas.codec.Cbor(key: 1) pub native_scripts: Option<Vec<pallas.primitives.NativeScript>>
+    @pallas.codec.Cbor(key: 2) pub plutus_v1_scripts: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>>>
+    @pallas.codec.Cbor(key: 3) pub plutus_v2_scripts: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV2>>>
+}
+
+/// What comes with a transaction and its validity does not depend on. Its hash, in the body, is over
+/// its original bytes: keep it in a `KeepRaw`.
+///
+/// Pallas reads Babbage's auxiliary data with the Alonzo type, which drops V2 scripts.
+@derive(Eq, Show)
+pub enum AuxiliaryData {
+    Shelley(pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>)
+    ShelleyMa(pallas.primitives.alonzo.ShelleyMaAuxiliaryData)
+    PostAlonzo(PostAlonzoAuxiliaryData)
+}
+
+impl pallas.codec.Cbor for AuxiliaryData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Shelley(metadata) => put(mut e, metadata)
+            .ShelleyMa(both) => put(mut e, both)
+            .PostAlonzo(fields) => {
+                e.tag(259)
+                put(mut e, fields)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        match d.peek(data)? {
+            .Map => .Shelley(pallas.codec.Cbor.decode(mut d, data)?)
+            .Array => .ShelleyMa(pallas.codec.Cbor.decode(mut d, data)?)
+            _ => {
+                d.expect_tag(data, 259)?
+                .PostAlonzo(pallas.codec.Cbor.decode(mut d, data)?)
+            }
+        }
+    }
+}
+
+/// The metadata, wherever this shape has it.
+pub fn AuxiliaryData.metadata(
+    x: AuxiliaryData,
+) -> Option<view pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>> from { x } {
+    match x {
+        .Shelley(metadata) => .Some(metadata)
+        .ShelleyMa(both) => .Some(both.transaction_metadata)
+        .PostAlonzo(fields) => match fields.metadata { .Some(metadata) => .Some(metadata), .None => .None }
+    }
+}

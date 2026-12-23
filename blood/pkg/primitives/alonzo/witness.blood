@@ -1,0 +1,118 @@
+namespace pallas.primitives.alonzo
+
+/// `[key, signature]`, 32 and 64 bytes.
+@derive(Eq, Show)
+pub struct VKeyWitness {
+    pub vkey: pallas.codec.Bytes
+    pub signature: pallas.codec.Bytes
+}
+
+impl pallas.codec.Cbor for VKeyWitness {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.vkey)
+        put(mut e, x.signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let vkey = next_sized(mut a, mut d, data, 32)?
+        let signature = next_sized(mut a, mut d, data, 64)?
+        a.close(mut d, data)?
+        VKeyWitness { vkey: move vkey, signature: move signature }
+    }
+}
+
+/// The witness of a Byron address: `[key, signature, chain code, address attributes]`. The ledger
+/// checks that the chain code has 32 bytes from Dijkstra on only.
+@derive(Eq, Show)
+pub struct BootstrapWitness {
+    pub public_key: pallas.codec.Bytes
+    pub signature: pallas.codec.Bytes
+    pub chain_code: pallas.codec.Bytes
+    pub attributes: pallas.codec.Bytes
+}
+
+impl pallas.codec.Cbor for BootstrapWitness {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.public_key)
+        put(mut e, x.signature)
+        put(mut e, x.chain_code)
+        put(mut e, x.attributes)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let public_key = next_sized(mut a, mut d, data, 32)?
+        let signature = next_sized(mut a, mut d, data, 64)?
+        let chain_code: pallas.codec.Bytes = a.next(mut d, data)?
+        let attributes: pallas.codec.Bytes = a.next(mut d, data)?
+        a.close(mut d, data)?
+        BootstrapWitness {
+            public_key: move public_key
+            signature: move signature
+            chain_code: move chain_code
+            attributes: move attributes
+        }
+    }
+}
+
+/// What a redeemer is for.
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum RedeemerTag {
+    @pallas.codec.Cbor(tag: 0) Spend
+    @pallas.codec.Cbor(tag: 1) Mint
+    @pallas.codec.Cbor(tag: 2) Cert
+    @pallas.codec.Cbor(tag: 3) Reward
+}
+
+/// The argument of one script run. `index` points into the inputs, policies, certificates or
+/// withdrawals of the body, in the ledger's order.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Redeemer {
+    pub tag: RedeemerTag
+    pub index: u32
+    pub data: pallas.primitives.PlutusData
+    pub ex_units: pallas.primitives.ExUnits
+}
+
+/// The part of a `Redeemer` that says which script it is for. Of two with one pointer the last
+/// counts, before Dijkstra (H-24).
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+pub struct RedeemerPointer {
+    pub tag: RedeemerTag
+    pub index: u32
+}
+
+pub fn Redeemer.pointer(x: Redeemer) -> RedeemerPointer { RedeemerPointer { tag: x.tag, index: x.index } }
+
+/// An array that has to be empty: the scripts of a Plutus version the era does not have. The ledger
+/// reads the field and refuses its first element only (`Alonzo/TxWits.hs`, `txWitnessField`).
+@derive(Copy, Eq, Show)
+pub struct NoScripts {}
+
+impl pallas.codec.Cbor for NoScripts {
+    fn encode(_x: Self, mut e: cbor.Encoder) { e.array(0) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        if !a.at_end(d, data)? { fail d.error("scripts of a Plutus version this era does not have") }
+        a.close(mut d, data)?
+        NoScripts {}
+    }
+}
+
+/// What a transaction shows to be valid. Before Alonzo there are no fields above `bootstrap_witness`.
+///
+/// Every list may be empty, and repeats in it count once (H-22, H-23). The script data hash covers
+/// `redeemer` and `plutus_data` as written, so both are `KeepRaw` as a whole; in Pallas they are not.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct WitnessSet {
+    @pallas.codec.Cbor(key: 0) pub vkeywitness: Option<Vec<VKeyWitness>>
+    @pallas.codec.Cbor(key: 1) pub native_script: Option<Vec<pallas.codec.KeepRaw<pallas.primitives.NativeScript>>>
+    @pallas.codec.Cbor(key: 2) pub bootstrap_witness: Option<Vec<BootstrapWitness>>
+    @pallas.codec.Cbor(key: 3) pub plutus_script: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>>>
+    @pallas.codec.Cbor(key: 4) pub plutus_data: Option<pallas.codec.KeepRaw<Vec<pallas.codec.KeepRaw<pallas.primitives.PlutusData>>>>
+    @pallas.codec.Cbor(key: 5) pub redeemer: Option<pallas.codec.KeepRaw<Vec<Redeemer>>>
+    @pallas.codec.Cbor(key: 6) pub plutus_v2_script: Option<NoScripts>
+    @pallas.codec.Cbor(key: 7) pub plutus_v3_script: Option<NoScripts>
+}

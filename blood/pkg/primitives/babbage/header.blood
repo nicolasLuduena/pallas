@@ -1,0 +1,149 @@
+/// Ledger types of the Babbage era. What did not change since Alonzo is in
+/// `pallas.primitives.alonzo`: values, certificates, key witnesses and redeemers.
+namespace pallas.primitives.babbage
+
+priv fn put<T: pallas.codec.Cbor>(mut e: cbor.Encoder, x: T) { T.encode(x, mut e) }
+
+/// `[KES key, counter, KES period, signature]`: the pool's cold key hands its block signing to a KES
+/// key.
+@derive(Eq, Show)
+pub struct OperationalCert {
+    pub operational_cert_hot_vkey: pallas.codec.Bytes
+    pub operational_cert_sequence_number: u64
+    pub operational_cert_kes_period: u64
+    pub operational_cert_sigma: pallas.codec.Bytes
+}
+
+impl pallas.codec.Cbor for OperationalCert {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(4)
+        put(mut e, x.operational_cert_hot_vkey)
+        e.u64(x.operational_cert_sequence_number)
+        e.u64(x.operational_cert_kes_period)
+        put(mut e, x.operational_cert_sigma)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        a.step(d, data)?
+        let hot_vkey = pallas.primitives.alonzo.sized_bytes(mut d, data, 32)?
+        let sequence_number: u64 = a.next(mut d, data)?
+        let kes_period: u64 = a.next(mut d, data)?
+        a.step(d, data)?
+        let sigma = pallas.primitives.alonzo.sized_bytes(mut d, data, 64)?
+        a.close(mut d, data)?
+        OperationalCert {
+            operational_cert_hot_vkey: move hot_vkey
+            operational_cert_sequence_number: sequence_number
+            operational_cert_kes_period: kes_period
+            operational_cert_sigma: move sigma
+        }
+    }
+}
+
+/// What a block issuer signs under Praos: one VRF result, and the operational certificate and the
+/// protocol version as arrays of their own.
+///
+/// `protocol_version` is what the issuer's node supports, not the version in force.
+@derive(Eq, Show)
+pub struct HeaderBody {
+    pub block_number: u64
+    pub slot: u64
+    /// `.None` in the first block of a network that did not start in Byron.
+    pub prev_hash: Option<pallas.crypto.Hash32>
+    pub issuer_vkey: pallas.codec.Bytes
+    pub vrf_vkey: pallas.codec.Bytes
+    pub vrf_result: pallas.primitives.VrfCert
+    pub block_body_size: u64
+    pub block_body_hash: pallas.crypto.Hash32
+    pub operational_cert: OperationalCert
+    pub protocol_version: pallas.primitives.ProtocolVersion
+}
+
+impl pallas.codec.Cbor for HeaderBody {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(10)
+        e.u64(x.block_number)
+        e.u64(x.slot)
+        put(mut e, x.prev_hash)
+        put(mut e, x.issuer_vkey)
+        put(mut e, x.vrf_vkey)
+        put(mut e, x.vrf_result)
+        e.u64(x.block_body_size)
+        put(mut e, x.block_body_hash)
+        put(mut e, x.operational_cert)
+        put(mut e, x.protocol_version)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let block_number: u64 = a.next(mut d, data)?
+        let slot: u64 = a.next(mut d, data)?
+        let prev_hash: Option<pallas.crypto.Hash32> = a.next(mut d, data)?
+        a.step(d, data)?
+        let issuer_vkey = pallas.primitives.alonzo.sized_bytes(mut d, data, 32)?
+        a.step(d, data)?
+        let vrf_vkey = pallas.primitives.alonzo.sized_bytes(mut d, data, 32)?
+        a.step(d, data)?
+        let vrf_result = pallas.primitives.alonzo.vrf_cert(mut d, data)?
+        let block_body_size: u64 = a.next(mut d, data)?
+        let block_body_hash: pallas.crypto.Hash32 = a.next(mut d, data)?
+        let operational_cert: OperationalCert = a.next(mut d, data)?
+        let protocol_version: pallas.primitives.ProtocolVersion = a.next(mut d, data)?
+        a.close(mut d, data)?
+        HeaderBody {
+            block_number
+            slot
+            prev_hash
+            issuer_vkey: move issuer_vkey
+            vrf_vkey: move vrf_vkey
+            vrf_result: move vrf_result
+            block_body_size
+            block_body_hash
+            operational_cert: move operational_cert
+            protocol_version
+        }
+    }
+}
+
+/// Which of its two uses a VRF output is turned into a number for.
+@derive(Copy, Eq, Show)
+pub enum VrfDerivation {
+    Leader
+    Nonce
+}
+
+/// Praos has one VRF result for two uses: each hashes it with a letter in front, "L" or "N".
+pub fn derive_tagged_vrf_output(block_vrf_output_bytes: [u8], derivation: VrfDerivation) -> pallas.crypto.Hash32 {
+    pallas.crypto.Hasher256.hash_tagged(block_vrf_output_bytes, match derivation { .Leader => 0x4c, .Nonce => 0x4e })
+}
+
+pub fn HeaderBody.leader_vrf_output(x: HeaderBody) -> pallas.crypto.Hash32 {
+    derive_tagged_vrf_output(x.vrf_result.output.view_of(), .Leader)
+}
+
+pub fn HeaderBody.nonce_vrf_output(x: HeaderBody) -> pallas.crypto.Hash32 {
+    derive_tagged_vrf_output(x.vrf_result.output.view_of(), .Nonce)
+}
+
+/// A signed header, `[header body, KES signature]`. Its hash, the block's id, is over its original
+/// bytes: keep it in a `KeepRaw`.
+@derive(Eq, Show)
+pub struct Header {
+    pub header_body: HeaderBody
+    pub body_signature: pallas.codec.Bytes
+}
+
+impl pallas.codec.Cbor for Header {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.header_body)
+        put(mut e, x.body_signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let header_body: HeaderBody = a.next(mut d, data)?
+        a.step(d, data)?
+        let body_signature = pallas.primitives.alonzo.sized_bytes(mut d, data, pallas.primitives.alonzo.KES_SIGNATURE_SIZE)?
+        a.close(mut d, data)?
+        Header { header_body: move header_body, body_signature: move body_signature }
+    }
+}

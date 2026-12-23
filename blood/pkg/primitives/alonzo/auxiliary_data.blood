@@ -1,0 +1,61 @@
+namespace pallas.primitives.alonzo
+
+/// `{? 0: metadata, ? 1: native scripts, ? 2: Plutus scripts}`. `AuxiliaryData` writes tag 259 in
+/// front of it; this codec does not, where the Rust one does.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct PostAlonzoAuxiliaryData {
+    @pallas.codec.Cbor(key: 0) pub metadata: Option<pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>>
+    @pallas.codec.Cbor(key: 1) pub native_scripts: Option<Vec<pallas.primitives.NativeScript>>
+    @pallas.codec.Cbor(key: 2) pub plutus_scripts: Option<Vec<pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>>>
+}
+
+/// `[metadata, native scripts]`: Allegra on. Both have to be there.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct ShelleyMaAuxiliaryData {
+    pub transaction_metadata: pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>
+    pub auxiliary_scripts: Vec<pallas.primitives.NativeScript>
+}
+
+/// What comes with a transaction and its validity does not depend on. Its hash, in the body, is over
+/// its original bytes: keep it in a `KeepRaw`.
+@derive(Eq, Show)
+pub enum AuxiliaryData {
+    /// A plain map, in every era.
+    Shelley(pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>)
+    ShelleyMa(ShelleyMaAuxiliaryData)
+    PostAlonzo(PostAlonzoAuxiliaryData)
+}
+
+impl pallas.codec.Cbor for AuxiliaryData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Shelley(metadata) => put(mut e, metadata)
+            .ShelleyMa(both) => put(mut e, both)
+            .PostAlonzo(fields) => {
+                e.tag(259)
+                put(mut e, fields)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        match d.peek(data)? {
+            .Map => .Shelley(pallas.codec.Cbor.decode(mut d, data)?)
+            .Array => .ShelleyMa(pallas.codec.Cbor.decode(mut d, data)?)
+            _ => {
+                d.expect_tag(data, 259)?
+                .PostAlonzo(pallas.codec.Cbor.decode(mut d, data)?)
+            }
+        }
+    }
+}
+
+/// The metadata, wherever this shape has it.
+pub fn AuxiliaryData.metadata(
+    x: AuxiliaryData,
+) -> Option<view pallas.codec.KeyValuePairs<u64, pallas.primitives.Metadatum>> from { x } {
+    match x {
+        .Shelley(metadata) => .Some(metadata)
+        .ShelleyMa(both) => .Some(both.transaction_metadata)
+        .PostAlonzo(fields) => match fields.metadata { .Some(metadata) => .Some(metadata), .None => .None }
+    }
+}

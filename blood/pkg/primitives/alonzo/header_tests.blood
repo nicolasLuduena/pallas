@@ -1,8 +1,0 @@
-namespace pallas.primitives.alonzo
-
-test "h" {
-    provide { std.sys.Host } {
-        let input = std.enc.hex_decode_vec(std.sys.Fs.read_text("../test_data/alonzo26.header")?.trim())?
-        assert pallas.codec.to_vec(pallas.codec.decode_full<Header>(input)?) == input
-    }
-}

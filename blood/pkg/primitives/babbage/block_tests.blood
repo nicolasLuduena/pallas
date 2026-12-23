@@ -1,0 +1,28 @@
+namespace pallas.primitives
+
+priv const PRAOS_BLOCKS: [str; 11] = [
+    "babbage1.block", "babbage2.block", "babbage3.block", "babbage4.block", "babbage5.block", "babbage6.block"
+    "babbage7.block", "babbage8.block", "babbage9.block", "babbage10.block", "u5c1.block"
+]
+
+priv fn check_babbage_block(input: [u8]) fails { pallas.codec.Error } {
+    let (tag, block): (u16, pallas.primitives.babbage.Block) = pallas.codec.decode_full(input)?
+    assert tag == 6
+    assert block.body_hash() == block.header.inner.header_body.block_body_hash
+    for i in 0..block.transaction_bodies.inner.len() {
+        let aux: Option<pallas.crypto.Hash32> = .None
+        for entry in block.auxiliary_data_set.inner.pairs() {
+            if entry.0.to_u64() == i { aux = .Some(pallas.crypto.Hasher256.hash(entry.1.raw_cbor())) }
+        }
+        assert aux == block.transaction_bodies.inner[i].inner.auxiliary_data_hash
+    }
+    assert pallas.codec.to_vec((tag, move block)) == input
+}
+
+test "babbage blocks round-trip and match their own hashes" {
+    provide { std.sys.Host } {
+        for name in PRAOS_BLOCKS {
+            check_babbage_block(test_data(name)?)?
+        }
+    }
+}

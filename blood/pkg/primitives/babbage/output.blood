@@ -1,0 +1,55 @@
+namespace pallas.primitives.babbage
+
+/// `[0, hash]` or `[1, #6.24(bytes .cbor plutus data)]`: the hash of a datum, or the datum itself.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub enum DatumOption {
+    @pallas.codec.Cbor(tag: 0) Hash(pallas.crypto.Hash32)
+    @pallas.codec.Cbor(tag: 1) Data(pallas.codec.CborWrap<pallas.codec.KeepRaw<pallas.primitives.PlutusData>>)
+}
+
+/// A script held by an output for others to use: `[0, native script]`, `[1, V1]` or `[2, V2]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub enum ScriptRef {
+    @pallas.codec.Cbor(tag: 0) NativeScript(pallas.codec.KeepRaw<pallas.primitives.NativeScript>)
+    @pallas.codec.Cbor(tag: 1) PlutusV1Script(pallas.primitives.PlutusScript<pallas.primitives.PlutusV1>)
+    @pallas.codec.Cbor(tag: 2) PlutusV2Script(pallas.primitives.PlutusScript<pallas.primitives.PlutusV2>)
+}
+
+/// `{0: address, 1: value, ? 2: datum, ? 3: #6.24(bytes .cbor script)}`, in any order.
+///
+/// The address is opaque here: `pallas_addresses` reads it.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct PostAlonzoTransactionOutput {
+    @pallas.codec.Cbor(key: 0) pub address: pallas.codec.Bytes
+    @pallas.codec.Cbor(key: 1) pub value: pallas.primitives.alonzo.Value
+    @pallas.codec.Cbor(key: 2) pub datum_option: Option<pallas.codec.KeepRaw<DatumOption>>
+    @pallas.codec.Cbor(key: 3) pub script_ref: Option<pallas.codec.CborWrap<ScriptRef>>
+}
+
+/// An output in the array form of Alonzo or in the map form. The minimum amount depends on its size
+/// in bytes, so both keep theirs.
+@derive(Eq, Show)
+pub enum TransactionOutput {
+    Legacy(pallas.codec.KeepRaw<pallas.primitives.alonzo.TransactionOutput>)
+    PostAlonzo(pallas.codec.KeepRaw<PostAlonzoTransactionOutput>)
+}
+
+impl pallas.codec.Cbor for TransactionOutput {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Legacy(output) => put(mut e, output)
+            .PostAlonzo(output) => put(mut e, output)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if !(d.peek(data)? is cbor.Kind.Map) { return .Legacy(pallas.codec.Cbor.decode(mut d, data)?) }
+        check_map_head(d, data)?
+        .PostAlonzo(pallas.codec.Cbor.decode(mut d, data)?)
+    }
+}
+
+/// The ledger takes a map whose length is written in eight bytes for an output in array form, and
+/// refuses it (`Babbage/TxOut.hs`, `decodeBabbageTxOut`: no case for `TypeMapLen64`).
+pub fn check_map_head(d: pallas.codec.Decoder, data: [u8]) fails { pallas.codec.Error } {
+    if data[d.at()] == 0xbb { fail d.error("output map with an eight-byte length") }
+}

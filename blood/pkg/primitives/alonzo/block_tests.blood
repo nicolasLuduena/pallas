@@ -1,0 +1,39 @@
+namespace pallas.primitives
+
+/// Era tag of the wrapper, and the file.
+priv const TPRAOS_BLOCKS: [(u16, str); 28] = [
+    (2, "shelley1.block")
+    (3, "allegra1.block")
+    (4, "mary1.block")
+    (5, "alonzo1.block"), (5, "alonzo2.block"), (5, "alonzo3.block"), (5, "alonzo4.block"), (5, "alonzo5.block")
+    (5, "alonzo6.block"), (5, "alonzo7.block"), (5, "alonzo8.block"), (5, "alonzo9.block"), (2, "alonzo10.block")
+    (3, "alonzo11.block"), (5, "alonzo12.block"), (4, "alonzo13.block"), (5, "alonzo14.block")
+    (2, "alonzo15.block"), (2, "alonzo16.block"), (4, "alonzo17.block"), (2, "alonzo18.block")
+    (4, "alonzo19.block"), (5, "alonzo20.block"), (5, "alonzo21.block"), (4, "alonzo22.block")
+    (5, "alonzo23.block"), (5, "alonzo24.block"), (5, "alonzo27.block")
+]
+
+/// Checks everything a block says about itself: its bytes, the hash of its body in the header, and
+/// the hash of each auxiliary data in the body it belongs to.
+priv fn check_alonzo_block(era: u16, input: [u8]) fails { pallas.codec.Error } {
+    let (tag, block): (u16, pallas.primitives.alonzo.Block) = pallas.codec.decode_full(input)?
+    assert tag == era
+    assert block.body_hash() == block.header.inner.header_body.block_body_hash
+    assert block.invalid_transactions.is_some() == (era == 5)
+    for i in 0..block.transaction_bodies.inner.len() {
+        let aux: Option<pallas.crypto.Hash32> = .None
+        for entry in block.auxiliary_data_set.inner.pairs() {
+            if entry.0.to_u64() == i { aux = .Some(pallas.crypto.Hasher256.hash(entry.1.raw_cbor())) }
+        }
+        assert aux == block.transaction_bodies.inner[i].inner.auxiliary_data_hash
+    }
+    assert pallas.codec.to_vec((tag, move block)) == input
+}
+
+test "alonzo blocks round-trip and match their own hashes" {
+    provide { std.sys.Host } {
+        for (era, name) in TPRAOS_BLOCKS {
+            check_alonzo_block(era, test_data(name)?)?
+        }
+    }
+}
