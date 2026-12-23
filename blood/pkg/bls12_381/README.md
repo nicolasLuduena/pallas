@@ -37,7 +37,7 @@ builds are many times slower.
 ## Tests
 
 `PORTING.md` maps each Plutus builtin and upstream test to ours. In short: all 153 BLS programs of the
-Plutus conformance suite, the RFC 9380 vectors, cardano-base's vectors, 8282 answers from blst 0.3.15, the version
+Plutus conformance suite, the RFC 9380 vectors, cardano-base's vectors, 8292 answers from blst 0.3.14, the version
 the node links (accepts and refusals), and slow reference versions of the arithmetic, group law, subgroup check, cofactor clearing
 and pairing.
 

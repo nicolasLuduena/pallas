@@ -43,6 +43,59 @@ test "field: the unreduced operands fp_mul allows" {
     assert fp_big(fp_mul(P, R2))?.is_zero()
 }
 
+/// The limbs themselves as a number, without leaving Montgomery form.
+priv fn raw_big(a: Fp) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.zero()
+    for l in [a.l5, a.l4, a.l3, a.l2, a.l1, a.l0] { out = out.shl(64).add(std.bigint.BigInt.from_u64(l)) }
+    out
+}
+
+test "field: limbs at the edges, in Montgomery form" {
+    let p = big_p()?
+    let ones = std.u64.MAX
+    // Reduced values whose stored limbs, not their residues, are all ones, all zeros, or those of p
+    // give or take one: the carries that random limbs all but never produce.
+    let edges: Vec<Fp> = [
+        FP_ZERO
+        Fp { l0: 1, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 }
+        Fp { l0: ones, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 }
+        Fp { l0: ones, l1: ones, l2: ones, l3: ones, l4: ones, l5: 0 }
+        Fp { l0: ones, l1: ones, l2: ones, l3: ones, l4: ones, l5: P.l5 - 1 }
+        Fp { l0: 0, l1: ones, l2: 0, l3: ones, l4: 0, l5: P.l5 }
+        Fp { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0, l5: 1 }
+        Fp { l0: 0, l1: 0, l2: 0, l3: 0, l4: 0, l5: P.l5 }
+        Fp { l0: P.l0 - 1, l1: P.l1, l2: P.l2, l3: P.l3, l4: P.l4, l5: P.l5 }
+        Fp { l0: P.l0 - 2, l1: P.l1, l2: P.l2, l3: P.l3, l4: P.l4, l5: P.l5 }
+        Fp { l0: ones, l1: P.l1 - 1, l2: P.l2, l3: P.l3, l4: P.l4, l5: P.l5 }
+        Fp { l0: ones, l1: ones, l2: ones, l3: ones, l4: P.l4 - 1, l5: P.l5 }
+        // Half of p, rounded either way: the sums p - 1, p and p + 1.
+        Fp { l0: 0xdcff_7fff_ffff_d555, l1: 0x0f55_ffff_58a9_ffff, l2: 0xb398_6950_7b58_7b12, l3: 0xb23b_a5c2_79c2_895f, l4: 0x258d_d3db_21a5_d66b, l5: 0x0d00_88f5_1cbf_f34d }
+        Fp { l0: 0xdcff_7fff_ffff_d556, l1: 0x0f55_ffff_58a9_ffff, l2: 0xb398_6950_7b58_7b12, l3: 0xb23b_a5c2_79c2_895f, l4: 0x258d_d3db_21a5_d66b, l5: 0x0d00_88f5_1cbf_f34d }
+    ]
+    let max = Fp { l0: ones, l1: ones, l2: ones, l3: ones, l4: ones, l5: ones }
+    for a in edges {
+        let x = raw_big(a)
+        assert x < p
+        assert raw_big(fp_neg(a)) == p.sub(x).rem(p)?
+        // The one unreduced operand the package passes is the first, against a reduced second.
+        let wide = raw_big(fp_mul(max, a))
+        assert wide < p && wide.shl(384).rem(p)? == raw_big(max).mul(x).rem(p)?
+        for b in edges {
+            let y = raw_big(b)
+            assert raw_big(fp_add(a, b)) == x.add(y).rem(p)?
+            assert raw_big(fp_sub(a, b)) == x.add(p).sub(y).rem(p)?
+            // A product is a b / 2^384, and fully reduced.
+            let xy = x.mul(y)
+            let ab = raw_big(fp_mul(a, b))
+            assert ab < p && ab.shl(384).rem(p)? == xy.rem(p)?
+            let two = raw_big(fp_mul2(a, b, b, b))
+            assert two < p && two.shl(384).rem(p)? == xy.add(y.mul(y)).rem(p)?
+            let two = raw_big(fp_mul2(a, a, b, a))
+            assert two < p && two.shl(384).rem(p)? == x.mul(x).add(xy).rem(p)?
+        }
+    }
+}
+
 test "field: 64 bytes reduce modulo p" {
     let p = big_p()?
     for i in 0..20 {
