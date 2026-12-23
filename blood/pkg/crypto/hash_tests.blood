@@ -74,6 +74,15 @@ test "hash is a hex string in JSON" {
     assert (try std.json.decode<JsonPair>("{\"hash1\":\"$HEX28\"}")).is_err()
 }
 
+test "hash hex one digit or one byte off is refused at every size" {
+    let digits = "0000000000000000000000000000000000000000000000000000000000000000000000"
+    for n in 0..digits.len() {
+        assert (try Hash20.from_hex(digits[..n])).is_ok() == (n == 40)
+        assert (try Hash28.from_hex(digits[..n])).is_ok() == (n == 56)
+        assert (try Hash32.from_hex(digits[..n])).is_ok() == (n == 64)
+    }
+}
+
 test "a 20-byte hash parses, shows and decodes like the others" {
     let hex = "0123456789abcdef0123456789abcdef01234567"
     let h = Hash20.from_hex(hex)?

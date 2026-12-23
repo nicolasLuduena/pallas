@@ -12,7 +12,8 @@ test "Blake2b-160 matches hashlib" {
     assert Hasher160.hash(b"abc").to_hex() == "384264f676f39536840523f284921cdc68b6846b"
     assert Hasher160.hash(b"").to_hex() == "3345524abf6bbe1809449224b5972c41790b6cf2"
     let x: u64 = 1000
-    assert Hasher160.hash_tagged_cbor(x, 1) == Hasher160.hash_tagged(b"\x19\x03\xe8", 1)
+    assert Hasher160.hash_tagged(b"abc", 3) == Hasher160.hash(b"\x03abc")
+    assert Hasher160.hash_tagged_cbor(x, 1) == Hasher160.hash(b"\x01\x19\x03\xe8")
     assert Hasher160.hash_cbor(x) == Hasher160.hash(b"\x19\x03\xe8")
 }
 
