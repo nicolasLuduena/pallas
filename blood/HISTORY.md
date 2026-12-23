@@ -51,14 +51,15 @@ it. It says nothing about private networks.
 - Byron spans PV 0 and 1 (786d0863c).
 - Source: cardano-ledger wiki "First Block of Each Era"; PV 11 from
   <https://intersectmbo.org/news/cardano-upgrade-van-rossem-hard-fork> and
-  <https://cardano.org/hardforks/>. Update proposals in mainnet blocks confirm 5 to 8: targets 289,
-  297, 364 and 393, each in force one epoch later.
+  <https://cardano.org/hardforks/>, which lists all twelve epochs. Update proposals in mainnet blocks
+  confirm 5 to 8: targets 289, 297, 364 and 393, each in force one epoch later.
 - Preprod: Byron to epoch 4 (slot 86400), Shelley, Allegra (5), Mary (6), Alonzo (7, slot 1382400),
   Babbage (12, slot 3542400), Conway (163, slot 68774400). Preview: Alonzo from slot 0, Babbage at
   epoch 3 (slot 259200), Conway at epoch 646 (slot 55814400). From amaru `era_history.rs`, not checked
   against a Haskell source: **unconfirmed**, not in `quirks`. The announcement dates PV 11 to 8 May
-  2026 on preview and 10 June 2026 on preprod (computed: epochs 1291 and 294). The slots of PV 6, 8
-  and 10 on the testnets are not known to us.
+  2026 on preview and 10 June 2026 on preprod (computed: epochs 1291 and 294). Dolos and gouroboros
+  give preview 8.0 from epoch 22 and 10.0 from epoch 743; also **unconfirmed**. The epochs of PV 8
+  and 10 on preprod are not known to us.
 - Port: `MAINNET_HARD_FORKS`, `mainnet_major_at`. Pallas has none of this.
 - Status: mainnet confirmed.
 
@@ -96,14 +97,16 @@ it. It says nothing about private networks.
   shifted out and reading goes on to the byte without the high bit. A slot above 32 bits, or an index
   above 16, turns the *whole* pointer into 0, 0, 0. From Conway such an address is refused in new
   outputs; the ones in the ledger state were rewritten at the fork (5fe9e9e02).
-- Seen: `alonzo27.block`, slot 48844559, a 230-byte pointer address (Pallas #178).
+- Seen: `alonzo27.block`, slot 48844559 of the retired testnet, a 219-byte pointer address
+  (Pallas #178). All three numbers are 2^64 - 1 in their low 64 bits, and they end with the address.
 - Source: ledger `Address.hs:795-808`, `:893-902`, `Credential.hs:262-279`, e9a8eab79.
 - Port: `read_legacy_pointer_part`, `normalize_pointer`, `pointer_may_overflow`.
 - Pallas: **wrong**. `varuint::read` returns `u64::MAX` as soon as the value passes 64 bits, in the
   middle of the number, and reads the next part from there. Its comment says the node does this; the
   node does not. Dolos needs a hard-coded pointer because of it (section 9).
-- Status: confirmed, except for what a 2021 node showed to a Plutus script for such a pointer. Today's
-  code normalises during decoding, and the chains replay.
+- Status: confirmed in the source and against that block, except for what a 2021 node showed to a
+  Plutus script for such a pointer. Today's code normalises during decoding. The Haskell team replays
+  preview, preprod and mainnet, not the retired testnet.
 
 ### H-12 Unused header bits
 - Bits 1 to 3 of a Shelley address header must be 0, so network ids other than 0 and 1 are refused in
@@ -166,8 +169,12 @@ Gates are per era (H-02). "Seen" lists fixtures that exercise the lenient side.
 
 ### H-24 Redeemers
 - Alonzo and Babbage: a list. Conway: a map or the old list, both non-empty. Dijkstra: map only.
-- Before Dijkstra a repeated pointer keeps the last entry, in either form. gouroboros #1860 reports a
-  preview block with a duplicate spending redeemer.
+- Before Dijkstra a repeated pointer keeps the last entry, in either form, and its units count once in
+  the budget and in the fee. gouroboros reports two on preview: the block at slot 12924758, and
+  transaction `3ace3bc7f4c5...` at slot 12925989, with one minting pointer six times. Adding up all
+  six units exceeds the transaction limit. We do not have either block.
+- Pallas: **wrong**, `check_tx_ex_units` adds up every entry of a list (`conway.rs:538`, `babbage.rs:421`,
+  `alonzo.rs:370`).
 - Seen: `conway8.block`, `conway1.tx`, `conway2.tx`, `hydra-init.tx` (Conway, list form).
 - The wire form matters: the script data hash covers the original bytes.
 - Source: ledger `Alonzo/TxWits.hs:558-625`, b57d92c5a. Port: `redeemers_*`. Status: confirmed.
@@ -222,6 +229,11 @@ Gates are per era (H-02). "Seen" lists fixtures that exercise the lenient side.
 - Rationals: `UnitInterval` and its relatives need tag 30 in every era (`BaseTypes.hs:397`).
 - Plutus data: every byte string chunk and bignum chunk is at most 64 bytes; tag 102 takes either array
   form and a 64-bit constructor (`PlutusCore/Data.hs:209-300`).
+- The `n` of an n-of-k native script is a signed 64-bit integer. Zero and below always hold. Preprod
+  has `[3, -1, [...]]` in block 5184855 (slot 133902219, `8ddb2e96...`, in gouroboros'
+  `native_script_nofk_test.go`). Source: ledger `Allegra/Scripts.hs:511`. Pallas agrees.
+- Nesting is limited only by the size of the transaction: 5383 levels of native script in
+  `preprod-5183974.block`, 16053 levels of metadata in `preview-4821137.block`.
 - Status: confirmed.
 
 ## 4. Plutus
@@ -267,10 +279,23 @@ Gates are per era (H-02). "Seen" lists fixtures that exercise the lenient side.
 
 ### H-35 Semantics variants
 - Which variant applies depends on language and PV: table in `semantics_variant`. What differs:
-  `consByteString` wraps modulo 256 in V1 and V2 and fails in V3; from PV 11 string builtins are
-  charged by bytes; costing shapes differ between A and B (at PV 9).
-- Status: confirmed for the table and the first two. The costing differences between variants are the
-  uplc package's to port from `ExBudgetingDefaults.hs`.
+  `consByteString` wraps modulo 256 in V1 and V2 and fails in V3; from PV 11 the size of a string is
+  its UTF-8 length divided by 4, no longer its number of characters; arguments get limits (H-39).
+- The *shape* of some cost functions changes with the variant, not only the coefficients. Every other
+  function keeps its shape from A to E:
+
+  | Function | A | B | C | D | E |
+  |---|---|---|---|---|---|
+  | `multiplyInteger` CPU | added sizes | multiplied sizes | as B | as B | as B |
+  | `divideInteger`, `modInteger` CPU, sizes above the diagonal | constant | constant | constant | a model of its own | a model of its own |
+  | the four division builtins, CPU below the diagonal | multiplied sizes | multiplied sizes | quadratic in both | multiplied sizes | quadratic in both |
+  | `modInteger`, `remainderInteger` memory | subtracted sizes | subtracted sizes | linear in y | `linear_in_y2` | linear in y |
+  | `verifyEd25519Signature` CPU | linear in z, the signature | linear in y, the message | as B | as B | as B |
+
+  The costs of the machine's own steps differ between A and the rest only.
+- Source: plutus `plutus-core/cost-model/data/builtinCostModel{A,B,C,D,E}.json`. The uplc package has to port
+  these files per variant.
+- Status: confirmed.
 
 ### H-36 Script contexts
 - Alonzo dropped Byron-addressed inputs and outputs from the context; from Babbage they are an error
@@ -300,6 +325,35 @@ Gates are per era (H-02). "Seen" lists fixtures that exercise the lenient side.
   accept bounds outside the window (04e535fa1), and today's code extends the last known epoch length
   indefinitely, for all eras (3c602e12b: safe).
 - Source: ledger `Alonzo/Rules/Utxo.hs:375-388`. Status: confirmed.
+
+### H-39 Builtins that refuse large arguments
+- Rule: builtins on integers and byte strings take any size the budget can pay for.
+- Really: from PV 11, in every language, evaluation fails when
+  - an integer argument of the seven arithmetic builtins, `lessThanInteger` or `lessThanEqualsInteger`
+    is outside -2^262143 to 2^262143 - 1. The same for the integer of `consByteString` in V1 and V2.
+    `equalsInteger` has no limit;
+  - a byte string argument is longer than 65536 bytes, in the 26 builtins of
+    `byte_string_argument_limit`, or longer than 4096 bytes in `writeBits`;
+  - the tag given to `constrData` is outside 0 to 2^64 - 1;
+  - a BLS `scalarMul` scalar is wider than 512 bytes;
+  - the distance for `shiftByteString` or `rotateByteString` is outside a signed 64-bit integer.
+- Added in plutus 6ce5fe508 (1 May 2026, release 1.63.0.0), for variants D and E only, which are PV 11.
+  b0393e61e (2 December 2026) made all but the integer ones apply at every version. It does not say
+  that the chains were replayed. Below 11 we keep what the nodes did then: no limit. In the current
+  source the integer limits do not reach PV 12.
+- Source: plutus `Default/Builtins.hs:1102-1290, :2538`, `Default/Universe/Cardano.hs`,
+  `Crypto/BLS12_381/Bounds.hs`. Port: `integer_arguments_are_bounded`, `byte_string_argument_limit`,
+  `constr_data_tag_must_fit_u64`, `bls_scalar_is_bounded`, `shift_distance_must_fit_i64`.
+- Pallas: `amaru-uplc` 0.1.0 has no such check. A newer amaru refuses an oversized `constrData` tag at
+  every version and says so (`runtime.rs:367`).
+- Status: confirmed in the source. No transaction on chain that depends on it is known.
+
+### H-3A Ed25519 in scripts
+- `verifyEd25519Signature` used `ed25519-donna` in V1 and V2 below PV 9 (variant A) and libsodium
+  otherwise, until plutus 7cc069b3f (February 2025) moved everything to libsodium. The commit does not
+  say why that is safe.
+- Status: **unconfirmed** whether any signature on chain gets a different answer from the two. We use
+  one verifier.
 
 ## 5. Rules, Shelley to Babbage
 
@@ -332,7 +386,10 @@ withdrawals at PV 9 (c2c95f79b, "replayed the preview, preprod and mainnet publi
 ### H-46 Deposits
 - Refunds used to follow the current parameters. Since 546b83dd5 (2022) the amount paid is tracked and
   returned. Rewritten retroactively, because the two parameters never changed on mainnet (errata 17.7).
-- Status: confirmed.
+- A pool that registers again in or after the epoch it retired in pays the deposit again. gouroboros
+  gives preview pool `864295fcb8da8782...`: registered at slot 16988057, retiring at epoch 197,
+  registered again at slot 17020890. Needs the pool's retirement epoch, not only its registration.
+- Status: confirmed in the source; the preview case is a lead we could not check.
 
 ### H-47 Parameter updates before Conway
 - An update names a target epoch E, needs the same content from 5 of 7 genesis keys (`updateQuorum`),
@@ -352,11 +409,18 @@ withdrawals at PV 9 (c2c95f79b, "replayed the preview, preprod and mainnet publi
 ### H-49 Sizes
 - The size a fee is computed from is that of `[body, witnesses, auxiliary data or null]`, without the
   validity flag Alonzo added (`Alonzo/Tx.hs:496`). A transaction taken from the mempool form is one
-  byte longer than its fee size.
+  byte longer than its fee size. The size limit uses the same number: gouroboros gives preview
+  transaction `ddd3f6b502c45d7c9f60f75c79148b70c0bae6e238aafafa1d24e9b7ed228d85` (slot 27745494), at
+  exactly the limit of 16384, and 16385 with the flag.
+- Pallas has two answers. `MultiEraTx::size` in traverse is right (`conway7.tx`, #692). In
+  `pallas-validate`, `get_babbage_tx_size` and `get_conway_tx_size` count the flag, one byte too many,
+  and `get_alonzo_comp_tx_size` leaves out the array header and the null, one or two bytes too few.
 - The value-size limit is 4000 in Allegra and Mary, fixed in the code (`Allegra/Rules/Utxo.hs:257`),
   and a parameter later. It measures the value *re-encoded* by the ledger, not the bytes on the wire,
   and that encoding switches to indefinite maps above 23 entries (`Encoder.hs:392-440`).
 - Mary's minimum output uses `coinSize = 0`, a known mistake frozen in place (`Mary/TxOut.hs:66`).
+- One byte matters: preprod transaction `96ae78f7...` (block `b2c00c16...`) has an output whose value
+  re-encodes to exactly the limit of 5000. amaru computed 5001 and refused it.
 - The Alonzo limit on collateral inputs was missing from the source between December 2022 and October
   2026 (546b83dd5, da9851595). It was enforced by the nodes of PV 5 and 6. Apply it.
 - Status: confirmed.
@@ -388,7 +452,26 @@ withdrawals at PV 9 (c2c95f79b, "replayed the preview, preprod and mainnet publi
   of more than one. Source: consensus `PolyPraos.hs:1076-1078`, ledger `TPraos/Rules/OCert.hs:106`.
 - Port: `opcert_counter_step_is_bounded`. Status: confirmed.
 
+### H-54 Leader election
+- TPraos (Shelley to Alonzo) has two VRF proofs in the header, one for the leader check and one for the
+  nonce, and while the decentralisation parameter is above 0 some slots belong to the genesis
+  delegates. Praos (Babbage on) has one proof: the leader value is the hash of `"L"` and its output,
+  the nonce contribution the double hash of `"N"` and its output.
+- Source: ledger `cardano-protocol/.../Praos/VRF.hs:97-134`, `TPraos/BHeader.hs`, `TPraos/Rules/Overlay.hs`.
+- Status: confirmed. Affects the headers of hardano and any leader check.
+
+### H-55 Checkpoints
+- A node can be configured with block hashes it must see at given heights ("lightweight
+  checkpointing"). They are in configuration files, not in the source, and only refuse other chains.
+- Status: confirmed that the mechanism exists; the files are not reachable from here. Not relevant to
+  Pallas, which selects no chain.
+
 ## 7. Conway
+
+The predicates for this section hold for versions 9 to 11. Dijkstra (12) is still in development: it
+keeps the DELEG gates, but drops the DRep requirement on withdrawals (`Dijkstra/Rules/Ledger.hs:553`)
+and lets a withdrawal take part of the balance unless an older Plutus version is involved
+(`Dijkstra/Rules/Entities.hs`).
 
 ### H-60 Plutus V3 did not see certificate deposits at PV 9
 - For certificates 7 and 8 the context says `Nothing` at PV 9 and the amount from PV 10. "Exercised on
@@ -416,7 +499,7 @@ withdrawals at PV 9 (c2c95f79b, "replayed the preview, preprod and mainnet publi
 ### H-63 to H-71 Other gates
 | # | What | Gate | Source |
 |---|---|---|---|
-| 63 | withdrawal from a key account needs a DRep delegation | PV 10 on | `Conway/Rules/Ledger.hs:401` |
+| 63 | withdrawal from a key account needs a DRep delegation | PV 10 and 11 | `Conway/Rules/Ledger.hs:401` |
 | 64 | vote delegation needs a registered DRep | PV 10 on | `Conway/Rules/Deleg.hs:228` |
 | 65 | proposals limited to parameter change, hard fork and info; DReps vote on info only; return and treasury accounts need not exist | PV 9 only | `Conway/Rules/Gov.hs:380-520` |
 | 66 | `coinsPerUTxOByte = 0` proposable at PV 9 only; `nOpt = 0` below PV 11 | | `Conway/PParams.hs:950-954` |
@@ -425,6 +508,14 @@ withdrawals at PV 9 (c2c95f79b, "replayed the preview, preprod and mainnet publi
 | 69 | votes of unelected committee members refused | PV 11 on | `Conway/Rules/Gov.hs:478` |
 | 70 | clearer errors for wrong deposits, wrong script data hash | PV 11 on | `Deleg.hs:208`, `Alonzo/Rules/Utxow.hs:296` |
 | 71 | a VRF key may belong to one pool only; existing ones counted at the fork | PV 11 on | `Shelley/Rules/Pool.hs:254`, `HardFork.hs:110` |
+
+At PV 9 every parameter may be proposed, the governance ones too: preview transaction
+`2841a581076167a0662f1b4f1a38bcc8eff386f9ce45c33ae33b1fe8289de210` (slot 62103362) changes the DRep
+deposit. gouroboros has its bytes.
+
+A proposal's return account may be registered by the same transaction, since GOV sees the state after
+the certificates (`Conway/Rules/Ledger.hs:421`). gouroboros #2386 names preview transaction
+`89e26414e949af4e2b60d422727a5e2bbf2242276345ccf14802576a20faf135`.
 
 The per-block limit on reference scripts was measured against the UTxO before the block up to PV 10;
 the current source uses the running UTxO for all versions (84ffad368). Pallas checks neither.
@@ -442,6 +533,13 @@ of scope for Pallas, which has no governance rules.
 ### H-81 Redeem transactions pay no fee
 - A transaction whose inputs are all vouchers has a minimum fee of 0. Source: byron
   `UTxO/Validation.hs:197`. Status: confirmed.
+
+### H-82 Byron updates
+- An adopted Byron update waits for enough endorsements and then 4k slots, not 2k as the spec had
+  (ledger issue 1288). A delegate may sign at most 22% of any window of k blocks (consensus
+  `Byron/Node.hs:179`). Preprod went through this:
+  its two Byron updates apply at epochs 1 and 3 (section 9).
+- Status: confirmed, out of scope (Pallas has no Byron update rules).
 
 ### H-90 The November 2025 partition
 - What: a stake delegation certificate with a 56-byte pool id, twice the right length. Preview on 20
@@ -463,3 +561,132 @@ of scope for Pallas, which has no governance rules.
   <https://intersectmbo.org/news/cardano-mainnet-incident-facts-at-a-glance>,
   <https://www.314pool.com/post/cardano-post-mortem-2>, the commits above.
 - Status: confirmed for mainnet; the fate of the preview block is **unconfirmed**.
+
+### H-91 The restarts of January 2023
+- Half of the mainnet nodes restarted on 22 January 2023, near block 8300569. The cause was a bug in
+  the node's structure for multi-assets that depended on the order of insertions and deletions. Node
+  1.35.5 fixed it. No block was accepted or refused by mistake as far as the reports say, so there is
+  nothing to reproduce.
+- Source: <https://updates.cardano.intersectmbo.org/2023-04-17-ledger>. Status: confirmed, not relevant.
+
+## 9. Dolos
+
+Dolos follows the chain with Pallas, and hard-codes what it cannot derive. Each item is one of:
+(a) an exception on the chain, (b) a value that follows from chain state, (c) a matter of its API.
+**There is no (a)**: nothing in Dolos is an exception the ledger makes for one block or transaction.
+So none of it is behaviour in `quirks`. Paths are under `dolos/crates/`.
+
+| Item | Class | Where it really comes from |
+|---|---|---|
+| `cardano/src/hacks.rs` `pointers`, rows with a credential | b | the registration certificate at (slot, transaction, certificate) |
+| the same, rows with `None` | b | no certificate there; also every slot above 2^32 or index above 2^16, which the ledger turns into 0, 0, 0 (H-11) |
+| the same, `(18446744073709551615, 1221092, 2)` | b | Pallas's overflow bug (H-11). It is slot 20095460, transaction 2, certificate 0, the pointer in another row with the same credential: 1221092 is the slot's low 21 bits. We inferred this from the numbers; the address is not at hand |
+| the default for an unknown pointer | b | the same rule as the `None` rows |
+| `pre_conway_updates`, Shelley and later | b | H-47: the target epoch in the update, plus a quorum of 5 of 7 |
+| the same, preprod Byron (rows for epochs 1 and 3) | b | H-82 |
+| the same, preview `edb991bb...` | b | 3 of 7 keys, so it never applied. Dolos moves it onto an identical update at epoch 8 |
+| `pv9_drep_delegs` | b | H-61: keep the delegator set of each DRep as the ledger did |
+| `cardano/src/roll/hacks`: V3 cost models | b | enacted parameter changes: mainnet slot 141868807 (epoch 526), preprod 80870419 (191), preview 63590427 (736), 297 values each (H-28) |
+| `cardano/src/eras.rs` `era_table`: Byron length per network | b | the genesis files, and the hard fork that ended Byron |
+| the Allegra boundary deletes vouchers (dolos 521b3e25) | b | H-45, a ledger rule |
+| UTxO cost divided by 8 at Babbage | b | H-47, a ledger rule |
+| `minibf/src/hacks/genesis_block.rs`, `genesis_tx.rs`, the three genesis hashes | c | Blockfrost shows the genesis funds as a block and as transactions. The chain has neither |
+| `minibf/src/hacks/null_active_stake.rs` | c | Blockfrost lacks the stake of preprod epochs 13 to 28; the ledger has it |
+
+What we checked of the (b) rows, against the blocks in `dolos/crates/cardano/test_data/mainnet` and our
+fixtures: the target epoch equals the Dolos row for `51fa3779...` (289), `8230f33c...` and `3abda97c...`
+(364), `a83f479c...` and `62c3c131...` (393) and `8fd8ea3d...` (242). In
+the 14 other mainnet updates we have, Shelley and later, the target is the epoch of submission, which is
+why Dolos needs no row for them. The
+remaining rows of `pre_conway_updates`, the pointers' certificates and the 57 rows of
+`pv9_drep_delegs` (51 mainnet and 5 preview accounts cleared, 1 preview account kept) are **not
+verified by us**: the blocks are not reachable. We therefore offer no table of them.
+
+## 10. The fixtures and why they exist
+
+Many of the fixtures in `test_data/` are blocks Pallas once failed on. "Testnet" is the old public
+testnet (magic 1097911063), which today's Haskell replays do not cover.
+
+| Fixture | Pallas | Why |
+|---|---|---|
+| `alonzo9` (mainnet) | 859ba26 | Plutus data encoding |
+| `alonzo10` | #17 | Shelley-era block without the list of invalid transactions |
+| `alonzo11` (mainnet) | #18 | parameter update |
+| `alonzo12` (testnet) | #19 | several scripts in auxiliary data |
+| `alonzo13`, `alonzo17` (mainnet) | #20, #67 | extra entropy set, then neutral (H-48) |
+| `alonzo14` (testnet) | #38 | execution units above 32 bits; empty multi-assets (H-25) |
+| `alonzo15`, `alonzo16` (mainnet) | #64, #66 | MIR certificate, update in Shelley |
+| `alonzo18` (testnet) | #70 | indefinite map in auxiliary data |
+| `alonzo19`, `alonzo20`, `alonzo23` (testnet) | #73, #75, #143 | negative metadata integers, bignums, chunked bytes in data |
+| `alonzo21` (mainnet) | #92 | integers with longer heads than needed (H-29) |
+| `alonzo22` (testnet) | #110 | bodies must be hashed as they came |
+| `alonzo26.header` (preview) | #164 | first block, no previous hash (H-04) |
+| `alonzo27` (testnet) | #178 | pointer overflow (H-11) |
+| `babbage4`, `babbage5` (testnet) | #167, #168 | updates with one cost model only, and with 64-bit costs |
+| `babbage6` to `babbage8` | #196, #202, #216 | indefinite maps, wide integers and bignums in data |
+| `babbage9` (mainnet) | #221 | an inline datum is hashed as it came |
+| `babbage10` | #268 | rational with a 64-bit numerator |
+| `byron5` to `byron7` | #61, #62, #69 | update payload, SSC payload, address attribute outside the CDDL (H-15) |
+| `genesis.block` | #57 | a Byron boundary block (H-50) |
+| `conway1`, `conway2` (early test networks) | #421, #424 | set tag, a draft of the Conway format |
+| `conway3`, `conway4` (early test networks) | #462, #473 | parameters at their extremes; a cost model of two values (H-28) |
+| `conway7.tx` | #692 | size without the validity flag (H-49) |
+| `conway8` (preview) | #713 | the 56-byte pool id (H-90) |
+| `conway9.tx`, `datum-only.tx` | #763, #712 | script data hash with several languages, and with datums only (H-37) |
+| `conway-v11` (mainnet) | #853 | version 11; repeated witnesses (H-22) |
+| `duplicateinput.tx` | #257 | an input listed twice (H-20) |
+| `u5c1` (mainnet) | #487 | redeemers point into sorted inputs |
+| `scriptwit.tx`, `v2script.plutus` | #188, #182 | script hashes |
+| `preprod-5183974`, `preview-4821137` | #802, #845 | nesting depth (H-29) |
+
+`conway5` (#799) is from a development network. The remaining fixtures came with a feature, not a
+failure. None of the blocks above needs an exception by hash or slot: each follows from the rules of
+its version.
+
+## 11. Chain data we need and cannot reach
+
+The shell here reaches GitHub, not a Cardano node or explorer. With a node, the first column is what to
+fetch. A dash is a value no source gave.
+
+| Network | Slot | Hash | What it would settle |
+|---|---|---|---|
+| preview | 12925989 | tx `3ace3bc7f4c5...` (only this much is published) | repeated redeemers (H-24) |
+| preview | 12924758 | - | the same |
+| preview | 27745494 | tx `ddd3f6b502c45d7c9f60f75c79148b70c0bae6e238aafafa1d24e9b7ed228d85` | size limit (H-49) |
+| preview | 96972032 | block `8c21f437fde62128f7dde93f9efc5c6ba7a19b88fe73e1d23cc5e5c6730ed78f` | whether it is on the chain today (H-90) |
+| preview | 16988057, 17020890 | pool `864295fcb8da8782...` | second pool deposit (H-46) |
+| preview | - | tx `89e26414e949af4e2b60d422727a5e2bbf2242276345ccf14802576a20faf135` | return account registered in the same transaction |
+| mainnet | 20095460 | transaction 2 of that block, certificate 0 | that the pointer registers `1332d859dd71f5b1...` (H-11) |
+| mainnet | - | an output to the overlong pointer Dolos lists | the bytes behind it (H-11) |
+| mainnet | 133660800 to 146620799 | a V3 transaction with certificate 7 or 8 | deposits at PV 9 (H-60) |
+| mainnet | 39916800 to 133660799 | a script transaction with an upper bound and no lower one | the closed bound (H-33) |
+| mainnet | 39916800 to 72316799 | a script transaction with a Byron input or output | contexts (H-36) |
+| mainnet | - | tx `deab9ef3...de8a56` (only this much is published) | `serialiseData` (H-36) |
+| mainnet | 133870962 and others | the 32 deregistrations in Dolos's `pv9_drep_delegs` | stale delegations (H-61) |
+| mainnet | November 21, 2025 | the malformed transaction; no hash published | H-90 |
+| mainnet | before 133660800 | a pool certificate with a relay address longer than 4 or 16 bytes, if any | H-27 |
+| mainnet | 192844800 on | script transactions at PV 11 | costs and limits (H-35, H-39) |
+| preprod | - | first blocks of PV 8 and 10 | H-03 |
+| preview | - | first blocks of PV 8 and 10 | H-03 |
+
+Reachable, and useful to other packages: gouroboros has preview transaction `7e329839...294081d` with
+its parents (`ledger/common/script/repro_test.go`, a V3 script using secp256k1), mainnet Byron blocks at
+slots 21601 to 21603, 30240 and 129601 (`ledger/byron/sscstate_real_test.go`), preprod Byron update
+blocks at slots 2163 and 43211 (`update_proposal_real_test.go`), and preprod block 5184855; amaru has
+mainnet transaction `74558bb6...` with its inputs.
+
+## 12. What is still unconfirmed
+
+Behaviour in `quirks` does not depend on any of these.
+
+- Testnet slots of the hard forks (H-03).
+- Relays with bytes to spare (H-27).
+- V3 scripts with Plutus Core 1.0.0 before October 2025 (H-31).
+- Whether a chain signature separates the two Ed25519 implementations (H-3A).
+- The argument limits of PV 11 below that version (H-39): the two versions of the source differ, and no
+  transaction is known that would tell.
+- Which side won on preview in November 2025 (H-90).
+- Everything specific to the retired testnet, beyond the fixtures we have.
+- `cardano-sl`, the node before 2020, was not read. Byron entries rest on the later Haskell ledger, which
+  replays Byron.
+- Private networks: "safe to remove" says nothing about them.

@@ -1,0 +1,48 @@
+namespace pallas.quirks
+
+/// The three numbers of `hex`, and how many bytes they took.
+priv fn read_all(hex: str) -> Option<(u64, u64, u64, u64)> {
+    let data = (try pallas.codec.Bytes.from_hex(hex)).ok().unwrap_or(pallas.codec.Bytes.of([])).into_vec()
+    if read_legacy_pointer_part(data, 0) is .Some(a)
+        && read_legacy_pointer_part(data, a.next) is .Some(b)
+        && read_legacy_pointer_part(data, b.next) is .Some(c) {
+        .Some((a.value, b.value, c.value, c.next))
+    } else {
+        .None
+    }
+}
+
+test "pointer numbers keep their low 64 bits and always end at their last byte" {
+    // A mainnet pointer Dolos knows: slot 20095460, transaction 2, certificate 0.
+    assert read_all("89cac3640200") == .Some((20_095_460, 2, 0, 6))
+    // Leading zero groups change nothing.
+    assert read_all("808089cac364800200") == .Some((20_095_460, 2, 0, 9))
+    // 2^64 - 1, 2^64 and 2^32 as slots.
+    assert read_all("81ffffffffffffffff7f0000") == .Some((std.u64.MAX, 0, 0, 12))
+    assert read_all("828080808080808080000102") == .Some((0, 1, 2, 12))
+    assert read_all("90808080000102") == .Some((4_294_967_296, 1, 2, 7))
+    // 2^85 + 20095460. Pallas 1.5.2 reads this as (2^64 - 1, 1221092, 2), the pointer Dolos has to
+    // hard-code; the bytes here are made up to match it, since the address itself is not at hand.
+    assert read_all("82808080808080808089cac3640200") == .Some((20_095_460, 2, 0, 15))
+    let slot: u64 = 20_095_460
+    assert slot % 0x20_0000 == 1_221_092
+}
+
+test "a truncated pointer is refused at every length" {
+    let data = (try pallas.codec.Bytes.from_hex("82808080808080808089cac3640200")).ok()
+        .unwrap_or(pallas.codec.Bytes.of([])).into_vec()
+    assert data.len() == 15
+    for n in 0..13 { assert read_legacy_pointer_part(data[0..n], 0) == .None }
+    assert read_legacy_pointer_part(data[0..13], 0) == .Some(PointerPart { value: 20_095_460, next: 13 })
+    assert read_legacy_pointer_part(data, 15) == .None
+    assert read_legacy_pointer_part(data, 99) == .None
+}
+
+test "one part out of range clears all three" {
+    let zero = Pointer { slot: 0, tx_index: 0, cert_index: 0 }
+    let top = Pointer { slot: 0xffff_ffff, tx_index: 0xffff, cert_index: 0xffff }
+    assert normalize_pointer(top) == top
+    assert normalize_pointer(Pointer { slot: 0x1_0000_0000, tx_index: 1, cert_index: 2 }) == zero
+    assert normalize_pointer(Pointer { slot: 1, tx_index: 0x1_0000, cert_index: 2 }) == zero
+    assert normalize_pointer(Pointer { slot: 1, tx_index: 2, cert_index: 0x1_0000 }) == zero
+}

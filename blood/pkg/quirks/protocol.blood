@@ -78,11 +78,10 @@ pub fn proposal_may_set_zero_coins_per_utxo_byte(major: u64) -> bool {
 /// `ppuWellFormed` (Conway/PParams.hs:953): `nOpt = 0` may be proposed below version 11. H-66.
 pub fn proposal_may_set_zero_n_opt(major: u64) -> bool { major < 11 }
 
-/// `conwayLedgerTransitionTRC` (Conway/Rules/Ledger.hs:401): from version 10 a withdrawal from a
-/// key-hash account requires the account to be delegated to a DRep. H-63.
-pub fn withdrawals_require_drep_delegation(major: u64) -> bool {
-    major >= 9 && !hardfork_conway_bootstrap_phase(major)
-}
+/// `conwayLedgerTransitionTRC` (Conway/Rules/Ledger.hs:401): at versions 10 and 11 a withdrawal from
+/// a key-hash account requires the account to be delegated to a DRep. Dijkstra drops the rule
+/// (Dijkstra/Rules/Ledger.hs:553). H-63.
+pub fn withdrawals_require_drep_delegation(major: u64) -> bool { major == 10 || major == 11 }
 
 /// `checkDRepRegistered` (Conway/Rules/Deleg.hs:228): at version 9 a vote delegation may name a DRep
 /// nobody registered. H-64.
@@ -95,6 +94,16 @@ pub fn vote_delegation_requires_registered_drep(major: u64) -> bool {
 pub fn pointer_addresses_carry_stake(major: u64) -> bool { major < 9 }
 
 /// `envelopeCheck` plus `validateKESSignature` in ouroboros-consensus: the operational certificate
-/// counter may grow by at most one per block from Babbage on (`Praos/PolyPraos.hs:1078`); under
+/// counter may grow by at most one per block from Babbage on (`Protocol/PolyPraos.hs:1078`); under
 /// TPraos it could jump by any amount (cardano-ledger `TPraos/Rules/OCert.hs:106`). H-53.
 pub fn opcert_counter_step_is_bounded(major: u64) -> bool { major >= 7 }
+
+/// The network magic of a retired staging network, the only one with exempt slots.
+pub const STAGING_MAGIC: u64 = 633_343_913
+
+/// `nullUpdateExemptions` (byron Update/Validation/Registration.hs:400): a Byron update proposal
+/// that changes nothing is refused, except at these two slots of one staging network. The only
+/// exemption by slot in the ledger source. H-80.
+pub fn null_update_is_exempt(magic: u64, slot: u64) -> bool {
+    magic == STAGING_MAGIC && (slot == 969_188 || slot == 1_915_231)
+}

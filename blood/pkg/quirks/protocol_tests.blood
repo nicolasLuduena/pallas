@@ -23,7 +23,7 @@ test "protocol gates switch at the version the ledger switches at" {
     check_range("closed bound", 0, 8) { v => plutus_upper_only_interval_is_closed(v) }
     check_range("zero utxo cost", 9, 9) { v => proposal_may_set_zero_coins_per_utxo_byte(v) }
     check_range("zero nopt", 0, 10) { v => proposal_may_set_zero_n_opt(v) }
-    check_range("withdrawals", 10, 12) { v => withdrawals_require_drep_delegation(v) }
+    check_range("withdrawals", 10, 11) { v => withdrawals_require_drep_delegation(v) }
     check_range("registered drep", 10, 12) { v => vote_delegation_requires_registered_drep(v) }
     check_range("pointers", 0, 8) { v => pointer_addresses_carry_stake(v) }
     check_range("opcert step", 7, 12) { v => opcert_counter_step_is_bounded(v) }
@@ -34,4 +34,11 @@ test "the pool metadata hash gate reads the minor version" {
     assert !restrict_pool_metadata_hash(4, 0)
     assert restrict_pool_metadata_hash(4, 1)
     assert restrict_pool_metadata_hash(5, 0)
+}
+
+test "null updates are exempt at two slots of one network" {
+    assert null_update_is_exempt(STAGING_MAGIC, 969_188)
+    assert null_update_is_exempt(STAGING_MAGIC, 1_915_231)
+    assert !null_update_is_exempt(STAGING_MAGIC, 969_189)
+    assert !null_update_is_exempt(MAINNET_MAGIC, 969_188)
 }

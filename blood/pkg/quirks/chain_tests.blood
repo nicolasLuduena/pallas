@@ -1,0 +1,213 @@
+/// The behaviour this package describes, read off blocks and transactions a network accepted.
+namespace pallas.quirks
+
+/// The bytes of a hex fixture in `../test_data/`.
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    pallas.codec.Bytes.from_hex(std.sys.Fs.read_text("../test_data/$name")?.trim())?.into_vec()
+}
+
+/// Moves into the array at the cursor and on to its item `index`. A set tag is stepped over.
+priv fn item(mut d: pallas.codec.Decoder, data: [u8], index: u64) fails { pallas.codec.Error } {
+    if d.peek(data)? is cbor.Kind.Tag { let _ = d.tag(data)? }
+    let _ = d.array(data)?
+    for _ in 0..index { d.skip(data)? }
+}
+
+/// Moves into the map at the cursor and on to the value of an integer `key`.
+priv fn field(mut d: pallas.codec.Decoder, data: [u8], key: u64) fails { pallas.codec.Error } {
+    let .Some(n) = d.map(data)? else { fail d.error("indefinite map") }
+    for _ in 0..n {
+        if d.u64(data)? == key { return }
+        d.skip(data)?
+    }
+    fail d.error("no field $key")
+}
+
+/// A cursor at the block body of `[era, [header, bodies, witnesses, ..]]`, item `part`.
+priv fn block_part(data: [u8], part: u64) -> pallas.codec.Decoder fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(data)?
+    item(mut d, data, 1)?
+    item(mut d, data, part)?
+    d
+}
+
+/// The items of the definite array at the cursor, each as its bytes in hex.
+priv fn items_hex(d: pallas.codec.Decoder, data: [u8]) -> Vec<str> fails { pallas.codec.Error } {
+    let at = d
+    if at.peek(data)? is cbor.Kind.Tag { let _ = at.tag(data)? }
+    let .Some(n) = at.array(data)? else { fail d.error("indefinite array") }
+    let out: Vec<str> = []
+    for _ in 0..n {
+        let start = at
+        at.skip(data)?
+        out.push(pallas.codec.Bytes.of(at.since(start, data)).to_hex())
+    }
+    out
+}
+
+priv fn distinct(xs: Vec<str>) -> u64 {
+    let seen: Set<str> = Set.new()
+    for x in xs { let _ = seen.insert(x.clone()) }
+    seen.len()
+}
+
+/// The hash of the header of `[era, [header, ..]]`, which is the block's.
+priv fn block_hash(data: [u8]) -> str fails { pallas.codec.Error } {
+    let d = block_part(data, 0)?
+    let start = d
+    d.skip(data)?
+    pallas.crypto.Hasher256.hash(d.since(start, data)).to_hex()
+}
+
+test "H-11: the pointer address in alonzo27.block" {
+    provide { std.sys.Host } {
+        let data = fixture("alonzo27.block")?
+        assert block_hash(data)? == "b045c7766e16ef570d6f0a9f2ac32ab1add2d4ee92d4ec34fd3d5302f8ee84ef"
+        // Transaction 1, output 1, address.
+        let d = block_part(data, 1)?
+        item(mut d, data, 1)?
+        field(mut d, data, 1)?
+        item(mut d, data, 1)?
+        item(mut d, data, 0)?
+        let address = d.definite_bytes(data)?
+        assert address.len() == 219
+        // Type 4, a pointer, on a test network.
+        assert address[0] == 0x40
+
+        let .Some(slot) = read_legacy_pointer_part(address, 29) else { assert false; return }
+        let .Some(tx) = read_legacy_pointer_part(address, slot.next) else { assert false; return }
+        let .Some(cert) = read_legacy_pointer_part(address, tx.next) else { assert false; return }
+        // The first number is 170 bytes long and still ends where the next one starts.
+        assert (slot.next, tx.next, cert.next) == (199, 209, 219)
+        let pointer = Pointer { slot: slot.value, tx_index: tx.value, cert_index: cert.value }
+        assert pointer.slot == std.u64.MAX && pointer.tx_index == std.u64.MAX
+        assert normalize_pointer(pointer) == Pointer { slot: 0, tx_index: 0, cert_index: 0 }
+        assert pointer_may_overflow(decoder_version(.Alonzo))
+    }
+}
+
+test "H-22: repeated key witnesses on mainnet" {
+    provide { std.sys.Host } {
+        // Conway at version 11, three copies of one witness.
+        let data = fixture("conway-v11.block")?
+        assert block_hash(data)? == "d03a37835e9f1ffb70e8a476334c69183ab5491c911faa7ea0d6ba285dd7c8b4"
+        let d = block_part(data, 2)?
+        item(mut d, data, 1)?
+        field(mut d, data, 0)?
+        let witnesses = items_hex(d, data)?
+        assert witnesses.len() == 3 && distinct(witnesses) == 1
+        assert !witnesses_refuse_duplicates(decoder_version(.Conway))
+
+        // Shelley, two copies.
+        let old = fixture("shelley1.block")?
+        assert block_hash(old)? == "7dce9cfd6d44c5eb58eb5200532b3fa04086ee26cbdd712a4dd04f1b1ef90ca5"
+        let e = block_part(old, 2)?
+        item(mut e, old, 3)?
+        field(mut e, old, 0)?
+        let pair = items_hex(e, old)?
+        assert pair.len() == 2 && distinct(pair) == 1
+    }
+}
+
+test "H-20: an input listed twice before Conway" {
+    provide { std.sys.Host } {
+        let data = fixture("duplicateinput.tx")?
+        let d = pallas.codec.Decoder.new(data)?
+        item(mut d, data, 0)?
+        field(mut d, data, 0)?
+        let inputs = items_hex(d, data)?
+        assert distinct(inputs) < inputs.len()
+        assert !set_refuses_duplicates(decoder_version(.Alonzo))
+        assert set_refuses_duplicates(decoder_version(.Conway))
+    }
+}
+
+test "H-24 and H-90: conway8.block has list redeemers and a 56-byte pool id" {
+    provide { std.sys.Host } {
+        let data = fixture("conway8.block")?
+        assert block_hash(data)? == "8c21f437fde62128f7dde93f9efc5c6ba7a19b88fe73e1d23cc5e5c6730ed78f"
+        let w = block_part(data, 2)?
+        item(mut w, data, 0)?
+        field(mut w, data, 5)?
+        assert w.peek(data)? is cbor.Kind.Array
+        assert redeemers_may_be_list(decoder_version(.Conway))
+
+        // Transaction 1, certificate 1: a stake delegation. The network split on its last field.
+        let d = block_part(data, 1)?
+        item(mut d, data, 1)?
+        field(mut d, data, 4)?
+        item(mut d, data, 1)?
+        item(mut d, data, 0)?
+        assert d.u64(data)? == 2
+        d.skip(data)?
+        let pool = d.definite_bytes(data)?
+        assert pool.len() == 56
+        let strict = try pallas.crypto.Hash28.from_slice(pool)
+        assert strict.is_err()
+    }
+}
+
+test "H-23: empty witness lists before Conway" {
+    provide { std.sys.Host } {
+        // Native scripts, in alonzo21.block transaction 110 and alonzo9.block transaction 22.
+        for (name, tx) in [("alonzo21.block", 110u64), ("alonzo9.block", 22u64)] {
+            let data = fixture(name)?
+            let d = block_part(data, 2)?
+            item(mut d, data, tx)?
+            field(mut d, data, 1)?
+            assert d.array(data)? == .Some(0)
+        }
+        assert !witness_fields_must_not_be_empty(decoder_version(.Alonzo))
+    }
+}
+
+test "H-01: headers whose version is ahead of the ledger" {
+    provide { std.sys.Host } {
+        // Mainnet, slot 16233605, a Shelley block: the ledger was at 2 and the header says 3.0.
+        let data = fixture("alonzo16.block")?
+        let d = block_part(data, 0)?
+        item(mut d, data, 0)?
+        // Protocol version: the last two of the 15 fields of a header body up to Alonzo.
+        assert d.array(data)? == .Some(15)
+        d.skip(data)?
+        let slot = d.u64(data)?
+        for _ in 2..13 { d.skip(data)? }
+        assert slot == 16_233_605
+        assert (d.u64(data)?, d.u64(data)?) == (3, 0)
+        assert mainnet_major_at(slot) == 2
+    }
+}
+
+test "H-25: an output with an empty multi-asset map" {
+    provide { std.sys.Host } {
+        let data = fixture("alonzo14.block")?
+        let d = block_part(data, 1)?
+        item(mut d, data, 0)?
+        field(mut d, data, 1)?
+        item(mut d, data, 0)?
+        item(mut d, data, 1)?
+        item(mut d, data, 1)?
+        assert d.map(data)? == .Some(0)
+        assert !multi_asset_refuses_empty(decoder_version(.Alonzo))
+        assert !multi_asset_refuses_empty(decoder_version(.Conway))
+    }
+}
+
+test "H-28: a V1 cost model of two values in a Conway proposal" {
+    provide { std.sys.Host } {
+        let data = fixture("conway4.block")?
+        assert block_hash(data)? == "1240f59bd88d16f4f6e425ae60935926985478965e37b73b5b85276625bcbe82"
+        // Transaction 0, proposal 0, its action, the parameter update, cost models, V1.
+        let d = block_part(data, 1)?
+        item(mut d, data, 0)?
+        field(mut d, data, 20)?
+        item(mut d, data, 0)?
+        item(mut d, data, 2)?
+        item(mut d, data, 2)?
+        field(mut d, data, 18)?
+        field(mut d, data, 0)?
+        assert d.array(data)? == .Some(2)
+        assert !cost_model_length_is_exact(decoder_version(.Conway))
+        assert legacy_cost_model_length(.V1) == .Some(166)
+    }
+}

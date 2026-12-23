@@ -131,8 +131,10 @@ pub fn cons_byte_string_wraps(language: PlutusLanguage) -> bool {
     language == .V1 || language == .V2
 }
 
-/// From version 11 `appendString`, `equalsString` and `encodeUtf8` are charged by UTF-8 bytes
-/// instead of characters, in every language (Default/Builtins.hs:1429, :1458, :1486). H-35.
+/// From version 11 `appendString`, `equalsString` and `encodeUtf8` take a string to have size
+/// `bytes / 4`, rounded down, where `bytes` is its UTF-8 length. Before, its size is its number of
+/// characters. In every language (Default/Builtins.hs:1429, :1458, :1486,
+/// Evaluation/Machine/ExMemoryUsage.hs:329). H-35.
 pub fn strings_are_charged_by_bytes(major: u64) -> bool { major >= 11 }
 
 /// The number of cost model parameters the evaluator knows names for once `major` is in force:
@@ -152,3 +154,52 @@ pub fn cost_model_parameter_count(language: PlutusLanguage, major: u64) -> Optio
 /// evaluator knows: `maxBound` of `Int64`, so using that builtin exhausts any budget. Extra values
 /// at the end are ignored. `tagWithParamNames` (ParamName.hs:88). H-28.
 pub const MISSING_COST_MODEL_PARAMETER: i64 = std.i64.MAX
+
+/// The largest signed integer the arithmetic builtins take, as a two's complement width: values from
+/// `-2^262143` to `2^262143 - 1` (Default/Universe/Cardano.hs). See `integer_arguments_are_bounded`.
+pub const MAX_INTEGER_ARGUMENT_BITS: u64 = 262_144
+
+/// Whether the builtin with this flat tag fails when an integer argument is wider than
+/// `MAX_INTEGER_ARGUMENT_BITS`: the arithmetic and ordering builtins at version 11, and
+/// `consByteString` where it wraps. `equalsInteger` has no limit, and neither has any result.
+/// `ensurableInteger` (Default/Builtins.hs:2538). H-39.
+pub fn integer_arguments_are_bounded(language: PlutusLanguage, tag: u64, major: u64) -> bool {
+    if major != 11 { return false }
+    if tag == 11 { return cons_byte_string_wraps(language) }
+    tag <= 9 && tag != 7
+}
+
+/// The most bytes the builtin with this flat tag takes in a byte string argument from version 11 on;
+/// more makes it fail. `None` for no limit of this kind. For the two signature verifiers and the two
+/// `hashToGroup` it is the message only. Today's source applies the limits at every version
+/// (plutus b0393e61e); the nodes of version 10 and below did not. H-39.
+pub fn byte_string_argument_limit(tag: u64, major: u64) -> Option<u64> {
+    if major < 11 { return .None }
+    match tag {
+        // appendByteString to indexByteString, without lengthOfByteString
+        10 | 11 | 12 | 14 => .Some(65_536),
+        // comparisons, sha2_256, sha3_256, blake2b_256, verifyEd25519Signature
+        15 | 16 | 17 | 18 | 19 | 20 | 21 => .Some(65_536),
+        // decodeUtf8, verifySchnorrSecp256k1Signature, hashToGroup in G1 and G2
+        25 | 53 | 60 | 67 => .Some(65_536),
+        // keccak_256, blake2b_224, byteStringToInteger
+        71 | 72 | 74 => .Some(65_536),
+        // and, or, xor, complement, readBit, countSetBits, findFirstSetBit, ripemd_160
+        75 | 76 | 77 | 78 | 79 | 84 | 85 | 86 => .Some(65_536),
+        // writeBits
+        80 => .Some(4_096),
+        _ => .None,
+    }
+}
+
+/// From version 11 `constrData` fails unless its tag is in `0..2^64` (Default/Builtins.hs:1639, plutus
+/// 6ce5fe508). Before, any integer was accepted. H-39.
+pub fn constr_data_tag_must_fit_u64(major: u64) -> bool { major >= 11 }
+
+/// From version 11 the two BLS `scalarMul` builtins fail on a scalar wider than 512 bytes in two's
+/// complement (Crypto/BLS12_381/G1.hs:124). The multi-scalar ones always had that limit. H-39.
+pub fn bls_scalar_is_bounded(major: u64) -> bool { major >= 11 }
+
+/// From version 11 `shiftByteString` and `rotateByteString` fail on a distance outside `i64`. Before,
+/// any integer was accepted. plutus 6ce5fe508. H-39.
+pub fn shift_distance_must_fit_i64(major: u64) -> bool { major >= 11 }

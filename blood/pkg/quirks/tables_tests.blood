@@ -28,6 +28,30 @@ test "decoder gates per era" {
     assert eras_where { v => cost_model_length_is_exact(v) } == "11111100"
 }
 
+test "argument limits start at version 11" {
+    let bounded: str = ""
+    let limited: str = ""
+    for tag in 0..106 {
+        if integer_arguments_are_bounded(.V3, tag, 11) { bounded.push("$tag ") }
+        if byte_string_argument_limit(tag, 11) is .Some(n) {
+            limited.push(if n == 65_536 { "$tag " } else { "$tag:$n " })
+        }
+        assert !integer_arguments_are_bounded(.V1, tag, 10)
+        assert !integer_arguments_are_bounded(.V3, tag, 12)
+        assert byte_string_argument_limit(tag, 10) == .None
+        assert byte_string_argument_limit(tag, 12) == byte_string_argument_limit(tag, 11)
+    }
+    // The builtins whose denotation takes `CInteger`, then `CByteString`, in plutus 6ce5fe508.
+    assert bounded == "0 1 2 3 4 5 6 8 9 "
+    assert limited == "10 11 12 14 15 16 17 18 19 20 21 25 53 60 67 71 72 74 75 76 77 78 79 80:4096 84 85 86 "
+    assert integer_arguments_are_bounded(.V1, 11, 11) && integer_arguments_are_bounded(.V2, 11, 11)
+    for major in 0..13 {
+        assert constr_data_tag_must_fit_u64(major) == (major >= 11)
+        assert bls_scalar_is_bounded(major) == (major >= 11)
+        assert shift_distance_must_fit_i64(major) == (major >= 11)
+    }
+}
+
 /// The builtins of `language` first available at `major`, as `from-to` tag ranges.
 priv fn introduced(language: PlutusLanguage, major: u64) -> str {
     let out: str = ""
