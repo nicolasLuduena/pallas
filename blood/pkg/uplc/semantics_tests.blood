@@ -199,8 +199,94 @@ test "byte strings beyond 65536 bytes" {
         assert call_with(c.0, .V3, 12, c.3, [c.1], most, a)? != long
         assert (c.0, c.1, call_with(c.0, .V3, 12, c.3, [c.1], more, a)? == long) == (c.0, c.1, c.2)
     }
-    // The bound is the same in every variant.
+    // Version 10 and below had no such limit: Default/Builtins.hs in plutus 1.45.0.0 takes plain
+    // byte strings throughout.
     for v in VARIANTS {
-        assert call_with(.Sha2_256, v.1, v.2, "b", [0], more, a)? == "sha2_256 unlifting: byte string too long"
+        for c in byte_arguments() {
+            if c.2 && c.0.is_available_in(v.1, v.2) {
+                let refused = call_with(c.0, v.1, v.2, c.3, [c.1], more, a)? == "${c.0.name()} unlifting: byte string too long"
+                assert refused == (v.2 >= 11)
+            }
+        }
+    }
+    let ok: Vec<u8> = Vec.filled(4096, 1)
+    let block = a.byte_string(ok)
+    ok.push(1)
+    let past = a.byte_string(ok)
+    for pv in [10u64, 11, 12] {
+        assert call_with(.WriteBits, .V3, pv, "blt", [0], block, a)?.len() == 1 + 2 * 4096
+        assert (call_with(.WriteBits, .V3, pv, "blt", [0], past, a)? == "writeBits: input too long") == (pv >= 11)
+    }
+}
+
+test "shifts and rotations by integers beyond 64 bits" {
+    // An `Integer` before version 11 and an `Int` from then on.
+    let wide = "integer does not fit 64 bits"
+    let two64 = "18446744073709551616"
+    let cases: Vec<(str, str, str, str)> = [
+        ("shiftByteString", "#8001", "$two64", "#0000")
+        ("shiftByteString", "#8001", "-$two64", "#0000")
+        ("shiftByteString", "#", "$two64", "#")
+        ("rotateByteString", "#8001", "$two64", "#8001")
+        ("rotateByteString", "#8001", "18446744073709551617", "#0003")
+        ("rotateByteString", "#8001", "-18446744073709551617", "#c000")
+        ("rotateByteString", "#800100", "18446744073709551617", "#010002")
+        ("rotateByteString", "#", "$two64", "#")
+    ]
+    for c in cases {
+        let call = "[(builtin ${c.0}) (con bytestring ${c.1}) (con integer ${c.2})]"
+        assert result_at(call, .V3, 10)? == c.3
+        for pv in [11u64, 12] { assert result_at(call, .V3, pv)? == "${c.0} unlifting: $wide" }
+    }
+    // These two took an `Int` all along.
+    for pv in [9u64, 10, 11, 12] {
+        assert result_at("[(builtin indexByteString) (con bytestring #80) (con integer $two64)]", .V3, pv)? == "indexByteString unlifting: $wide"
+        assert result_at("[(builtin sliceByteString) (con integer 0) (con integer $two64) (con bytestring #80)]", .V3, pv)? == "sliceByteString unlifting: $wide"
+        assert result_at("[(builtin readBit) (con bytestring #80) (con integer $two64)]", .V3, pv)? == "readBit unlifting: $wide"
+    }
+}
+
+test "constrData tags beyond 64 bits" {
+    let cases: Vec<(str, str)> = [
+        ("-1", "Constr -1 []"), ("18446744073709551616", "Constr 18446744073709551616 []")
+    ]
+    for v in VARIANTS {
+        for c in cases {
+            let made = "[(builtin constrData) (con integer ${c.0}) (con (list data) [])]"
+            let refused = "constrData unlifting: constructor tag does not fit 64 bits"
+            if v.2 < 11 {
+                assert result_at(made, v.1, v.2)? == c.1
+                assert result_at("[(force (force (builtin fstPair))) [(builtin unConstrData) $made]]", v.1, v.2)? == c.0
+                assert result_at("[(builtin equalsData) $made $made]", v.1, v.2)? == "True"
+            } else {
+                assert result_at(made, v.1, v.2)? == refused
+            }
+        }
+        for tag in ["0", "18446744073709551615"] {
+            assert result_at("[(builtin constrData) (con integer $tag) (con (list data) [])]", v.1, v.2)? == "Constr $tag []"
+        }
+    }
+    // Such a value can be written, but nothing reads it back.
+    let out = result_at("[(builtin serialiseData) [(builtin constrData) (con integer -1) (con (list data) [])]]", .V3, 10)?
+    assert out == "#d866822080"
+}
+
+test "scalars of any size before version 11" {
+    // Of 512 bytes from then on. The multiple of a point does not change with the order of the group.
+    let order = std.bigint.BigInt.parse_radix(GROUP_ORDER, 16)?
+    let big = std.bigint.BigInt.shl(order, 4096)
+    let calls: Vec<(str, str)> = [
+        ("bls12_381_G1", "0x97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb")
+        ("bls12_381_G2", "0x93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8")
+    ]
+    for c in calls {
+        for more in [0i64, 1, 5] {
+            let k = std.bigint.BigInt.add(big, std.bigint.BigInt.from_i64(more))
+            let point = "(con ${c.0}_element ${c.1})"
+            let call = "[(builtin ${c.0}_equal) [(builtin ${c.0}_scalarMul) (con integer ${k.to_str()}) $point] [(builtin ${c.0}_scalarMul) (con integer $more) $point]]"
+            for pv in [9u64, 10] { assert result_at(call, .V3, pv)? == "True" }
+            for pv in [11u64, 12] { assert result_at(call, .V3, pv)?.starts_with("${c.0}_scalarMul: ") }
+            assert result_at(call.replace("(con integer ${k.to_str()})", "(con integer -${k.to_str()})"), .V3, 10)? == (if more == 0 { "True" } else { "False" })
+        }
     }
 }

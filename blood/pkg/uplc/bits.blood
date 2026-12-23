@@ -3,8 +3,6 @@ namespace pallas.uplc
 
 /// `integerToByteString` and `replicateByte` build at most this many bytes.
 const MAX_OUTPUT_LEN: i64 = 8192
-/// `writeBits` takes at most this many bytes.
-const MAX_WRITE_BITS_LEN: u64 = 4096
 
 priv const HEX: [u8; 16] = b"0123456789abcdef"
 

@@ -303,12 +303,31 @@ fn damaged(seed: u64, manifest: &str, count: u64) {
     }
 }
 
+/// Appends what amaru makes of the script in the last column: `same` when it decodes and encodes back
+/// to the same bytes, `differs` when it encodes otherwise, or `err`.
+fn scripts(file: &str) {
+    for line in std::fs::read_to_string(file).unwrap().lines() {
+        let f: Vec<_> = line.split('\t').collect();
+        let lang = match f[1] { "1" => PlutusVersion::V1, "2" => PlutusVersion::V2, _ => PlutusVersion::V3 };
+        let script = hex::decode(f[f.len() - 1]).unwrap();
+        // The head of the CBOR byte string around the program.
+        let head = match script[0] { 0x40..=0x57 => 1, 0x58 => 2, 0x59 => 3, 0x5a => 5, _ => panic!("head") };
+        let arena = Arena::new();
+        let out = match flat::decode_strict::<DeBruijn>(&arena, &script[head..], lang, f[2].parse().unwrap()) {
+            Ok(p) => if flat::encode(p).unwrap() == script[head..] { "same" } else { "differs" },
+            Err(_) => "err",
+        };
+        println!("{}\t{out}\t{}", f[..f.len() - 1].join("\t"), f[f.len() - 1]);
+    }
+}
+
 fn generate() {
     std::panic::set_hook(Box::new(|i| if i.to_string().contains("program") { eprintln!("{i}") }));
     let words: Vec<String> = std::env::args().skip(1).collect();
     if words[0] == "flat" {
         return damaged(words[1].parse().unwrap(), &words[2], words[3].parse().unwrap());
     }
+    if words[0] == "scripts" { return scripts(&words[1]); }
     let args: Vec<u64> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
     let mut r = Rng(args[0]);
     for (name, forces, kinds) in BUILTINS {

@@ -82,7 +82,7 @@ priv fn call_bls(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mach
             let k = want_int(f, args[0])?
             let x = want_g1(f, args[1])?
             charge(mut m, f, int_words(m.arena, k), G1_WORDS, 0, 0)?
-            let p = m.arena.g1[x].scalar_mul(m.arena.big_int(k)) catch { e => return bls_failed(f, e)? }
+            let p = m.arena.g1[x].scalar_mul(scalar_of(m, k)) catch { e => return bls_failed(f, e)? }
             con(g1_con(mut m.arena, move p))
         }
         .Bls12_381G1Compress => {
@@ -97,7 +97,7 @@ priv fn call_bls(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mach
             con(g1_con(mut m.arena, move p))
         }
         .Bls12_381G1HashToGroup => {
-            let msg = want_bytes(f, args[0])?
+            let msg = want_bytes(m, f, args[0])?
             let dst = want_long_bytes(f, args[1])?
             charge(mut m, f, bytes_size(m, msg), bytes_size(m, dst), 0, 0)?
             let p = pallas.bls12_381.G1.hash_to_group(m.arena.view(msg), m.arena.view(dst)) catch { e => return bls_failed(f, e)? }
@@ -119,7 +119,7 @@ priv fn call_bls(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mach
             let k = want_int(f, args[0])?
             let x = want_g2(f, args[1])?
             charge(mut m, f, int_words(m.arena, k), G2_WORDS, 0, 0)?
-            let p = m.arena.g2[x].scalar_mul(m.arena.big_int(k)) catch { e => return bls_failed(f, e)? }
+            let p = m.arena.g2[x].scalar_mul(scalar_of(m, k)) catch { e => return bls_failed(f, e)? }
             con(g2_con(mut m.arena, move p))
         }
         .Bls12_381G2Compress => {
@@ -134,7 +134,7 @@ priv fn call_bls(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mach
             con(g2_con(mut m.arena, move p))
         }
         .Bls12_381G2HashToGroup => {
-            let msg = want_bytes(f, args[0])?
+            let msg = want_bytes(m, f, args[0])?
             let dst = want_long_bytes(f, args[1])?
             charge(mut m, f, bytes_size(m, msg), bytes_size(m, dst), 0, 0)?
             let p = pallas.bls12_381.G2.hash_to_group(m.arena.view(msg), m.arena.view(dst)) catch { e => return bls_failed(f, e)? }
@@ -186,6 +186,17 @@ priv fn call_bls(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mach
             con(g2_con(mut m.arena, move sum))
         }
     }
+}
+
+/// The order of both groups.
+priv const GROUP_ORDER: str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"
+
+/// A scalar for `scalarMul`. It may have any size below protocol version 11, so one the group
+/// operations would refuse is reduced first; the product stays the same.
+priv fn scalar_of(m: Machine, k: Con) -> std.bigint.BigInt {
+    let n = m.arena.big_int(k)
+    if pallas.quirks.bls_scalar_is_bounded(m.protocol_version) || pallas.bls12_381.scalar_in_bounds(n) { return n }
+    std.bigint.BigInt.rem(n, std.bigint.BigInt.parse_radix(GROUP_ORDER, 16) ?? n) ?? n
 }
 
 /// The scalars that have one of `points` points to go with. The longer list is cut, but a scalar

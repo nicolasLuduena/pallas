@@ -348,6 +348,17 @@ Gates are per era (H-02). "Seen" lists fixtures that exercise the lenient side.
   every version and says so (`runtime.rs:367`).
 - Status: confirmed in the source. No transaction on chain that depends on it is known.
 
+### H-3B The cost models on chain are not the ones in the sources
+- Rule: the default cost model in the Plutus sources is what scripts cost.
+- Really: the models voted in for PV 11 (V1 and V2 with 332 values, V3 with 350) have the numbers of plutus
+  1.63.0.0. The sources have since raised `insertCoin`, `unionValue`, `unValueData` and `scaleValue`, and the
+  conformance suite expects the raised ones. Always price with the protocol parameters in force.
+- Source: preprod transactions `3e1b4d54...` (PV 11) and `b52f0228...` (V3 with 297 values, PV 10), committed in
+  `pkg/uplc/vectors/chain-cost-models.tsv`; plutus `cost-model/data/builtinCostModel{D,E}.json` at 1.63.0.0
+  and at ec30ff5. Port: `Context.new` against `Context.with_shipped_costs`.
+- Pallas: **wrong at every version**: it evaluates with numbers built into `amaru-uplc`.
+- Status: confirmed on preprod. Mainnet has lists of the same lengths; their values were not compared.
+
 ### H-3A Ed25519 in scripts
 - `verifyEd25519Signature` used `ed25519-donna` in V1 and V2 below PV 9 (variant A) and libsodium
   otherwise, until plutus 7cc069b3f (February 2025) moved everything to libsodium. The commit does not

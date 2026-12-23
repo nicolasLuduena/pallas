@@ -2,10 +2,6 @@
 /// are checked only once a builtin has all of them, and a call is paid for before it runs.
 namespace pallas.uplc
 
-/// The longest byte string most builtins accept (`CByteString`).
-const MAX_BYTES_ARG: u64 = 65_536
-/// Integers most arithmetic accepts in variants D and E: within `[-2^262143, 2^262143)`.
-const MAX_INT_ARG_BITS: u64 = 262_143
 /// Most indices `multiIndexArray` accepts.
 const MAX_INDEX_COUNT: u64 = 1024
 
@@ -26,10 +22,11 @@ priv fn want_int(f: Builtin, v: Val) -> Con fails { MachineError } {
     if c is .Small(_) | .Big(_) { c } else { unlift(f, "expected an integer")? }
 }
 
-/// An integer that variants D and E check against `CInteger`'s bounds.
+/// An integer that protocol version 11 checks against the bounds of `CInteger`.
 priv fn want_bounded_int(m: Machine, f: Builtin, v: Val) -> Con fails { MachineError } {
     let c = want_int(f, v)?
-    if c is .Big(at) && m.semantics is .D | .E && !in_signed_range(m.arena.ints[at.to_u64()], MAX_INT_ARG_BITS) {
+    if c is .Big(at) && pallas.quirks.integer_arguments_are_bounded(m.language, f.tag(), m.protocol_version)
+        && !in_signed_range(m.arena.ints[at.to_u64()], pallas.quirks.MAX_INTEGER_ARGUMENT_BITS - 1) {
         return unlift(f, "integer out of bounds")?
     }
     c
@@ -37,6 +34,20 @@ priv fn want_bounded_int(m: Machine, f: Builtin, v: Val) -> Con fails { MachineE
 
 priv fn want_i64(f: Builtin, v: Val) -> i64 fails { MachineError } {
     if want_int(f, v)? is .Small(n) { n } else { unlift(f, "integer does not fit 64 bits")? }
+}
+
+/// How far to shift or rotate `len` bytes. Below protocol version 11 it may be any integer; one
+/// that does not fit an `i64` becomes one that does and has the same effect.
+priv fn want_distance(m: Machine, f: Builtin, v: Val, len: u64) -> i64 fails { MachineError } {
+    let n = want_int(f, v)?
+    if n is .Small(by) { return by }
+    if pallas.quirks.shift_distance_must_fit_i64(m.protocol_version) {
+        return unlift(f, "integer does not fit 64 bits")?
+    }
+    if f is .ShiftByteString || len == 0 { return std.i64.MAX }
+    let turn = std.bigint.BigInt.rem(m.arena.big_int(n), std.bigint.BigInt.from_u64(len * 8)) ?? std.bigint.BigInt.zero()
+    let small = try turn.to_i64_checked()
+    if small is .Ok(by) { by } else { 0 }
 }
 
 priv fn want_byte(f: Builtin, v: Val) -> u8 fails { MachineError } {
@@ -50,9 +61,14 @@ priv fn want_long_bytes(f: Builtin, v: Val) -> Con fails { MachineError } {
     if c is .Bytes { .. } { c } else { unlift(f, "expected a byte string")? }
 }
 
-priv fn want_bytes(f: Builtin, v: Val) -> Con fails { MachineError } {
+/// A byte string, which from protocol version 11 on may not be too long (`CByteString`).
+priv fn want_bytes(m: Machine, f: Builtin, v: Val) -> Con fails { MachineError } {
     let c = want_long_bytes(f, v)?
-    if c is .Bytes { from: _, len } && len > MAX_BYTES_ARG { return unlift(f, "byte string too long")? }
+    if c is .Bytes { from: _, len } {
+        if pallas.quirks.byte_string_argument_limit(f.tag(), m.protocol_version) is .Some(most) {
+            if len > most { return unlift(f, "byte string too long")? }
+        }
+    }
     c
 }
 
@@ -116,10 +132,10 @@ priv fn charge(mut m: Machine, f: Builtin, x: i64, y: i64, z: i64, u: i64) fails
 
 priv fn bytes_size(m: Machine, c: Con) -> i64 { byte_words(m.arena.view(c).len()) }
 
-/// Strings are measured in characters up to variant C, and in bytes over four after it.
+/// Strings are measured in characters, and in bytes over four from protocol version 11 on.
 priv fn string_size(m: Machine, c: Con) -> i64 {
     let s = m.arena.view(c)
-    if m.semantics is .A | .B | .C { char_count(s) } else { size_of_len(s.len() / 4) }
+    if pallas.quirks.strings_are_charged_by_bytes(m.protocol_version) { size_of_len(s.len() / 4) } else { char_count(s) }
 }
 
 /// The size from which a call to `f`, linear in that size, costs more than what is left. Nothing
@@ -207,16 +223,16 @@ priv fn concat(m: Machine, x: Con, y: Con) -> Vec<u8> {
 priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { MachineError } {
     match f {
         .AppendByteString => {
-            let x = want_bytes(f, args[0])?
-            let y = want_bytes(f, args[1])?
+            let x = want_bytes(m, f, args[0])?
+            let y = want_bytes(m, f, args[1])?
             charge(mut m, f, bytes_size(m, x), bytes_size(m, y), 0, 0)?
             bytes_val(mut m, concat(m, x, y))
         }
         .ConsByteString => {
             // V1 and V2 take any integer modulo 256; later languages refuse what is not a byte.
-            let strict = m.semantics is .C | .E | .G
+            let strict = !pallas.quirks.cons_byte_string_wraps(m.language)
             let n = if strict { Con.Small(want_byte(f, args[0])?.to_i64()) } else { want_bounded_int(m, f, args[0])? }
-            let b = want_bytes(f, args[1])?
+            let b = want_bytes(m, f, args[1])?
             charge(mut m, f, int_words(m.arena, n), bytes_size(m, b), 0, 0)?
             let head: u8 = if n is .Small(v) { v.to_u8() } else { m.arena.big_int(n).to_u64_wrapping().to_u8() }
             let out: Vec<u8> = [head]
@@ -226,7 +242,7 @@ priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Ma
         .SliceByteString => {
             let start = want_i64(f, args[0])?
             let n = want_i64(f, args[1])?
-            let b = want_bytes(f, args[2])?
+            let b = want_bytes(m, f, args[2])?
             charge(mut m, f, 1, 1, bytes_size(m, b), 0)?
             let .Bytes { from, len } = b else { return unlift(f, "expected a byte string")? }
             let skip = std.num.min(std.num.max(start, 0).to_u64(), len)
@@ -239,7 +255,7 @@ priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Ma
             int_val(m.arena.view(b).len().to_i64())
         }
         .IndexByteString => {
-            let b = want_bytes(f, args[0])?
+            let b = want_bytes(m, f, args[0])?
             let i = want_i64(f, args[1])?
             charge(mut m, f, bytes_size(m, b), 1, 0, 0)?
             let s = m.arena.view(b)
@@ -247,8 +263,8 @@ priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Ma
             int_val(s[i.to_u64()].to_i64())
         }
         .EqualsByteString | .LessThanByteString | .LessThanEqualsByteString => {
-            let x = want_bytes(f, args[0])?
-            let y = want_bytes(f, args[1])?
+            let x = want_bytes(m, f, args[0])?
+            let y = want_bytes(m, f, args[1])?
             charge(mut m, f, bytes_size(m, x), bytes_size(m, y), 0, 0)?
             let order = m.arena.view(x).cmp(m.arena.view(y))
             bool_val(match f {
@@ -258,7 +274,7 @@ priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Ma
             })
         }
         .Sha2_256 | .Sha3_256 | .Blake2b_256 | .Blake2b_224 | .Keccak_256 | .Ripemd_160 => {
-            let b = want_bytes(f, args[0])?
+            let b = want_bytes(m, f, args[0])?
             charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
             bytes_val(mut m, digest(f, m.arena.view(b)))
         }
@@ -287,7 +303,7 @@ priv fn call_bytes(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Ma
             con(.Bytes { from, len })
         }
         _ => {
-            let b = want_bytes(f, args[0])?
+            let b = want_bytes(m, f, args[0])?
             charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
             let .Bytes { from, len } = b else { return unlift(f, "expected a byte string")? }
             if !m.arena.view(b).is_valid_utf8() { return failed(f, "invalid UTF-8")? }
@@ -311,7 +327,7 @@ priv fn call_verify(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { M
     let key = want_long_bytes(f, args[0])?
     // Only ECDSA takes its message, a hash, at any length; it fails below unless that is 32.
     let ecdsa = f is .VerifyEcdsaSecp256k1Signature
-    let msg = if ecdsa { want_long_bytes(f, args[1])? } else { want_bytes(f, args[1])? }
+    let msg = if ecdsa { want_long_bytes(f, args[1])? } else { want_bytes(m, f, args[1])? }
     let sig = want_long_bytes(f, args[2])?
     charge(mut m, f, bytes_size(m, key), bytes_size(m, msg), bytes_size(m, sig), 0)?
     let k = m.arena.view(key)
@@ -410,7 +426,11 @@ priv fn call_data(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mac
         }
         .ConstrData => {
             let node = data_constr(mut m.arena, want_int(f, args[0])?, want_list_of(f, args[1], TY_DATA)?)
-            if node is .DataConstrBig { .. } { return unlift(f, "constructor tag does not fit 64 bits")? }
+            if node is .DataConstrBig { .. } {
+                if pallas.quirks.constr_data_tag_must_fit_u64(m.protocol_version) {
+                    return unlift(f, "constructor tag does not fit 64 bits")?
+                }
+            }
             charge(mut m, f, 1, 1, 0, 0)?
             con(node)
         }
@@ -522,14 +542,14 @@ priv fn call_bits(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mac
         }
         .ByteStringToInteger => {
             let big_endian = want_bool(f, args[0])?
-            let b = want_bytes(f, args[1])?
+            let b = want_bytes(m, f, args[1])?
             charge(mut m, f, 1, bytes_size(m, b), 0, 0)?
             con(m.arena.integer(natural_of(m.arena.view(b), big_endian)))
         }
         .AndByteString | .OrByteString | .XorByteString => {
             let pad = want_bool(f, args[0])?
-            let x = want_bytes(f, args[1])?
-            let y = want_bytes(f, args[2])?
+            let x = want_bytes(m, f, args[1])?
+            let y = want_bytes(m, f, args[2])?
             charge(mut m, f, 1, bytes_size(m, x), bytes_size(m, y), 0)?
             let op: BitOp = match f {
                 .AndByteString => .And
@@ -539,14 +559,14 @@ priv fn call_bits(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mac
             bytes_val(mut m, combine_bytes(op, pad, m.arena.view(x), m.arena.view(y)))
         }
         .ComplementByteString => {
-            let b = want_bytes(f, args[0])?
+            let b = want_bytes(m, f, args[0])?
             charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
             let out = std.slice.to_vec(m.arena.view(b))
             for c in mut out { c = ~c }
             bytes_val(mut m, out)
         }
         .ReadBit => {
-            let b = want_bytes(f, args[0])?
+            let b = want_bytes(m, f, args[0])?
             let i = want_i64(f, args[1])?
             charge(mut m, f, bytes_size(m, b), 1, 0, 0)?
             bool_val(read_bit(m.arena.view(b), i) catch { e => return failed(f, e.msg)? })
@@ -556,7 +576,9 @@ priv fn call_bits(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mac
             let head = want_list_of(f, args[1], TY_INTEGER)?
             let bit = want_bool(f, args[2])?
             charge(mut m, f, bytes_size(m, b), size_of_len(m.arena.list_len(head)), 1, 0)?
-            if m.arena.view(b).len() > MAX_WRITE_BITS_LEN { return failed(f, "input too long")? }
+            if pallas.quirks.byte_string_argument_limit(f.tag(), m.protocol_version) is .Some(most) {
+                if m.arena.view(b).len() > most { return failed(f, "input too long")? }
+            }
             let out = std.slice.to_vec(m.arena.view(b))
             let p = head
             while p != NIL {
@@ -577,13 +599,13 @@ priv fn call_bits(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mac
         }
         .ShiftByteString | .RotateByteString => {
             let b = want_long_bytes(f, args[0])?
-            let by = want_i64(f, args[1])?
+            let by = want_distance(m, f, args[1], m.arena.view(b).len())?
             charge(mut m, f, bytes_size(m, b), 1, 0, 0)?
             let s = m.arena.view(b)
             bytes_val(mut m, if f is .ShiftByteString { shift_bytes(s, by) } else { rotate_bytes(s, by) })
         }
         .CountSetBits | .FindFirstSetBit => {
-            let b = want_bytes(f, args[0])?
+            let b = want_bytes(m, f, args[0])?
             charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
             let s = m.arena.view(b)
             int_val(if f is .CountSetBits { count_set_bits(s) } else { find_first_set_bit(s) })

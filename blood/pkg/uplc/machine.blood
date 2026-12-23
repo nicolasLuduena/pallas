@@ -93,7 +93,8 @@ priv struct Machine {
     links: Vec<Link>
     frames: Vec<Frame>
     costs: CostModel
-    semantics: pallas.quirks.SemanticsVariant
+    language: pallas.quirks.PlutusLanguage
+    protocol_version: u64
     cases: CaseMode
     counting: bool
     /// What is left, or what was spent when counting.

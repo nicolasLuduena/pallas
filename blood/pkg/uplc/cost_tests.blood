@@ -221,3 +221,38 @@ test "two builtins were priced by other sizes before version 9" {
         }
     }
 }
+
+test "the cost models voted in on preprod" {
+    // The parameter updates of two transactions, one per version: vectors/chain-cost-models.tsv.
+    provide { std.sys.Host } {
+        let seen: Vec<u64> = []
+        for line in std.sys.Fs.read_text("pkg/uplc/vectors/chain-cost-models.tsv")?.trim().lines() {
+            let f = line.split("\t")
+            let params: Vec<i64> = []
+            for n in f[3].split(",") { params.push(std.num.parse_i64(n)?) }
+            assert params.len() == std.num.parse_u64(f[2])?
+            let l: pallas.quirks.PlutusLanguage = match f[1] { "1" => .V1, "2" => .V2, _ => .V3 }
+            let pv: u64 = if params.len() == 297 { 10 } else { 11 }
+            assert pallas.quirks.cost_model_parameter_count(l, pv) == .Some(params.len())
+            seen.push(params.len())
+            // The chain has the numbers of the Plutus sources, nothing for later builtins, and four
+            // builtins as plutus 1.63.0.0 priced them; the sources have raised those since.
+            let shipped = CostModel.shipped(pallas.quirks.semantics_variant(l, pv))
+            let m = CostModel.from_params(l, pv, params)
+            if pv == 10 {
+                assert price_differences(m, shipped) == names_between(87, 106)
+            } else {
+                let later: Vec<str> = ["insertCoin", "unionValue", "unValueData", "scaleValue"]
+                for name in names_between(101, 106) { later.push(name.clone()) }
+                assert price_differences(m, shipped) == later
+                assert m.call(.InsertCoin, 1, 1, 1, 3) == ExBudget { cpu: 356924 + 18413 * 3, mem: 45 + 21 * 3 }
+                assert m.call(.UnionValue, 2, 3, 0, 0) == ExBudget { cpu: 1000 + 172116 * 2 + 183150 * 3 + 6 * 6, mem: 24 + 21 * 5 }
+                assert m.call(.UnValueData, 5, 0, 0, 0) == ExBudget { cpu: 1000 + 95933 * 5 + 25, mem: 1 + 11 * 5 }
+                assert m.call(.ScaleValue, 2, 5, 0, 0) == ExBudget { cpu: 1000 + 277577 * 5, mem: 12 + 21 * 5 }
+            }
+            // Builtins without numbers cannot be paid for.
+            assert m.call(.DropPolicies, 1, 1, 0, 0) == ExBudget { cpu: std.i64.MAX, mem: std.i64.MAX }
+        }
+        assert seen == [332, 332, 350, 297]
+    }
+}

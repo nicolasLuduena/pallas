@@ -57,7 +57,8 @@ pub fn Program.eval(move p: Program, ctx: Context, budget: Budget) -> Evaluation
         arena: std.mem.replace(mut p.arena, Arena.new())
         envs: [], fields: [], links: [], frames: []
         costs: ctx.costs.clone()
-        semantics: pallas.quirks.semantics_variant(ctx.language, ctx.protocol_version)
+        language: ctx.language
+        protocol_version: ctx.protocol_version
         cases: case_mode(ctx.protocol_version, version)
         counting: budget is .Counting
         budget: limit

@@ -11,6 +11,9 @@ priv fn wrap_flat(flat: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     if flat.len() < 24 {
         b.push_byte(0x40 + flat.len().to_u8())
+    } else if flat.len() < 256 {
+        b.push_byte(0x58)
+        b.push_byte(flat.len().to_u8())
     } else {
         b.push_byte(0x59)
         b.push_u16_be(flat.len().to_u16())
@@ -297,4 +300,60 @@ test "Pallas: phase-2 evaluator" {
 test "arguments that are not data" {
     let p = decode_script(script_of("(program 1.0.0 (lam x x))")?, .V1, 9)?
     assert (try p.run_script(Context.with_shipped_costs(.V1, 9)?, .Counting, [[0xff]])).is_err()
+}
+
+priv fn language_named(n: str) -> pallas.quirks.PlutusLanguage {
+    match n { "1" => .V1, "2" => .V2, _ => .V3 }
+}
+
+test "scripts taken from the chain" {
+    // Every distinct script of a few blocks per protocol version, most of them mainnet's.
+    provide { std.sys.Host } {
+        let seen: Map<str, u64> = Map.new()
+        for line in std.sys.Fs.read_text("pkg/uplc/vectors/chain-scripts.tsv")?.trim().lines() {
+            let f = line.split("\t")
+            let l = language_named(f[1])
+            let pv = std.num.parse_u64(f[2])?
+            let script = hex(f[8])?
+            // The hash the script is known by, which covers its language and all its bytes.
+            let tagged: Vec<u8> = [f[1].byte(0) - '0']
+            tagged.append_copy(script)
+            assert std.enc.hex_str(std.crypto.blake2b(tagged, 28) ?? []) == f[6]
+            let p = decode_script(script, l, pv)?
+            // Compilers write programs the way we do, and amaru-uplc agrees.
+            assert f[7] == "same"
+            assert wrap_flat(p.to_flat()?) == script
+            assert p.version.is_available_in(l, pv)
+            assert p.free_variable(.Full) == .None
+            // And they survive the textual form.
+            assert parse_program(p.to_text())?.same_as(p)
+            let key = "V${f[1]} at ${f[2]}"
+            let before = seen.get_cloned(key) ?? 0
+            seen.insert(move key, before + 1)
+        }
+        let want: Vec<(str, u64)> = [
+            ("V1 at 6", 16), ("V1 at 7", 12), ("V1 at 8", 9), ("V1 at 9", 2), ("V1 at 10", 1), ("V1 at 11", 2)
+            ("V2 at 8", 1), ("V2 at 9", 4), ("V2 at 10", 2), ("V2 at 11", 2), ("V3 at 10", 1), ("V3 at 11", 2)
+        ]
+        assert seen.len() == want.len()
+        for w in want { assert seen.get_cloned(w.0) == .Some(w.1) }
+    }
+}
+
+test "every truncation of a script from the chain is refused" {
+    provide { std.sys.Host } {
+        let done = false
+        for line in std.sys.Fs.read_text("pkg/uplc/vectors/chain-scripts.tsv")?.trim().lines() {
+            let f = line.split("\t")
+            if done || f[8].len() < 2000 || f[8].len() > 4000 { continue }
+            done = true
+            let script = hex(f[8])?
+            for n in 0..script.len() {
+                assert (try decode_script(script[..n], language_named(f[1]), std.num.parse_u64(f[2])?)).is_err()
+                // The program itself, cut short inside a byte string that is whole.
+                if n >= 3 { assert (try decode_script(wrap_flat(script[3..n]), language_named(f[1]), std.num.parse_u64(f[2])?)).is_err() }
+            }
+        }
+        assert done
+    }
 }
