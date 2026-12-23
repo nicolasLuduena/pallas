@@ -373,9 +373,33 @@ fn pairing(rng: &mut ChaCha20Rng) -> String {
     out
 }
 
+/// The map to the curve alone, with its cofactor cleared, at inputs no message is known to hash to:
+/// zero and, on G1, the roots of `11 u^2 = -1`, where a denominator of the SSWU map vanishes.
+fn map() -> String {
+    let mut out = String::new();
+    let fp = |v: &BigUint| { let mut o = blst_fp::default(); unsafe { blst_fp_from_bendian(&mut o, be48(v).as_ptr()) }; o };
+    let minus_inverse = p() - BigUint::from(11u32).modpow(&(p() - 2u32), &p());
+    let root = minus_inverse.modpow(&((p() + 1u32) / 4u32), &p());
+    assert_eq!(&root * &root % p(), minus_inverse);
+    let zero = BigUint::zero();
+    let one = BigUint::one();
+    for u in [&zero, &one, &(p() - 1u32), &root, &(p() - &root)] {
+        let mut o = blst_p1::default();
+        unsafe { blst_map_to_g1(&mut o, &fp(u), std::ptr::null()) };
+        writeln!(out, "g1 {} {}", hex::encode(be48(u)), hex::encode(C1::compress(&o))).unwrap();
+    }
+    for (c0, c1) in [(&zero, &zero), (&one, &zero), (&zero, &one), (&(p() - 1u32), &zero), (&zero, &(p() - 1u32))] {
+        let u = blst_fp2 { fp: [fp(c0), fp(c1)] };
+        let mut o = blst_p2::default();
+        unsafe { blst_map_to_g2(&mut o, &u, std::ptr::null()) };
+        writeln!(out, "g2 {}{} {}", hex::encode(be48(c1)), hex::encode(be48(c0)), hex::encode(C2::compress(&o))).unwrap();
+    }
+    out
+}
+
 fn main() {
     let dir = std::env::args().nth(1).expect("output folder");
-    let head = "# Written by blood/oracle/bls12_381 from blst 0.3.15. Do not edit.\n";
+    let head = "# Written by blood/oracle/bls12_381 from blst 0.3.14. Do not edit.\n";
     let mut rng = ChaCha20Rng::from_seed(*b"pallas bls12-381 blood vectors 1");
     for (name, body) in [
         ("uncompress_g1", uncompress::<C1>(&mut rng)),
@@ -383,6 +407,7 @@ fn main() {
         ("ops_g1", ops::<C1>(&mut rng)),
         ("ops_g2", ops::<C2>(&mut rng)),
         ("pairing", pairing(&mut rng)),
+        ("map", map()),
     ] {
         std::fs::write(format!("{dir}/{name}.txt"), format!("{head}{body}")).unwrap();
     }

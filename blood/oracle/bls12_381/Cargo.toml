@@ -7,7 +7,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
-blst = "=0.3.15"
+# The release cardano-base, plutus and cardano-ledger pin in their flake.lock.
+blst = "=0.3.14"
 hex = "0.4"
 num-bigint = { version = "0.4", features = ["rand"] }
 num-integer = "0.1"

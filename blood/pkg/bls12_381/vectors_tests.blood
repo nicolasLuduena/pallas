@@ -203,6 +203,28 @@ test "blst: G2 multi-scalar multiplication, last third" {
     provide { std.sys.Host } { assert check_g2_operations("msm", 2, 3)? == 15 }
 }
 
+test "blst: the map to the curve where its denominators vanish" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for line in read_vectors("map.txt")? {
+            let f = line.split(" ")
+            checked += 1
+            let bytes = unhex(f[1])?
+            if f[0] == "g1" {
+                let .Some(u) = fp_from_be(bytes, 0, std.u64.MAX) else { assert false; return }
+                let q = g1_map_to_curve(u)
+                assert std.enc.hex_str(G1 { p: point_add(q, point_neg(point_mul_x(q))) }.compress()) == f[2]
+            } else {
+                let .Some(c1) = fp_from_be(bytes, 0, std.u64.MAX) else { assert false; return }
+                let .Some(c0) = fp_from_be(bytes, 48, std.u64.MAX) else { assert false; return }
+                let q = g2_clear_cofactor(g2_map_to_curve(Fp2 { c0, c1 }))
+                assert std.enc.hex_str(G2 { p: q }.compress()) == f[2]
+            }
+        }
+        assert checked == 10
+    }
+}
+
 test "blst: Miller loops and final exponentiations, coefficient for coefficient" {
     provide { std.sys.Host } {
         let checked: u64 = 0
