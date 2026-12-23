@@ -1,0 +1,113 @@
+/// Blood on one end of a loopback connection, Rust Pallas (`node` in `../src/bin`) on the other.
+/// `dial PORT`: syncs three headers and fetches a range, then exits 0.
+/// `serve`: prints its port, serves one peer until it leaves, then exits 0.
+namespace interop
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+priv fn hash_of(byte: u8) -> Vec<u8> {
+    let h: Vec<u8> = []
+    h.resize_u8(32, byte)
+    h
+}
+
+priv fn tip(slot: u64) -> pallas.network2.chainsync.Tip { pallas.network2.chainsync.Tip { point: .Specific(slot, hash_of(0xaa)), block_no: slot } }
+
+priv fn dial(port: u16) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
+    let m = pallas.network2.Manager { interface: pallas.network2.TcpInterface.new(pallas.network2.TcpOptions {}), behavior: pallas.network2.InitiatorBehavior.new() }
+    let pid = pallas.network2.PeerId { host: "127.0.0.1", port }
+    let start = std.sys.Clock.now()
+    m.behavior.execute(pallas.network2.InitiatorCommand.StartSync([.Origin]), start)
+    m.behavior.execute(pallas.network2.InitiatorCommand.IncludePeer(pid.clone()), start)
+    let headers: u64 = 0
+    let blocks: u64 = 0
+    while headers < 3 || blocks < 2 {
+        let now = std.sys.Clock.now()
+        if now - start > 10_000_000_000 {
+            say("timed out")?
+            return 1
+        }
+        m.behavior.execute(pallas.network2.InitiatorCommand.Housekeeping, now)
+        while m.poll_next(now) is .Some(event) {
+            match event {
+                .PeerInitialized(_, version, d) => say("initialized v$version peer_sharing=${d.peer_sharing() ?? 0}")?
+                .IntersectionFound(p, point, t) => {
+                    say("intersection ${point.text()} tip ${t.block_no}")?
+                    m.behavior.execute(pallas.network2.InitiatorCommand.ContinueSync(p.clone()), now)
+                    let range = pallas.network2.BlockRange { from: .Origin, to: .Specific(9, hash_of(1)) }
+                    m.behavior.execute(pallas.network2.InitiatorCommand.RequestBlocks(range), now)
+                }
+                .BlockHeaderReceived(p, h, t) => {
+                    headers += 1
+                    say("header variant ${h.variant()} of ${h.cbor().len()} bytes, tip ${t.block_no}")?
+                    m.behavior.execute(pallas.network2.InitiatorCommand.ContinueSync(p.clone()), now)
+                }
+                .BlockBodyReceived(_, body) => {
+                    blocks += 1
+                    say("block ${body.len()}")?
+                }
+                _ => say("other event")?
+            }
+        }
+        m.interface.turn(.Some(50_000_000))?
+    }
+    m.interface.close()
+    0
+}
+
+priv fn serve() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, pallas.network2.PeerAddress } fails { std.sys.IoError } {
+    let m = pallas.network2.Manager {
+        interface: pallas.network2.TcpListenerInterface.bind(std.sys.SocketAddr.localhost(0), pallas.network2.TcpOptions {})?
+        behavior: pallas.network2.ResponderBehavior.new()
+    }
+    say("${m.interface.port()?}")?
+    let start = std.sys.Clock.now()
+    let slot: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now - start > 15_000_000_000 {
+            say("timed out")?
+            return 1
+        }
+        m.behavior.execute(pallas.network2.ResponderCommand.Housekeeping, now)
+        while m.poll_next(now) is .Some(event) {
+            match event {
+                .PeerInitialized(_, version, _) => say("initialized v$version")?
+                .IntersectionRequested(p, points) => {
+                    say("find ${points.len()}")?
+                    m.behavior.execute(pallas.network2.ResponderCommand.ProvideIntersection(p.clone(), .Origin, tip(slot)), now)
+                }
+                .NextHeaderRequested(p) => {
+                    slot += 1
+                    let h: pallas.network2.chainsync.HeaderContent = if slot == 1 { .Byron { kind: 1, size: 99, cbor: hash_of(0xbe) } } else { .Later { era: 6, cbor: hash_of(0xbe) } }
+                    m.behavior.execute(pallas.network2.ResponderCommand.ProvideHeader(p.clone(), h, tip(slot)), now)
+                }
+                .BlockRangeRequested(p, r) => {
+                    say("range ${r.from.text()} ${r.to.text()}")?
+                    let big: Vec<u8> = []
+                    big.resize_u8(300_000, 0xdf)
+                    m.behavior.execute(pallas.network2.ResponderCommand.ProvideBlocks(p.clone(), [hash_of(0xde), move big]), now)
+                }
+                .PeersRequested(p, n) => {
+                    say("peers $n")?
+                    m.behavior.execute(pallas.network2.ResponderCommand.ProvidePeers(p.clone(), [.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 127]), 1)]), now)
+                }
+                .PeerDisconnected(_) => {
+                    say("left, ${m.behavior.violations} violations")?
+                    m.interface.close()
+                    return if m.behavior.violations == 0 { 0 } else { 1 }
+                }
+                _ => say("other event")?
+            }
+        }
+        m.interface.turn(.Some(50_000_000))?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Env, pallas.network2.PeerAddress } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "dial" {
+        return dial((std.num.parse_u64(args[1]) ?? 0).to_u16())?
+    }
+    serve()?
+}

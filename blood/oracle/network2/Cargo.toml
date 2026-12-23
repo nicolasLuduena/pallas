@@ -3,9 +3,11 @@ name = "network2-oracle"
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "network2-oracle"
 
 [workspace]
 
 [dependencies]
 pallas-codec = { path = "../../../pallas-codec" }
 pallas-network2 = { path = "../../../pallas-network2" }
+tokio = { version = "1.45.1", features = ["full"] }
