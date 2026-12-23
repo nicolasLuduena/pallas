@@ -1,0 +1,176 @@
+/// Transactions fetched from mainnet and preprod. Their bytes are checked against their hashes here;
+/// the slots and block hashes in the files come from an indexer.
+namespace pallas.quirks
+
+/// The bytes of the transaction whose hash starts with `prefix`, checked against that hash.
+priv fn fetched_tx(network: str, prefix: str) -> Vec<u8>
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, pallas.codec.Error, NotFound }
+{
+    for line in std.sys.Fs.read_text("pkg/quirks/vectors/$network.tsv")?.lines() {
+        let cols = line.split("\t")
+        if cols.len() != 5 || !cols[2].starts_with(prefix) { continue }
+        let data = pallas.codec.Bytes.from_hex(cols[4])?.into_vec()
+        let d = pallas.codec.Decoder.new(data)?
+        item(mut d, data, 0)?
+        let start = d
+        d.skip(data)?
+        let hash = pallas.crypto.Hasher256.hash(d.since(start, data)).to_hex()
+        std.test.assert_eq("hash of $prefix", hash, cols[2].clone())
+        return data
+    }
+    fail NotFound {}
+}
+
+/// A cursor at certificate `index` of a transaction.
+priv fn certificate(data: [u8], index: u64) -> pallas.codec.Decoder fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(data)?
+    item(mut d, data, 0)?
+    field(mut d, data, 4)?
+    item(mut d, data, index)?
+    d
+}
+
+/// A cursor at the action of the first proposal of a transaction.
+priv fn action(data: [u8]) -> pallas.codec.Decoder fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(data)?
+    item(mut d, data, 0)?
+    field(mut d, data, 20)?
+    item(mut d, data, 0)?
+    item(mut d, data, 2)?
+    d
+}
+
+test "H-11: the pointers Dolos hard-codes are plain stake registrations" {
+    provide { std.sys.Host } {
+        for (network, tx, credential) in [
+            ("preprod", "21fe6efb", "4dcca876aac2fcc561f7df3da772d747e2148c9a05c7b27e49a05ea2"),
+            ("preprod", "392e0b42", "b1a3b1ef9460dc7bef8ffdf49ce4e01b1cc2505c614ee62b3223f458"),
+            ("mainnet", "705e920d", "bc1597ad71c55d2d009a9274b3831ded155118dd769f5376decc1369"),
+            ("mainnet", "ac595cf7", "1332d859dd71f5b1089052a049690d81f7367eac9fafaef80b4da395"),
+            ("mainnet", "0b7d85a4", "e46c33afa9ca60cfeb3b7452a415c271772020b3f57ac90c496a6127"),
+            ("mainnet", "b4afeef7", "a773914d934899b3656f7f4edc3293c5804dc288faa468f6587f05e6"),
+            ("mainnet", "0ad3f184", "a3d3ba720c11bb6b7364bb0ee2abfca79ec135aaafe0bd0b89f24121"),
+        ] {
+            let data = fetched_tx(network, tx)?
+            let d = certificate(data, 0)?
+            item(mut d, data, 0)?
+            assert d.u64(data)? == 0
+            item(mut d, data, 0)?
+            assert d.u64(data)? == 0
+            assert pallas.codec.Bytes.of(d.definite_bytes(data)?).to_hex() == credential
+        }
+    }
+}
+
+test "H-28: the votes that gave Plutus V3 its 297 costs" {
+    provide { std.sys.Host } {
+        for (network, tx) in [("preprod", "b52f0228"), ("mainnet", "b2a591ac")] {
+            let data = fetched_tx(network, tx)?
+            let d = action(data)?
+            item(mut d, data, 2)?
+            field(mut d, data, 18)?
+            field(mut d, data, 2)?
+            // Mainnet's list is indefinite, preprod's is not.
+            let costs = pallas.codec.ArrayFields.open(mut d, data)?
+            let count: u64 = 0
+            while !costs.at_end(d, data)? {
+                let _: i64 = costs.next(mut d, data)?
+                count += 1
+            }
+            assert cost_model_parameter_count(.V3, 10) == .Some(count)
+        }
+    }
+}
+
+test "H-10: a Mary output whose address has 21 bytes too many" {
+    provide { std.sys.Host } {
+        let data = fetched_tx("mainnet", "369826b2")?
+        let d = pallas.codec.Decoder.new(data)?
+        item(mut d, data, 0)?
+        field(mut d, data, 1)?
+        item(mut d, data, 0)?
+        item(mut d, data, 0)?
+        let address = d.definite_bytes(data)?
+        // Type 0 on mainnet: a header and two 28-byte hashes make 57.
+        assert address[0] == 0x01 && address.len() == 78
+        assert mainnet_major_at(39_249_764) == decoder_version(.Mary)
+        assert address_may_have_trailing_bytes(decoder_version(.Mary))
+    }
+}
+
+test "H-33: a Babbage script transaction with an upper bound only" {
+    provide { std.sys.Host } {
+        let data = fetched_tx("mainnet", "c9628b37")?
+        let body = pallas.codec.Decoder.new(data)?
+        item(mut body, data, 0)?
+        let upper = body
+        field(mut upper, data, 3)?
+        assert upper.u64(data)? == 74_542_074
+        let lower = try field(mut body, data, 8)
+        assert lower.is_err()
+        assert plutus_upper_only_interval_is_closed(mainnet_major_at(74_541_081))
+        for parent in ["06a129b5", "3a25470e", "85be767c", "abadfe51"] {
+            let _ = fetched_tx("mainnet", parent)?
+        }
+    }
+}
+
+test "H-03: mainnet blocks on both sides of every hard fork" {
+    provide { std.sys.Host } {
+        let rows: u64 = 0
+        let ahead: u64 = 0
+        for line in std.sys.Fs.read_text("pkg/quirks/vectors/mainnet_forks.tsv")?.lines() {
+            if line.starts_with("#") { continue }
+            let cols = line.split("\t")
+            let major = mainnet_major_at(std.num.parse_u64(cols[0])?)
+            let era = match major {
+                0 | 1 => "byron", 2 => "shelley", 3 => "allegra", 4 => "mary",
+                5 | 6 => "alonzo", 7 | 8 => "babbage", _ => "conway",
+            }
+            std.test.assert_eq("era at slot ${cols[0]}", era, cols[2])
+            let header = std.num.parse_u64(cols[3].split(".")[0])?
+            assert header >= major
+            if header > major { ahead += 1 }
+            rows += 1
+        }
+        // Five blocks at each of nine forks, of which the two before it are ahead; so are the three
+        // Allegra blocks, which already say 4.0.
+        assert (rows, ahead) == (45, 21)
+    }
+}
+
+test "H-03: the votes for versions 10 and 11" {
+    provide { std.sys.Host } {
+        for (tx, major) in [("ccb27f6b", 10u64), ("79fb4bac", 11u64)] {
+            let data = fetched_tx("preprod", tx)?
+            let d = action(data)?
+            item(mut d, data, 0)?
+            assert d.u64(data)? == 1
+            d.skip(data)?
+            item(mut d, data, 0)?
+            assert (d.u64(data)?, d.u64(data)?) == (major, 0)
+        }
+    }
+}
+
+test "H-60: certificates 7 and 8 with a deposit in Plutus V3 transactions at version 10" {
+    provide { std.sys.Host } {
+        for (tx, kind) in [("3c54488c", 7u64), ("2d29ea19", 8u64), ("3c5a20a7", 7u64)] {
+            let data = fetched_tx("preprod", tx)?
+            let d = certificate(data, 0)?
+            item(mut d, data, 0)?
+            assert d.u64(data)? == kind
+            d.skip(data)?
+            assert d.u64(data)? == 2_000_000
+            // The witness set carries a Plutus V3 script.
+            let w = pallas.codec.Decoder.new(data)?
+            item(mut w, data, 1)?
+            field(mut w, data, 7)?
+        }
+        assert !plutus_v3_omits_cert_deposit(10)
+        // Their parents, for whoever evaluates the scripts.
+        let _ = fetched_tx("preprod", "664464e3")?
+        let _ = fetched_tx("preprod", "ed61b9f9")?
+    }
+}

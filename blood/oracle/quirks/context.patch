@@ -1,0 +1,39 @@
+--- a/pallas-validate/src/phase2/to_plutus_data.rs
++++ b/pallas-validate/src/phase2/to_plutus_data.rs
+@@ -713,11 +713,11 @@
+                 ],
+             ),
+ 
+-            Certificate::Reg(stake_credential, _) => wrap_multiple_with_constr(
++            Certificate::Reg(stake_credential, amt) => wrap_multiple_with_constr(
+                 0,
+                 vec![
+                     stake_credential.to_plutus_data(),
+-                    None::<PlutusData>.to_plutus_data(),
++                    (if std::env::var_os("WITH_DEPOSIT").is_some() { Some((*amt).to_plutus_data()) } else { None::<PlutusData> }).to_plutus_data(),
+                 ],
+             ),
+ 
+@@ -729,11 +729,11 @@
+                 ],
+             ),
+ 
+-            Certificate::UnReg(stake_credential, _) => wrap_multiple_with_constr(
++            Certificate::UnReg(stake_credential, amt) => wrap_multiple_with_constr(
+                 1,
+                 vec![
+                     stake_credential.to_plutus_data(),
+-                    None::<PlutusData>.to_plutus_data(),
++                    (if std::env::var_os("WITH_DEPOSIT").is_some() { Some((*amt).to_plutus_data()) } else { None::<PlutusData> }).to_plutus_data(),
+                 ],
+             ),
+ 
+@@ -909,7 +909,7 @@
+             0,
+             vec![
+                 bound(self.lower_bound, true),
+-                bound(self.upper_bound, false),
++                bound(self.upper_bound, std::env::var_os("CLOSED").is_some() && self.lower_bound.is_none() && self.upper_bound.is_some()),
+             ],
+         )
+     }

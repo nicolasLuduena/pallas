@@ -26,5 +26,11 @@ parameters. Neither is the version in a block's header (H-01).
 Nothing marked unconfirmed in `HISTORY.md` is behaviour here. The predicates cover versions 0 to 12;
 12 is Dijkstra as it stands in development.
 
-`chain_tests.blood` checks the claims against blocks a network accepted. The rest of the tests pin the
+`chain_tests.blood` checks the claims against blocks a network accepted, and `fetched_tests.blood`
+against what we fetched into `vectors/`: `mainnet.tsv` and `preprod.tsv` have a transaction per line, with
+slot, block hash, transaction hash and bytes, and `mainnet_forks.tsv` has the blocks around each hard
+fork. The tests recompute every transaction hash; slots and block hashes come from an indexer. The rest of the tests pin the
 tables to the Haskell source, by hand.
+
+`oracle/quirks` runs Rust Pallas on the cases where it differs from the chain, with and without the
+ledger's script contexts.
