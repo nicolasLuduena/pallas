@@ -1,15 +1,15 @@
 # Handoff: byron (shared types and Byron, `blood/pkg/primitives`)
 
 ## State
-- Branch `wip/byron`, based on `9e6b062`, not rebased on the newer `blood-rewrite`.
+- Branch `wip/byron`, rebased on `274df40`, which was the head of `blood-rewrite` at 00:37 UTC on 2026-12-23.
 - Landed on `blood-rewrite`: `2926323` (rationals, credentials, relays, prices) and `e47b558` (Byron).
-- **Metadatum, NativeScript and PlutusData have NOT landed.** `a66f18d` holds them. It waited in the
-  `land.sh` queue until the freeze.
-- On the tree of the code commit after it: `blood check` passes, and `blood test pkg/primitives` gave 107
+- **Metadatum, NativeScript and PlutusData have NOT landed.** `a594849` holds them (`a66f18d` before
+  the rebase). `land.sh` had begun on it at the freeze and was stopped.
+- On `403180a`, the code commit after it, `blood check` passes, and `blood test pkg/primitives` gave 107
   picked, 107 passed. The whole-workspace suite was not run on it.
 
 ## Ready to land
-Both commits after `e47b558`: `a66f18d`, then "test(blood/primitives): ...". Later eras (alonzo, babbage,
+`a594849`, then `403180a`. Later eras (alonzo, babbage,
 conway, dijkstra) wait on these.
 
 ## Broken or half done
