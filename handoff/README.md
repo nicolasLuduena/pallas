@@ -17,7 +17,7 @@ Written 2026-12-22 by the cloud session that ran this until now. Read this whole
 ## Branches
 | Branch | Content | State |
 |---|---|---|
-| `blood-rewrite` | 17 packages, merged | `blood check` clean, 1107/1107 fast tests, dev mode. Slow suite: see "Test record" |
+| `blood-rewrite` | 17 packages, merged | `blood check` clean, 1107/1107 fast tests, dev mode. slow suite 4/4 in release mode |
 | `wip/alonzo` | on top of it: Shelley to Babbage types | check clean, 1112/1112, but only 5 tests are its own. NOT done |
 | `wip/conway` | on top of `wip/alonzo`: Conway types | compiles, no tests of its own, never decoded real data. Dijkstra not started. NOT done |
 | `wip/handoff` | this folder, never to be merged | |
@@ -85,6 +85,7 @@ create them. Then `refs/venv/bin/python handoff/tools/chain.py` (read-only, smal
 the keys in Demeter when the project ends.
 
 ## Test record
-- Slow suite on `blood-rewrite`: running when this was written, rerun it with `slow.sh`.
+- Slow suite, release mode, `b49fbb5` (cloud): 4 of 4 passed in 111 s, genesis block at every split point and all 100,000 math rows included.
+- The setup steps above were followed from a fresh clone, landing included, and worked.
 - Fast suite, `blood-rewrite` `b49fbb5` (cloud, 2 cores): 1107 passed, 0 failed, 0 skipped, 0 refused.
 - Outside run by the user's laptop at `f59d7df`: see `external-runs.md`. The full suite has never been run in `--release`.
