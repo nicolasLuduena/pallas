@@ -23,7 +23,7 @@ Running `oracle/network/run.sh` lists every kind of disagreement with its count.
 | Byron transaction id | `[0, id]` | `[0, [kind, id]]`, `Ouroboros/Consensus/Byron/Ledger/Mempool.hs:362` (oc) | `[0, [kind, id]]` | vectors |
 | Lists of ids and transactions in tx-submission | either form | indefinite only, `P/TxSubmission2/Codec.hs:408` to 433 | indefinite only | vectors |
 | Empty blocking reply to a request for ids | accepted | refused, same file, line 425 | refused, and not sent | "txsubmission server and client happy path n2n" |
-| Peer's IPv4 address | big-endian word | the `HostAddress` word as it lies in memory, `encodeRemoteAddress`, `ouroboros-network/api/lib/Ouroboros/Network/PeerSelection/PeerSharing/Codec.hs:29`; little-endian on every machine nodes run on | little-endian | vectors |
+| Peer's IPv4 address | big-endian word | the `HostAddress` word as it lies in memory, `encodeRemoteAddress`, `ouroboros-network/api/lib/Ouroboros/Network/PeerSelection/PeerSharing/Codec.hs:29`; little-endian on every machine nodes run on | little-endian | only our own bytes in `cddl_samples.txt`; no outside vector |
 | Empty list of peers | written as `9f ff` | definite when empty | `80`; both are read | vectors |
 | More peers than asked for | accepted | a violation, `ouroboros-network/lib/Ouroboros/Network/PeerSharing.hs:118` | refused | "peer sharing server and client happy path" |
 | Tx monitor: acquiring while acquired | label 4 | label 1 again, `P/LocalTxMonitor/Codec.hs:69` | label 1 | vectors, "tx monitor server and client" |
