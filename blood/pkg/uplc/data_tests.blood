@@ -1,0 +1,186 @@
+namespace pallas.uplc
+
+/// The data constant written as text.
+priv fn data_of(text: str) -> (Arena, Con) fails { ParseError } {
+    let p = parse_program("(program 1.0.0 (con data ($text)))")?
+    let .Constant(con) = p.arena.term(p.term) else { fail ParseError { at: 0, msg: "not a constant" } }
+    let c = p.arena.con(con);
+    (std.mem.replace(mut p.arena, Arena.new()), c)
+}
+
+priv fn cbor_of(text: str) -> str fails { ParseError } {
+    let (a, d) = data_of(text)?
+    std.enc.hex_str(a.data_to_cbor(d))
+}
+
+/// What a decoder makes of hex, as text.
+priv fn read_hex(hex: str) -> str fails { DataError, std.Malformed } {
+    let a = Arena.new()
+    let d = a.data_from_cbor(std.enc.hex_decode_vec(hex)?)?
+    a.con_text(d)
+}
+
+test "Rust: data encodings" {
+    // encode_empty_record, encode_record, encode_record_integer, encode_cbor_data_bigint,
+    // encode_cbor_data_negative_bigint, encode_cbor_data_list
+    assert cbor_of("Constr 0 []")? == "d87980"
+    assert cbor_of("Constr 1 [B #00, B #0001]")? == "d87a9f4100420001ff"
+    assert cbor_of("Constr 128 [I 0, I 1]")? == "d8668218809f0001ff"
+    assert cbor_of("Constr 0 [I 999999999999999999999999999]")? == "d8799fc24c033b2e3c9fd0803ce7ffffffff"
+    assert cbor_of("Constr 0 [I -1000000000000000000000000000]")? == "d8799fc34c033b2e3c9fd0803ce7ffffffff"
+    assert cbor_of("Constr 0 [List [I 0, I 1]]")? == "d8799f9f0001ffff"
+    // decode_cbor_data_negative_bigint, roundtrip_cbor_data_negative_bigint
+    assert read_hex("c34c033b2e3c9fd0803ce7ffffff")? == "I -1000000000000000000000000000"
+    assert cbor_of("I -1000000000000000000000000000")? == "c34c033b2e3c9fd0803ce7ffffff"
+}
+
+test "data encodings at the edges of encodeData" {
+    let cases: Vec<(str, str)> = [
+        ("I 0", "00")
+        ("I 23", "17")
+        ("I 24", "1818")
+        ("I 255", "18ff")
+        ("I 256", "190100")
+        ("I 65536", "1a00010000")
+        ("I 4294967296", "1b0000000100000000")
+        ("I 18446744073709551615", "1bffffffffffffffff")
+        ("I 18446744073709551616", "c249010000000000000000")
+        ("I -1", "20")
+        // The last plain negative integer. amaru-uplc writes c348ffffffffffffffff.
+        ("I -18446744073709551616", "3bffffffffffffffff")
+        ("I -18446744073709551617", "c349010000000000000000")
+        ("Constr 6 []", "d87f80")
+        ("Constr 7 []", "d9050080")
+        ("Constr 127 []", "d9057880")
+        ("Constr 18446744073709551615 []", "d866821bffffffffffffffff80")
+        ("Constr 18446744073709551616 []", "d86682c24901000000000000000080")
+        ("Constr -1 []", "d866822080")
+        ("Map []", "a0")
+        ("Map [(I 1, List []), (I 1, B #)]", "a201800140")
+        ("List []", "80")
+        ("List [Map [(I 1, List [I 2])], I 3]", "9fa1019f02ff03ff")
+    ]
+    for c in cases { assert cbor_of(c.0)? == c.1 }
+}
+
+test "long byte strings are cut into chunks of 64" {
+    let b64 = "ab".repeat(64)
+    assert cbor_of("B #$b64")? == "5840$b64"
+    assert cbor_of("B #${b64}cd")? == "5f5840${b64}41cdff"
+    assert cbor_of("B #$b64$b64")? == "5f5840${b64}5840${b64}ff"
+    // A bignum is a byte string too.
+    let n = std.bigint.BigInt.parse_radix("${b64}cd", 16)?.to_str()
+    assert cbor_of("I $n")? == "c25f5840${b64}41cdff"
+    assert read_hex("c25f5840${b64}41cdff")? == "I $n"
+}
+
+test "data decoding accepts every form the node does" {
+    let cases: Vec<(str, str)> = [
+        // Definite and indefinite lists, maps and constructors.
+        ("820102", "List [I 1, I 2]")
+        ("9f0102ff", "List [I 1, I 2]")
+        ("a10102", "Map [(I 1, I 2)]")
+        ("bf0102ff", "Map [(I 1, I 2)]")
+        ("bfff", "Map []")
+        ("d8798101", "Constr 0 [I 1]")
+        ("d8799f01ff", "Constr 0 [I 1]")
+        ("d8668218809f0001ff", "Constr 128 [I 0, I 1]")
+        ("d8668218808101", "Constr 128 [I 1]")
+        // The pair of the general form may be indefinite. amaru-uplc refuses it.
+        ("d8669f188080ff", "Constr 128 []")
+        ("d8669f18809f01ffff", "Constr 128 [I 1]")
+        // It may also spell a constructor that has a tag of its own.
+        ("d866820080", "Constr 0 []")
+        // Heads longer than needed.
+        ("1b0000000000000005", "I 5")
+        ("9a0000000105", "List [I 5]")
+        ("d900798101", "Constr 0 [I 1]")
+        ("5900020102", "B #0102")
+        // Byte strings in pieces, empty ones included.
+        ("5f41014040420203ff", "B #010203")
+        ("5fff", "B #")
+        ("c240", "I 0")
+        ("c340", "I -1")
+        ("c24400000001", "I 1")
+        ("3bffffffffffffffff", "I -18446744073709551616")
+    ]
+    for c in cases { assert read_hex(c.0)? == c.1 }
+}
+
+test "data decoding refuses what the node refuses" {
+    let b65 = "ab".repeat(65)
+    let bad: Vec<str> = [
+        ""
+        "ff"
+        "1c"
+        "1f"
+        "60"
+        "f4"
+        "f6"
+        "f90000"
+        "5841$b65"
+        "5f5841${b65}ff"
+        "5f5f4101ffff"
+        "5f01ff"
+        "c25841$b65"
+        "c201"
+        // Tag 2 in a longer head is no longer a bignum.
+        "d80240"
+        "c440"
+        "d87800"
+        "d88080"
+        "d904ff80"
+        "d9057980"
+        "d87901"
+        "d879a0"
+        "d86680"
+        "d8668100"
+        "d86683008080"
+        "d866822080"
+        "d86682c2410180"
+        "d866820001"
+        "d8669f00800080ff"
+        "bf01ff"
+        "a101"
+        "0101"
+        // Lengths far beyond the input reserve nothing.
+        "9bffffffffffffffff"
+        "bbffffffffffffffff"
+        "5bffffffffffffffff"
+        "bb8000000000000000"
+        "9b7fffffffffffffff01"
+    ]
+    for hex in bad {
+        let data = std.enc.hex_decode_vec(hex)?
+        let a = Arena.new()
+        assert (try a.data_from_cbor(data)).is_err()
+    }
+}
+
+test "every truncation of data is refused" {
+    let hex = "d8799f5f4101420203ffa201c249010000000000000000029f0304ffd866821903e88105ff"
+    let whole = std.enc.hex_decode_vec(hex)?
+    let a = Arena.new()
+    let d = a.data_from_cbor(whole)?
+    assert a.con_text(d) == "Constr 0 [B #010203, Map [(I 1, I 18446744073709551616), (I 2, List [I 3, I 4])], Constr 1000 [I 5]]"
+    for n in 0..whole.len() { assert (try a.data_from_cbor(whole[..n])).is_err() }
+}
+
+test "data nests without a bound" {
+    let n: u64 = 200_000
+    let heads: Vec<(str, str, str)> = [("81", "01", ""), ("9f", "01", "ff"), ("a101", "01", ""), ("d87981", "01", ""), ("d8669f009f", "01", "ffff")]
+    for t in heads {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..n { b.push_bytes(std.enc.hex_decode_vec(t.0)?) }
+        b.push_bytes(std.enc.hex_decode_vec(t.1)?)
+        for _ in 0..n { b.push_bytes(std.enc.hex_decode_vec(t.2)?) }
+        let a = Arena.new()
+        let d = a.data_from_cbor(b)?
+        let e = a.data_from_cbor(a.data_to_cbor(d))?
+        assert a.con_eq(d, e)
+        let w = data_walk(d)
+        while walk_data(a, mut w) {}
+        assert w.nodes_seen.to_u64() >= n + 1
+        assert (try a.data_from_cbor(b.view_of()[..n])).is_err()
+    }
+}

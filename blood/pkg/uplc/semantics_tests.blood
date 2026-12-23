@@ -1,0 +1,206 @@
+/// What changed between protocol versions, and the limits of builtins that the conformance suite,
+/// written for the newest version, does not reach.
+namespace pallas.uplc
+
+/// One language and version for each semantics variant, in order.
+priv const VARIANTS: [(str, pallas.quirks.PlutusLanguage, u64); 7] = [
+    ("A", .V1, 6), ("B", .V2, 10), ("C", .V3, 10), ("D", .V1, 11), ("E", .V3, 11), ("F", .V2, 12), ("G", .V4, 12)
+]
+
+/// The result of a term as text, or why there is none.
+priv fn result_at(term: str, l: pallas.quirks.PlutusLanguage, pv: u64) -> str fails { ParseError, LanguageNotAvailable } {
+    result_text(parse_program("(program 1.1.0 $term)")?.eval(Context.with_shipped_costs(l, pv)?, .Counting))
+}
+
+priv fn result_text(e: Evaluation) -> str {
+    if e.error is .Some(why) {
+        return match why {
+            .Unlifting { fun, msg } => "${fun.name()} unlifting: $msg"
+            .BuiltinFailure { fun, msg } => "${fun.name()}: $msg"
+            .CaseBuiltin(msg) => "case: $msg"
+            .OutOfBudget { .. } => "budget"
+            .ExplicitError => "error"
+            .OpenTermEvaluated(i) => "open term $i"
+            .MissingCaseBranch(tag) => "no branch $tag"
+            .NonConstrScrutinized => "not a constr"
+            .NonFunctionalApplication => "not a function"
+            .NonPolymorphicInstantiation => "not a delay"
+            .BuiltinTermArgumentExpected => "term argument expected"
+            .UnexpectedBuiltinTermArgument => "unexpected term argument"
+        }
+    }
+    let .Some(c) = e.result_constant() else { return "function" }
+    // Writing a huge integer in decimal takes far longer than computing it.
+    if c is .Big(at) && e.arena().ints[at.to_u64()].bit_len() > 4096 { return "huge" }
+    e.arena().con_text(c)
+}
+
+/// Checks a term's result: `legacy` in the variants of V1 and V2, `later` in the others.
+priv fn check_variants(term: str, legacy: str, later: str) fails { ParseError, LanguageNotAvailable } {
+    for v in VARIANTS {
+        let got = result_at(term, v.1, v.2)?
+        let want = if v.0 == "A" || v.0 == "B" || v.0 == "D" || v.0 == "F" { legacy } else { later }
+        if got != want { let _ = dbg("variant ${v.0}: $term") }
+        assert got == want
+    }
+}
+
+test "consByteString in every variant" {
+    let cases: Vec<(str, str, str)> = [
+        ("0", "#00aa", "#00aa"), ("255", "#ffaa", "#ffaa"), ("256", "#00aa", ""), ("-1", "#ffaa", "")
+        ("257", "#01aa", ""), ("-256", "#00aa", ""), ("511", "#ffaa", ""), ("18446744073709551617", "#01aa", "")
+        ("-18446744073709551617", "#ffaa", ""), ("9223372036854775807", "#ffaa", "")
+        ("-9223372036854775808", "#00aa", ""), ("-9223372036854775809", "#ffaa", "")
+    ]
+    for c in cases {
+        let later = if c.2 == "" { "consByteString unlifting: integer is not a byte" } else { c.2.clone() }
+        check_variants("[(builtin consByteString) (con integer ${c.0}) (con bytestring #aa)]", c.1, later)?
+    }
+}
+
+/// What the only builtin call of a term costs, given how many machine steps the term takes.
+priv fn call_cost(term: str, l: pallas.quirks.PlutusLanguage, pv: u64, steps: i64) -> ExBudget fails { ParseError, LanguageNotAvailable } {
+    let ctx = Context.with_shipped_costs(l, pv)?
+    let e = parse_program("(program 1.0.0 $term)")?.eval(ctx, .Counting)
+    assert e.error.is_none()
+    // Every kind of step costs the same here.
+    let each = ctx.costs.step(STEP_CONSTANT)
+    let start = ctx.costs.step(STARTUP)
+    ExBudget { cpu: e.spent.cpu - start.cpu - steps * each.cpu, mem: e.spent.mem - start.mem - steps * each.mem }
+}
+
+test "strings are measured in characters, and from version 11 in bytes over four" {
+    // Ten characters in 14 bytes, and three in 3.
+    let s = "(con string \"h\u{e9}llo w\u{f6}\u{20ac}d\")"
+    let t = "(con string \"abc\")"
+    for v in VARIANTS {
+        let old = v.0 == "A" || v.0 == "B" || v.0 == "C"
+        let long: i64 = if old { 10 } else { 3 }
+        let short: i64 = if old { 3 } else { 0 }
+        let m = CostModel.shipped(pallas.quirks.semantics_variant(v.1, v.2))
+        assert call_cost("[(builtin encodeUtf8) $s]", v.1, v.2, 3)? == m.call(.EncodeUtf8, long, 0, 0, 0)
+        assert call_cost("[(builtin appendString) $s $t]", v.1, v.2, 5)? == m.call(.AppendString, long, short, 0, 0)
+        assert call_cost("[(builtin equalsString) $s $s]", v.1, v.2, 5)? == m.call(.EqualsString, long, long, 0, 0)
+        assert call_cost("[(builtin equalsString) $s $t]", v.1, v.2, 5)? == m.call(.EqualsString, long, short, 0, 0)
+    }
+}
+
+/// Runs a builtin on one constant per letter of `kinds`, with the ones at `long` replaced by `fill`,
+/// which is in `a`. Huge constants take too long to write and read as text.
+priv fn call_with(fun: Builtin, l: pallas.quirks.PlutusLanguage, pv: u64, kinds: str, long: Vec<u64>, fill: Con, a: Arena) -> str fails { ParseError, LanguageNotAvailable } {
+    let force = "(force ".repeat(fun.force_count())
+    let close = ")".repeat(fun.force_count())
+    let args = ""
+    for i in 0..kinds.len() {
+        args.push(match kinds.byte(i) {
+            'b' => " (con bytestring #)"
+            'i' => " (con integer 3)"
+            't' => " (con bool True)"
+            'l' => " (con (list integer) [])"
+            _ => " (con value [])"
+        })
+    }
+    let p = parse_program("(program 1.1.0 [$force(builtin ${fun.name()})$close$args])")?
+    let c: Con = match fill {
+        .Big(at) => p.arena.integer(a.ints[at.to_u64()].clone())
+        .Bytes { from: at, len } => p.arena.byte_string(a.bytes.view_of()[at..at + len])
+        _ => fill
+    }
+    let seen: u64 = 0
+    for i in 0..p.arena.terms.len() {
+        if p.arena.terms[i] is .Constant(at) {
+            if long.contains(seen) { p.arena.cons[at.to_u64()] = c }
+            seen += 1
+        }
+    }
+    result_text(p.eval(Context.with_shipped_costs(l, pv)?, .Counting))
+}
+
+test "integers beyond 2^262143 at version 11" {
+    // `CInteger`, which variants D and E take in place of `Integer`.
+    let bound = "integer out of bounds"
+    let arithmetic: [Builtin; 9] = [
+        .AddInteger, .SubtractInteger, .MultiplyInteger, .DivideInteger, .QuotientInteger, .RemainderInteger,
+        .ModInteger, .LessThanInteger, .LessThanEqualsInteger
+    ]
+    let a = Arena.new()
+    let top = std.bigint.BigInt.shl(std.bigint.BigInt.one(), 262_143)
+    let one = std.bigint.BigInt.one()
+    let max = a.integer(std.bigint.BigInt.sub(top, one))
+    let over = a.integer(top.clone())
+    let min = a.integer(top.neg())
+    let under = a.integer(std.bigint.BigInt.sub(top.neg(), one))
+    for v in VARIANTS {
+        let bounded = v.0 == "D" || v.0 == "E"
+        for fun in arithmetic {
+            for at in 0u64..2 {
+                for fits in [max, min] {
+                    assert !call_with(fun, v.1, v.2, "ii", [at], fits, a)?.contains("unlifting")
+                }
+                for not in [over, under] {
+                    let got = call_with(fun, v.1, v.2, "ii", [at], not, a)?
+                    assert got.contains("unlifting") == bounded
+                    if bounded { assert got == "${fun.name()} unlifting: $bound" }
+                }
+            }
+        }
+        // `equalsInteger` has no bound in any variant.
+        assert call_with(.EqualsInteger, v.1, v.2, "ii", [0, 1], over, a)? == "True"
+        assert call_with(.EqualsInteger, v.1, v.2, "ii", [1], under, a)? == "False"
+        // Nor do the other builtins that take integers, except `consByteString` of variant D.
+        let got = call_with(.ConsByteString, v.1, v.2, "ib", [0], over, a)?
+        assert got == match v.0 {
+            "A" | "B" | "F" => "#00"
+            "D" => "consByteString unlifting: $bound"
+            _ => "consByteString unlifting: integer is not a byte"
+        }
+        assert !call_with(.IData, v.1, v.2, "i", [0], over, a)?.contains("unlifting")
+    }
+}
+
+/// Every byte string argument of every builtin: its position among the arguments, whether it is a
+/// `CByteString`, and the kinds of all of them.
+priv fn byte_arguments() -> Vec<(Builtin, u64, bool, str)> {
+    [
+        (.AppendByteString, 0, true, "bb"), (.AppendByteString, 1, true, "bb")
+        (.ConsByteString, 1, true, "ib"), (.SliceByteString, 2, true, "iib")
+        (.LengthOfByteString, 0, false, "b"), (.IndexByteString, 0, true, "bi")
+        (.EqualsByteString, 0, true, "bb"), (.EqualsByteString, 1, true, "bb")
+        (.LessThanByteString, 0, true, "bb"), (.LessThanByteString, 1, true, "bb")
+        (.LessThanEqualsByteString, 0, true, "bb"), (.LessThanEqualsByteString, 1, true, "bb")
+        (.Sha2_256, 0, true, "b"), (.Sha3_256, 0, true, "b"), (.Blake2b_256, 0, true, "b"), (.Blake2b_224, 0, true, "b")
+        (.Keccak_256, 0, true, "b"), (.Ripemd_160, 0, true, "b")
+        (.VerifyEd25519Signature, 0, false, "bbb"), (.VerifyEd25519Signature, 1, true, "bbb")
+        (.VerifyEd25519Signature, 2, false, "bbb"), (.VerifyEcdsaSecp256k1Signature, 0, false, "bbb")
+        (.VerifyEcdsaSecp256k1Signature, 1, false, "bbb"), (.VerifyEcdsaSecp256k1Signature, 2, false, "bbb")
+        (.VerifySchnorrSecp256k1Signature, 0, false, "bbb"), (.VerifySchnorrSecp256k1Signature, 1, true, "bbb")
+        (.VerifySchnorrSecp256k1Signature, 2, false, "bbb"), (.DecodeUtf8, 0, true, "b"), (.BData, 0, false, "b")
+        (.Bls12_381G1Uncompress, 0, false, "b"), (.Bls12_381G2Uncompress, 0, false, "b")
+        (.Bls12_381G1HashToGroup, 0, true, "bb"), (.Bls12_381G1HashToGroup, 1, false, "bb")
+        (.Bls12_381G2HashToGroup, 0, true, "bb"), (.Bls12_381G2HashToGroup, 1, false, "bb")
+        (.ByteStringToInteger, 1, true, "tb")
+        (.AndByteString, 1, true, "tbb"), (.AndByteString, 2, true, "tbb"), (.OrByteString, 1, true, "tbb")
+        (.OrByteString, 2, true, "tbb"), (.XorByteString, 1, true, "tbb"), (.XorByteString, 2, true, "tbb")
+        (.ComplementByteString, 0, true, "b"), (.ReadBit, 0, true, "bi")
+        (.WriteBits, 0, false, "blt"), (.ShiftByteString, 0, false, "bi")
+        (.RotateByteString, 0, false, "bi"), (.CountSetBits, 0, true, "b"), (.FindFirstSetBit, 0, true, "b")
+        (.InsertCoin, 0, false, "bbiv"), (.InsertCoin, 1, false, "bbiv")
+        (.LookupCoin, 0, false, "bbv"), (.LookupCoin, 1, false, "bbv")
+    ]
+}
+
+test "byte strings beyond 65536 bytes" {
+    let a = Arena.new()
+    let zeros: Vec<u8> = Vec.filled(65_537, 0)
+    let most = a.byte_string(zeros[..65_536])
+    let more = a.byte_string(zeros)
+    for c in byte_arguments() {
+        let long = "${c.0.name()} unlifting: byte string too long"
+        assert call_with(c.0, .V3, 12, c.3, [c.1], most, a)? != long
+        assert (c.0, c.1, call_with(c.0, .V3, 12, c.3, [c.1], more, a)? == long) == (c.0, c.1, c.2)
+    }
+    // The bound is the same in every variant.
+    for v in VARIANTS {
+        assert call_with(.Sha2_256, v.1, v.2, "b", [0], more, a)? == "sha2_256 unlifting: byte string too long"
+    }
+}

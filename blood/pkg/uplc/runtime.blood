@@ -542,7 +542,7 @@ priv fn call_bits(mut m: Machine, f: Builtin, args: [Val; 6]) -> Val fails { Mac
             let b = want_bytes(f, args[0])?
             charge(mut m, f, bytes_size(m, b), 0, 0, 0)?
             let out = std.slice.to_vec(m.arena.view(b))
-            for i in 0..out.len() { out[i] = ~out[i] }
+            for c in mut out { c = ~c }
             bytes_val(mut m, out)
         }
         .ReadBit => {

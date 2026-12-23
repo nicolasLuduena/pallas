@@ -21,6 +21,7 @@ pub enum Ty {
 }
 
 /// Interned, so equal types have equal ids. The links chain the types built from this one.
+@derive(Copy)
 priv struct TyNode {
     ty: Ty
     list_of: u32
@@ -171,7 +172,7 @@ pub fn Arena.pair_type(mut a: Arena, fst: u32, snd: u32) -> u32 {
     let at = a.types[fst.to_u64()].pairs
     while at != NIL {
         let node = a.types[at.to_u64()].ty
-        if node is .Pair { fst: _, snd: s } && s == snd { return at }
+        if node is .Pair { fst: _, snd: s } { if s == snd { return at } }
         at = a.types[at.to_u64()].next_pair
     }
     let id = push_ty(mut a, .Pair { fst, snd })

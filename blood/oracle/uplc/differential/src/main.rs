@@ -1,13 +1,19 @@
 //! Differential vectors against amaru-uplc 0.1.0.
 //!
 //! usage: uplc-oracle <seed> <builtin calls per builtin and language> <random terms per language>
+//!        uplc-oracle flat <seed> <conformance.txt> <number of cases>
 //!
-//! Prints one case per line, tab separated:
+//! The first form prints one evaluation per line, tab separated:
 //!
 //!     <language 1|2|3> <ok|fail|panic> <cpu> <mem> <program text> <flat hex of the result, or ->
 //!
 //! `-` stands for a result amaru cannot write as flat. Programs run on amaru's default cost models
 //! under a budget too large to run out. `panic` means that amaru did.
+//!
+//! The second form damages the flat programs of the conformance suite and prints what amaru's strict
+//! decoder makes of each, for Plutus V3 at protocol version 11:
+//!
+//!     <flat hex> <ok|err|panic> <flat hex of the decoded program, or ->
 use amaru_uplc::{
     arena::Arena,
     binder::DeBruijn,
@@ -249,8 +255,60 @@ fn main() {
     std::thread::Builder::new().stack_size(1 << 30).spawn(generate).unwrap().join().unwrap();
 }
 
+/// One bit flipped, one byte replaced, dropped or doubled, a cut, or a splice of two programs.
+fn damage(r: &mut Rng, all: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = r.pick(all).clone();
+    let at = r.below(b.len() as u64) as usize;
+    match r.below(8) {
+        0..=2 => b[at] ^= 1 << r.below(8),
+        3 => b[at] = r.next() as u8,
+        4 => { b.remove(at); }
+        5 => b.insert(at, r.next() as u8),
+        6 => b.truncate(at),
+        _ => { let other = r.pick(all); let from = r.below(other.len() as u64) as usize; b.truncate(at); b.extend(&other[from..]) }
+    }
+    b
+}
+
+fn damaged(seed: u64, manifest: &str, count: u64) {
+    let text = std::fs::read(manifest).unwrap();
+    let mut all = vec![];
+    let mut at = 0;
+    while at < text.len() {
+        let eol = at + text[at..].iter().position(|c| *c == b'\n').unwrap();
+        let head: Vec<_> = std::str::from_utf8(&text[at..eol]).unwrap().split(' ').map(String::from).collect();
+        let (a, b): (usize, usize) = (head[5].parse().unwrap(), head[6].parse().unwrap());
+        let n: i64 = head[7].parse().unwrap();
+        let from = eol + 1 + a + 1 + b + 1;
+        let end = from + n.max(0) as usize;
+        // Long programs drown the vector file.
+        if n > 0 && n < 600 { all.push(hex::decode(&text[from..end]).unwrap()) }
+        at = end + 1;
+    }
+    let mut r = Rng(seed);
+    for _ in 0..count {
+        let bytes = damage(&mut r, &all);
+        let input = bytes.clone();
+        let out = std::panic::catch_unwind(move || {
+            let arena = Arena::new();
+            match flat::decode_strict::<DeBruijn>(&arena, &input, PlutusVersion::V3, 11) {
+                Err(_) => "err\t-".to_string(),
+                Ok(p) => {
+                    let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flat::encode(p)));
+                    match again { Ok(Ok(b)) => format!("ok\t{}", hex::encode(b)), _ => "ok\t-".into() }
+                }
+            }
+        });
+        println!("{}\t{}", hex::encode(bytes), out.unwrap_or_else(|_| "panic\t-".into()));
+    }
+}
+
 fn generate() {
     std::panic::set_hook(Box::new(|i| if i.to_string().contains("program") { eprintln!("{i}") }));
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if words[0] == "flat" {
+        return damaged(words[1].parse().unwrap(), &words[2], words[3].parse().unwrap());
+    }
     let args: Vec<u64> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
     let mut r = Rng(args[0]);
     for (name, forces, kinds) in BUILTINS {

@@ -1,0 +1,198 @@
+namespace pallas.uplc
+
+/// Parses a term in which `(error)` stands for the free variable `index`, which has no spelling.
+priv fn open_program(term: str, index: u64) -> Program fails { ParseError } {
+    let p = parse_program("(program 1.1.0 $term)")?
+    for i in 0..p.arena.terms.len() { if p.arena.terms[i] is .Error { p.arena.terms[i] = .Var(index) } }
+    p
+}
+
+priv fn v3_at_10() -> Context fails { LanguageNotAvailable } { Context.with_shipped_costs(.V3, 10)? }
+
+/// The value a term reduces to, as text.
+priv fn value_text(move p: Program) -> str fails { LanguageNotAvailable } {
+    let e = p.eval(v3_at_10()?, .Counting)
+    if e.error.is_some() { return result_text(e) }
+    if e.into_program() is .Some(q) { q.to_text() } else { "none" }
+}
+
+test "Rust: addInteger and fibonacci" {
+    // add_integer and fibonacci of amaru-uplc/src/lib.rs.
+    assert result_at("[(builtin addInteger) (con integer 1) (con integer 3)]", .V3, 10)? == "4"
+    let fix = "(force (force (delay (delay (lam f [(force (delay (lam x [x x]))) (lam x (lam y [f [(force (delay (lam z [z z]))) x] y]))])))))"
+    let choose = "(force (delay (lam c (lam t (lam e [(force (builtin ifThenElse)) c t e (con unit ())])))))"
+    let less = "[(builtin lessThanEqualsInteger) n (con integer 1)]"
+    let sum = "[(builtin addInteger) [self [(builtin subtractInteger) n (con integer 1)]] [self [(builtin subtractInteger) n (con integer 2)]]]"
+    assert result_at("[(lam i [$fix (lam self (lam n [$choose $less (lam u n) (lam u $sum)])) i]) (con integer 15)]", .V3, 10)? == "610"
+}
+
+test "Haskell: evaluating open terms" {
+    // testCekInternalFree in Evaluation/FreeVars.hs: only a variable that is reached matters.
+    let ite = "(force (builtin ifThenElse)) (con bool True) (con unit ())"
+    let runs: Vec<(str, str)> = [
+        ("(delay (error))", "(program 1.1.0 (delay free0))")
+        ("(lam x (error))", "(program 1.1.0 (lam i0 free0))")
+        ("[(lam x (lam y x)) (con unit ()) (lam x (error))]", "(program 1.1.0 (con unit ()))")
+        ("[$ite (delay (error))]", "(program 1.1.0 (con unit ()))")
+        ("[$ite (error)]", "open term 0")
+        ("[(force (builtin ifThenElse)) (con bool True) (con unit ()) (con integer 1)]", "(program 1.1.0 (con unit ()))")
+        ("[(builtin addInteger) (con integer 1) (con unit ())]", "addInteger unlifting: expected an integer")
+        ("[(builtin addInteger) (con integer 1) (con integer 1) (con integer 1)]", "not a function")
+        ("[(lam x x) (con integer 1) (con integer 1)]", "not a function")
+    ]
+    for r in runs { assert value_text(open_program(r.0, 0)?)? == r.1 }
+    // testDischargeFree: free variables stay as they were, bound ones are replaced.
+    assert value_text(open_program("[(lam y (lam x [x y (error)])) (con unit ())]", 7)?)? == "(program 1.1.0 (lam i0 [[i0 (con unit ())] free7]))"
+}
+
+test "Haskell: a malformed Schnorr key fails" {
+    // schnorrVerifyRegressions in Evaluation/Regressions.hs.
+    let sig = "4d83cfb975c5f8b9ba656edb205466bf2c5548f01fc3277427d4ff555df4a996383e171127e82e56fd9bfd0e22df12a004fdac73c67793d97199cc5b223dbe84"
+    let call = "[(builtin verifySchnorrSecp256k1Signature) (con bytestring #6d) (con bytestring #d5) (con bytestring #$sig)]"
+    assert result_at(call, .V3, 10)? == "verifySchnorrSecp256k1Signature: invalid verification key"
+}
+
+test "every way a machine stops" {
+    let cases: Vec<(str, str)> = [
+        ("(error)", "error")
+        ("(force (con unit ()))", "not a delay")
+        ("(force (lam x x))", "not a delay")
+        ("(force (constr 0))", "not a delay")
+        ("[(delay (con unit ())) (con unit ())]", "not a function")
+        ("[(constr 0) (con unit ())]", "not a function")
+        ("[(builtin headList) (con (list integer) [1])]", "unexpected term argument")
+        ("[(force (builtin fstPair)) (con (pair integer integer) (1, 2))]", "unexpected term argument")
+        ("(force (builtin addInteger))", "term argument expected")
+        ("(force (force (builtin headList)))", "term argument expected")
+        ("(force [(force (builtin mkCons)) (con integer 1)])", "term argument expected")
+        ("(case (constr 2) (error) (error))", "no branch 2")
+        ("(case (constr 18446744073709551615) (error))", "no branch 18446744073709551615")
+        ("(case (constr 0))", "no branch 0")
+        ("(case (lam x x) (error))", "not a constr")
+        ("(case (delay (error)) (error))", "not a constr")
+        ("(case (builtin addInteger) (error))", "not a constr")
+        ("[(builtin divideInteger) (con integer 1) (con integer 0)]", "divideInteger: cannot divide by zero")
+    ]
+    for c in cases { assert result_at(c.0, .V3, 10)? == c.1 }
+}
+
+test "a limit equal to the cost is enough, and one less is not" {
+    let term = "[(builtin appendByteString) [(builtin appendByteString) (con bytestring #0102) (con bytestring #)] (con bytestring #03)]"
+    let ctx = v3_at_10()?
+    let full = parse_program("(program 1.1.0 $term)")?.eval(ctx, .Counting)
+    let cost = full.spent
+    let runs: Vec<(i64, i64, bool)> = [(0, 0, true), (1, 1, true), (-1, 0, false), (0, -1, false), (std.i64.MAX - cost.cpu, 0, true)]
+    for r in runs {
+        let limit = ExBudget { cpu: cost.cpu + r.0, mem: cost.mem + r.1 }
+        let e = parse_program("(program 1.1.0 $term)")?.eval(ctx, .Restricting(limit))
+        assert e.error.is_none() == r.2
+        assert e.spent == cost
+        if !r.2 { assert e.error == .Some(.OutOfBudget(ExBudget { cpu: r.0, mem: r.1 })) }
+    }
+    for limit in [ExBudget { cpu: 0, mem: 0 }, ExBudget { cpu: 99, mem: 100 }, ExBudget { cpu: 100, mem: 99 }, ExBudget { cpu: -5, mem: 1000 }] {
+        let e = parse_program("(program 1.1.0 (error))")?.eval(ctx, .Restricting(limit))
+        assert e.error is .Some(.OutOfBudget { .. })
+    }
+}
+
+/// Runs `n` forces around `(error)` with a budget that covers the start only.
+priv fn forced_error(n: u64) -> Evaluation fails { ParseError, LanguageNotAvailable } {
+    let text = "(program 1.1.0 ${"(force ".repeat(n)}(error)${")".repeat(n)})"
+    parse_program(text)?.eval(v3_at_10()?, .Restricting(ExBudget { cpu: 100, mem: 100 }))
+}
+
+test "steps are paid for two hundred at a time" {
+    // Up to 199 steps go unnoticed when the script fails first; `defaultSlippage` in Cek/Internal.hs.
+    for n in [0u64, 1, 199] {
+        let e = forced_error(n)?
+        assert e.error == .Some(.ExplicitError)
+        assert e.spent == ExBudget { cpu: 100, mem: 100 }
+    }
+    for n in [200u64, 201, 399] {
+        let e = forced_error(n)?
+        assert e.error == .Some(.OutOfBudget(ExBudget { cpu: -200 * 16000, mem: -200 * 100 }))
+    }
+    // The second batch is paid at step 400.
+    let text = "(program 1.1.0 ${"(force ".repeat(400)}(error)${")".repeat(400)})"
+    let e = parse_program(text)?.eval(v3_at_10()?, .Counting)
+    assert e.spent == ExBudget { cpu: 100 + 400 * 16000, mem: 100 + 400 * 100 }
+    let loop_text = "(program 1.1.0 [(lam x [x x]) (lam x [x x])])"
+    let endless = parse_program(loop_text)?.eval(v3_at_10()?, .Restricting(ExBudget { cpu: 1_000_000_000, mem: 1_000_000_000 }))
+    let .Some(.OutOfBudget(left)) = endless.error else {
+        assert false
+        return
+    }
+    assert left.cpu < 0 && left.cpu >= -200 * 16000 && left.mem > 0
+    assert endless.spent.cpu == 1_000_000_000 - left.cpu
+}
+
+test "messages are kept in order, up to the failure" {
+    let trace = "(force (builtin trace))"
+    let text = "(program 1.1.0 [(lam a [(lam b (error)) [$trace (con string \"two\") (con unit ())]]) [$trace (con string \"\u{e9}n\") (con unit ())]])"
+    let e = parse_program(text)?.eval(v3_at_10()?, .Counting)
+    assert e.error == .Some(.ExplicitError)
+    assert e.logs == ["\u{e9}n", "two"]
+}
+
+test "every variable is found at every depth" {
+    // Binds 0 to 69, then picks one.
+    for pick in 0u64..70 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("(program 1.1.0 ")
+        for i in 0u64..70 {
+            b.push_str("[(lam x")
+            b.push_u64(i)
+            b.push_str(" ")
+        }
+        b.push_str("x")
+        b.push_u64(pick)
+        for i in 0u64..70 {
+            b.push_str(") (con integer ")
+            b.push_u64(69 - i)
+            b.push_str(")]")
+        }
+        b.push_str(")")
+        let e = parse_program(b.to_str()?)?.eval(v3_at_10()?, .Counting)
+        assert e.result_constant() is .Some(.Small(n)) && n == pick.to_i64()
+    }
+    // One past the last is free.
+    let open = open_program("[(lam x [(lam y (error)) (con unit ())]) (con unit ())]", 3)?
+    assert open.eval(v3_at_10()?, .Counting).error == .Some(.OpenTermEvaluated(3))
+}
+
+test "constr evaluates its fields in order and case applies them in order" {
+    // Each field announces itself.
+    let field = "[(force (builtin trace)) (con string \"N\") (con integer N)]"
+    let fields: Vec<str> = []
+    for i in 1u64..6 { fields.push(field.replace("N", "$i")) }
+    let all = std.text.join(fields, " ")
+    let pick = "(lam a (lam b (lam c (lam d (lam e [(builtin subtractInteger) [(builtin subtractInteger) e a] d])))))"
+    let e = parse_program("(program 1.1.0 (case (constr 1 $all) (error) $pick (error)))")?.eval(v3_at_10()?, .Counting)
+    assert e.logs == ["1", "2", "3", "4", "5"]
+    assert e.result_constant() is .Some(.Small(n)) && n == 0
+    let kept = parse_program("(program 1.1.0 (constr 3 $all))")?.eval(v3_at_10()?, .Counting).into_program()
+    assert kept is .Some(p) && p.to_text() == "(program 1.1.0 (constr 3 (con integer 1) (con integer 2) (con integer 3) (con integer 4) (con integer 5)))"
+}
+
+/// Data that doubles `levels` times: small in memory, astronomically large written out.
+priv fn doubled(levels: u64) -> str {
+    let twice = "[(lam x [(builtin listData) [(force (builtin mkCons)) x [(force (builtin mkCons)) x (con (list data) [])]]]) "
+    "${twice.repeat(levels)}(con data (I 7))${"]".repeat(levels)}"
+}
+
+test "data with shared parts is paid for before it is walked" {
+    let big = doubled(60)
+    let mainnet = Budget.Restricting(ExBudget { cpu: 10_000_000_000, mem: 14_000_000 })
+    for call in ["[(builtin equalsData) $big $big]", "[(builtin serialiseData) $big]"] {
+        let e = parse_program("(program 1.1.0 $call)")?.eval(v3_at_10()?, mainnet)
+        assert e.error is .Some(.OutOfBudget { .. })
+    }
+    // Next to a small value the comparison costs what the small one does, and works.
+    let e = parse_program("(program 1.1.0 [(builtin equalsData) $big (con data (I 7))])")?.eval(v3_at_10()?, mainnet)
+    assert e.result_constant() is .Some(.Bool(false))
+    let e = parse_program("(program 1.1.0 [(builtin equalsData) ${doubled(8)} ${doubled(8)}])")?.eval(v3_at_10()?, mainnet)
+    assert e.result_constant() is .Some(.Bool(true))
+    // `unValueData` counts nodes the same way.
+    let value = parse_program("(program 1.1.0 [(builtin unValueData) $big])")?.eval(Context.with_shipped_costs(.V3, 11)?, mainnet)
+    assert value.error is .Some(.OutOfBudget { .. })
+}

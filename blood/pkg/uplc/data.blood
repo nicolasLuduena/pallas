@@ -337,7 +337,7 @@ priv fn open_constr(s: [u8], at: u64, tag: u64, next: u64, from: u64) -> (OpenDa
     } else if tag == 102 {
         let pair = read_head(s, p)?
         if pair.major != 4 { return data_fail(p, "expected a list")? }
-        if pair.arg is .Some(n) && n != 2 { return data_fail(p, "expected exactly two elements")? }
+        if pair.arg is .Some(n) { if n != 2 { return data_fail(p, "expected exactly two elements")? } }
         closes = pair.arg.is_none()
         let word = read_head(s, pair.next)?
         if word.major != 0 { return data_fail(pair.next, "expected an unsigned integer")? }
