@@ -1,0 +1,148 @@
+alonzo	collateralPercentage	ok	70000	the ledger's field is a Word16
+alonzo	collateralPercentage	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	costModels	ok	"" "7" "x" -1 0 0.5 1.5 18446744073709551616 5000000000 70000 7e0 [] null true	parseCostModels takes an object only
+alonzo	costModels	ok	{}	AlonzoGenesis needs a PlutusV1 model
+alonzo	costModels/PlutusV1	ok	remove	AlonzoGenesis needs a PlutusV1 model
+alonzo	costModels/PlutusV1	ok	{}	costModelFromMap fails on a missing parameter; Pallas puts 0
+alonzo	costModels/PlutusV1/*	ok	"" "7" "x" 0.5 1.5 18446744073709551616 [] null true {}	a cost is an Int64; Pallas puts 0 for anything else
+alonzo	costModels/PlutusV1/addInteger-cpu-arguments-intercept	ok	0.5 1.5 18446744073709551616	a cost is an Int64; Pallas puts 0 for anything else
+alonzo	costModels/PlutusV1/addInteger-cpu-arguments-intercept	ok	remove	costModelFromMap fails on a missing parameter; Pallas puts 0
+alonzo	costModels/PlutusV1/addInteger-cpu-arguments-slope	ok	0.5 1.5 18446744073709551616	a cost is an Int64; Pallas puts 0 for anything else
+alonzo	costModels/PlutusV1/addInteger-cpu-arguments-slope	ok	remove	costModelFromMap fails on a missing parameter; Pallas puts 0
+alonzo	executionPrices/prMem/denominator	ok	0	a ratio with denominator 0
+alonzo	executionPrices/prMem/denominator	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	executionPrices/prMem/numerator	refused	18446744073709551616	the ledger reads integers of any size and reduces the ratio to 64 bits
+alonzo	executionPrices/prMem/numerator	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	executionPrices/prSteps/denominator	ok	0	a ratio with denominator 0
+alonzo	executionPrices/prSteps/denominator	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	executionPrices/prSteps/numerator	refused	18446744073709551616	the ledger reads integers of any size and reduces the ratio to 64 bits
+alonzo	executionPrices/prSteps/numerator	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	extraConfig	ok	[]	withObject refuses an array; serde reads one as a struct
+alonzo	extraConfig/costModels	ok	"" "7" "x" -1 0 0.5 1.5 18446744073709551616 5000000000 70000 7e0 [] true	parseCostModels takes an object only
+alonzo	extraConfig/costModels/PlutusV1	ok	{}	costModelFromMap fails on a missing parameter; Pallas puts 0
+alonzo	extraConfig/costModels/PlutusV1	refused	null	parseCostModel reads the key with .:?, so null is absent
+alonzo	extraConfig/costModels/PlutusV1/*	ok	"" "7" "x" 0.5 1.5 18446744073709551616 [] null true {}	a cost is an Int64; Pallas puts 0 for anything else
+alonzo	extraConfig/costModels/PlutusV2	ok	{}	costModelFromMap fails on a missing parameter; Pallas puts 0
+alonzo	extraConfig/costModels/PlutusV2	refused	null	parseCostModel reads the key with .:?, so null is absent
+alonzo	extraConfig/costModels/PlutusV2/*	ok	"" "7" "x" 0.5 1.5 18446744073709551616 [] null true {}	a cost is an Int64; Pallas puts 0 for anything else
+alonzo	lovelacePerUTxOWord	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxBlockExUnits/exUnitsMem	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxBlockExUnits/exUnitsSteps	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxBlockExUnits/memory	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxBlockExUnits/steps	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxCollateralInputs	ok	70000	the ledger's field is a Word16
+alonzo	maxCollateralInputs	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxTxExUnits/exUnitsMem	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxTxExUnits/exUnitsSteps	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxTxExUnits/memory	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxTxExUnits/steps	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+alonzo	maxValueSize	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+byron	avvmDistr/*	ok	"" "x"	an amount is a string of digits; Pallas panics on it later
+byron	nonAvvmBalances/*	ok	"" "x"	an amount is a string of digits; Pallas panics on it later
+conway	committee/members/*	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	committee/threshold	refused	0 0.5	a BoundedRatio is a decimal or an object, everywhere
+conway	committee/threshold/denominator	ok	0	a ratio with denominator 0
+conway	committee/threshold/denominator	refused	18446744073709551616	the ledger reads integers of any size and reduces the ratio to 64 bits
+conway	committee/threshold/denominator	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	committee/threshold/numerator	ok	5000000000 70000	UnitInterval: from 0 to 1
+conway	committeeMaxTermLength	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	committeeMinSize	ok	5000000000 70000	the ledger's field is a Word16
+conway	committeeMinSize	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	constitution/anchor/dataHash	ok	"" "7" "x"	a hash is hex of its exact length
+conway	constitution/script	ok	"" "7" "x"	a hash is hex of its exact length
+conway	dRepActivity	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	dRepDeposit	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	dRepVotingThresholds/committeeNoConfidence	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/committeeNormal	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/hardForkInitiation	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/motionNoConfidence	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/ppEconomicGroup	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/ppGovGroup	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/ppNetworkGroup	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/ppTechnicalGroup	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/treasuryWithdrawal	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	dRepVotingThresholds/updateToConstitution	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	govActionDeposit	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	govActionLifetime	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	minFeeRefScriptCostPerByte	refused	0.5 1.5 7e0	a BoundedRatio is a decimal or an object, everywhere
+conway	plutusV3CostModel/*	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+conway	poolVotingThresholds/committeeNoConfidence	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	poolVotingThresholds/committeeNormal	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	poolVotingThresholds/hardForkInitiation	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	poolVotingThresholds/motionNoConfidence	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+conway	poolVotingThresholds/ppSecurityGroup	ok	-1 1.5 18446744073709551616 5000000000 70000 7e0	UnitInterval: from 0 to 1
+shelley	activeSlotsCoeff	ok	-1 0 1.5 18446744073709551616 5000000000 70000 7e0	PositiveUnitInterval: above 0, up to 1
+shelley	epochLength	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	epochLength	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	extraConfig/initialFunds	ok	[]	withObject refuses an array; serde reads one as a struct
+shelley	extraConfig/initialFunds/data/*	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	extraConfig/stakeCredentials	ok	[]	withObject refuses an array; serde reads one as a struct
+shelley	extraConfig/stakeCredentials/data/*	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	extraConfig/stakePools	ok	[]	withObject refuses an array; serde reads one as a struct
+shelley	extraConfig/stakePools/data/*/accountAddress/credential/keyHash	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	extraConfig/stakePools/data/*/accountAddress/network	ok	"" "7" "x"	Network is Mainnet or Testnet
+shelley	extraConfig/stakePools/data/*/cost	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	extraConfig/stakePools/data/*/margin	ok	-1 1.5 5000000000 70000 7e0	UnitInterval: from 0 to 1
+shelley	extraConfig/stakePools/data/*/pledge	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	extraConfig/stakePools/data/*/poolId	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	extraConfig/stakePools/data/*/vrf	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	genDelegs/*/delegate	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	genDelegs/*/vrf	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	initialFunds/*	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	maxKESEvolutions	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	maxKESEvolutions	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	maxLovelaceSupply	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	networkId	ok	"" "7" "x"	Network is Mainnet or Testnet
+shelley	networkMagic	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/a0	ok	-1	NonNegativeInterval: 0 or more
+shelley	protocolParams/decentralisationParam	ok	-1 1.5 5000000000 70000 7e0	UnitInterval: from 0 to 1
+shelley	protocolParams/eMax	ok	5000000000	the ledger's field is a Word32
+shelley	protocolParams/eMax	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/keyDeposit	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/maxBlockBodySize	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/maxBlockHeaderSize	ok	70000	the ledger's field is a Word16
+shelley	protocolParams/maxBlockHeaderSize	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/maxTxSize	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/minFeeA	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	protocolParams/minFeeA	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/minFeeB	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	protocolParams/minFeeB	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/minPoolCost	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/minPoolCost	refused	null remove	read with .:? and a default of 0
+shelley	protocolParams/minUTxOValue	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/minUTxOValue	refused	null remove	read with .:? and a default of 0
+shelley	protocolParams/nOpt	ok	70000	the ledger's field is a Word16
+shelley	protocolParams/nOpt	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/poolDeposit	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/protocolVersion/major	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/protocolVersion/minor	ok	5000000000	the ledger's field is a Word32
+shelley	protocolParams/protocolVersion/minor	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	protocolParams/rho	ok	-1 1.5 5000000000 70000 7e0	UnitInterval: from 0 to 1
+shelley	protocolParams/tau	ok	-1 1.5 5000000000 70000 7e0	UnitInterval: from 0 to 1
+shelley	securityParam	ok	0	NonZero Word64
+shelley	securityParam	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	securityParam	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	slotLength	refused	0.5 1.5	NominalDiffTimeMicro takes fractions of a second
+shelley	slotLength	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	slotLength	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	slotsPerKESPeriod	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	slotsPerKESPeriod	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	staking/pools/*/cost	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	staking/pools/*/margin	ok	-1 1.5 5000000000 70000 7e0	UnitInterval: from 0 to 1
+shelley	staking/pools/*/metadata/hash	ok	"7" "x"	the metadata hash is hex
+shelley	staking/pools/*/owners/*	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	staking/pools/*/pledge	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	staking/pools/*/publicKey	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	staking/pools/*/relays/*	ok	{}	the key names the kind of relay; Pallas reads every relay as a SingleHostAddr
+shelley	staking/pools/*/relays/*/single host address	ok	remove	the key names the kind of relay; Pallas reads every relay as a SingleHostAddr
+shelley	staking/pools/*/relays/*/single host address/port	ok	70000	the key names the kind of relay; Pallas reads every relay as a SingleHostAddr
+shelley	staking/pools/*/relays/*/single host address/port	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent
+shelley	staking/pools/*/relays/*/single host name	ok	remove {}	the key names the kind of relay; Pallas reads every relay as a SingleHostAddr
+shelley	staking/pools/*/relays/*/single host name/dnsName	ok	-1 0 0.5 1.5 18446744073709551616 5000000000 70000 7e0 [] null remove true {}	the key names the kind of relay; Pallas reads every relay as a SingleHostAddr
+shelley	staking/pools/*/relays/*/single host name/port	ok	"" "7" "x" -1 0.5 1.5 18446744073709551616 5000000000 70000 [] true {}	the key names the kind of relay; Pallas reads every relay as a SingleHostAddr
+shelley	staking/pools/*/rewardAccount/credential/keyHash	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	staking/pools/*/rewardAccount/network	ok	"" "7" "x"	Network is Mainnet or Testnet
+shelley	staking/pools/*/vrf	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	staking/stake/*	ok	"" "7" "x"	a hash is hex of its exact length
+shelley	updateQuorum	refused	5000000000	the ledger's field is 64 bits wide, Pallas's 32
+shelley	updateQuorum	refused	7e0	aeson reads 7e0 as the integer 7; serde refuses an exponent

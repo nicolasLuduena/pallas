@@ -1,0 +1,314 @@
+/// The Shelley genesis file.
+namespace pallas.configs.shelley
+
+@derive(Copy, Eq, Show)
+pub struct GenDelegs {
+    pub delegate: Option<pallas.crypto.Hash28>
+    pub vrf: Option<pallas.crypto.Hash32>
+}
+
+impl pallas.configs.Read for GenDelegs {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        GenDelegs {
+            delegate: pallas.configs.optional(v, "delegate", at)?
+            vrf: pallas.configs.optional(v, "vrf", at)?
+        }
+    }
+}
+
+/// The Shelley protocol parameters a network starts with.
+///
+/// Not the parameters in force at a later slot: update proposals and hard forks change them, and a
+/// node reads the current ones from its ledger state.
+@derive(Eq, Show)
+pub struct GenesisProtocolParams {
+    pub protocol_version: pallas.primitives.ProtocolVersion
+    pub max_tx_size: u32
+    pub max_block_body_size: u32
+    pub max_block_header_size: u16
+    pub key_deposit: u64
+    /// Zero when the file leaves it out.
+    pub min_utxo_value: u64
+    pub min_fee_a: u64
+    pub min_fee_b: u64
+    pub pool_deposit: u64
+    pub n_opt: u16
+    /// Zero when the file leaves it out.
+    pub min_pool_cost: u64
+    pub e_max: u32
+    pub extra_entropy: pallas.primitives.Nonce
+    pub decentralisation_param: pallas.primitives.RationalNumber
+    pub rho: pallas.primitives.RationalNumber
+    pub tau: pallas.primitives.RationalNumber
+    pub a0: pallas.primitives.RationalNumber
+}
+
+impl pallas.configs.Read for GenesisProtocolParams {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        GenesisProtocolParams {
+            protocol_version: pallas.configs.field(v, "protocolVersion", at)?
+            max_tx_size: pallas.configs.field(v, "maxTxSize", at)?
+            max_block_body_size: pallas.configs.field(v, "maxBlockBodySize", at)?
+            max_block_header_size: pallas.configs.field(v, "maxBlockHeaderSize", at)?
+            key_deposit: pallas.configs.field(v, "keyDeposit", at)?
+            min_utxo_value: pallas.configs.optional<u64>(v, "minUTxOValue", at)? ?? 0
+            min_fee_a: pallas.configs.field(v, "minFeeA", at)?
+            min_fee_b: pallas.configs.field(v, "minFeeB", at)?
+            pool_deposit: pallas.configs.field(v, "poolDeposit", at)?
+            n_opt: pallas.configs.field(v, "nOpt", at)?
+            min_pool_cost: pallas.configs.optional<u64>(v, "minPoolCost", at)? ?? 0
+            e_max: pallas.configs.field(v, "eMax", at)?
+            extra_entropy: read_entropy(pallas.configs.member(v, "extraEntropy", at)?, pallas.configs.join_path(at, "extraEntropy"))?
+            decentralisation_param: rational(v, "decentralisationParam", .Unit, at)?
+            rho: rational(v, "rho", .Unit, at)?
+            tau: rational(v, "tau", .Unit, at)?
+            a0: rational(v, "a0", .NonNegative, at)?
+        }
+    }
+}
+
+priv fn rational(
+    v: std.json.Value,
+    key: str,
+    interval: pallas.configs.Interval,
+    at: str,
+) -> pallas.primitives.RationalNumber fails { pallas.configs.Error } {
+    pallas.configs.read_rational(pallas.configs.member(v, key, at)?, interval, pallas.configs.join_path(at, key))?
+}
+
+/// `{"tag": "NeutralNonce"}` or `{"tag": "Nonce", "contents": <hash>}`.
+priv fn read_entropy(v: std.json.Value, at: str) -> pallas.primitives.Nonce fails { pallas.configs.Error } {
+    let tag: str = pallas.configs.field(v, "tag", at)?
+    match tag {
+        "NeutralNonce" => .NeutralNonce
+        "Nonce" => .Nonce(pallas.configs.field(v, "contents", at)?)
+        _ => fail pallas.configs.Error.new(at, "unknown nonce tag `$tag`")
+    }
+}
+
+/// A relay as text: addresses are not parsed.
+@derive(Eq, Show)
+pub enum Relay {
+    /// Port, IPv4 and IPv6. Under `single host address`.
+    SingleHostAddr { port: Option<u16>, ipv4: Option<str>, ipv6: Option<str> }
+    /// Under `single host name`.
+    SingleHostName { port: Option<u16>, dns_name: str }
+    /// Under `multi host name`.
+    MultiHostName { dns_name: str }
+}
+
+/// The key says which relay it is.
+impl pallas.configs.Read for Relay {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        pallas.configs.expect_object(v, at)?
+        if v.get_view("single host address") is .Some(r) {
+            let inner = pallas.configs.join_path(at, "single host address")
+            return .SingleHostAddr {
+                port: pallas.configs.optional(r, "port", inner)?
+                ipv4: pallas.configs.optional(r, "IPv4", inner)?
+                ipv6: pallas.configs.optional(r, "IPv6", inner)?
+            }
+        }
+        if v.get_view("single host name") is .Some(r) {
+            let inner = pallas.configs.join_path(at, "single host name")
+            return .SingleHostName {
+                port: pallas.configs.optional(r, "port", inner)?
+                dns_name: pallas.configs.field(r, "dnsName", inner)?
+            }
+        }
+        if v.get_view("multi host name") is .Some(r) {
+            let inner = pallas.configs.join_path(at, "multi host name")
+            return .MultiHostName { dns_name: pallas.configs.field(r, "dnsName", inner)? }
+        }
+        fail pallas.configs.Error.new(at, "unknown kind of relay")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RewardAccount {
+    pub credential: pallas.primitives.StakeCredential
+    pub network: pallas.primitives.NetworkId
+}
+
+impl pallas.configs.Read for RewardAccount {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        RewardAccount {
+            credential: pallas.configs.field(v, "credential", at)?
+            network: pallas.configs.field(v, "network", at)?
+        }
+    }
+}
+
+/// A stake pool registered from the start. Reads the current names `poolId` and `accountAddress`,
+/// or the older `publicKey` and `rewardAccount`, and prefers the current ones.
+@derive(Eq, Show)
+pub struct Pool {
+    pub cost: u64
+    pub margin: pallas.primitives.RationalNumber
+    pub metadata: Option<pallas.primitives.PoolMetadata>
+    pub owners: Vec<pallas.crypto.Hash28>
+    pub pledge: u64
+    /// The pool id, which is the hash of its key.
+    pub public_key: pallas.crypto.Hash28
+    pub relays: Vec<Relay>
+    pub reward_account: RewardAccount
+    pub vrf: pallas.crypto.Hash32
+    pub registration_deposit: Option<u64>
+}
+
+impl pallas.configs.Read for Pool {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        // The ledger wants the key. Rust Pallas reads a file without it, and so does this.
+        let owners: Vec<pallas.crypto.Hash28> = if v.get_view("owners").is_some() {
+            pallas.configs.field(v, "owners", at)?
+        } else {
+            []
+        }
+        Pool {
+            cost: pallas.configs.field(v, "cost", at)?
+            margin: rational(v, "margin", .Unit, at)?
+            metadata: pallas.configs.optional(v, "metadata", at)?
+            owners: move owners
+            pledge: pallas.configs.field(v, "pledge", at)?
+            public_key: pallas.configs.renamed(v, "poolId", "publicKey", at)?
+            relays: pallas.configs.field(v, "relays", at)?
+            reward_account: pallas.configs.renamed(v, "accountAddress", "rewardAccount", at)?
+            vrf: pallas.configs.field(v, "vrf", at)?
+            registration_deposit: pallas.configs.optional(v, "registrationDeposit", at)?
+        }
+    }
+}
+
+/// Pools and delegations there from the start, by pool id and by staking key hash.
+@derive(Eq, Show, Default)
+pub struct Staking {
+    pub pools: Option<Map<pallas.crypto.Hash28, Pool>>
+    pub stake: Option<Map<pallas.crypto.Hash28, pallas.crypto.Hash28>>
+}
+
+impl pallas.configs.Read for Staking {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        Staking {
+            pools: pallas.configs.optional(v, "pools", at)?
+            stake: pallas.configs.optional(v, "stake", at)?
+        }
+    }
+}
+
+/// The fields a generator writes under `extraConfig` rather than at the top level. Any other key
+/// is refused.
+@derive(Eq, Show, Default)
+pub struct ExtraConfig {
+    pub initial_funds: Option<pallas.configs.Injection<Map<str, u64>>>
+    pub stake_pools: Option<pallas.configs.Injection<Map<pallas.crypto.Hash28, Pool>>>
+    pub stake_credentials: Option<pallas.configs.Injection<Map<pallas.crypto.Hash28, pallas.crypto.Hash28>>>
+}
+
+impl pallas.configs.Read for ExtraConfig {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        pallas.configs.refuse_unknown_fields(v, ["initialFunds", "stakePools", "stakeCredentials"], at)?
+        ExtraConfig {
+            initial_funds: pallas.configs.optional(v, "initialFunds", at)?
+            stake_pools: pallas.configs.optional(v, "stakePools", at)?
+            stake_credentials: pallas.configs.optional(v, "stakeCredentials", at)?
+        }
+    }
+}
+
+/// A Shelley genesis: what a network starts from. `initial_funds` and `staking` already hold what
+/// the file wrote under `extraConfig`.
+@derive(Eq, Show)
+pub struct GenesisFile {
+    pub active_slots_coeff: Option<pallas.primitives.RationalNumber>
+    /// In slots.
+    pub epoch_length: Option<u64>
+    pub gen_delegs: Option<Map<pallas.crypto.Hash28, GenDelegs>>
+    /// Lovelace by address in hex.
+    pub initial_funds: Option<Map<str, u64>>
+    pub max_lovelace_supply: Option<u64>
+    pub network_id: Option<pallas.primitives.NetworkId>
+    pub network_magic: Option<u32>
+    pub protocol_params: GenesisProtocolParams
+    pub security_param: Option<u64>
+    /// In microseconds; the file holds seconds, which may have a fraction.
+    pub slot_length_micros: Option<u64>
+    pub staking: Option<Staking>
+    /// ISO 8601 text, unchecked.
+    pub system_start: Option<str>
+    pub update_quorum: Option<u64>
+    pub max_kes_evolutions: Option<u64>
+    pub slots_per_kes_period: Option<u64>
+}
+
+/// The file before `extraConfig` is merged into it.
+priv struct Raw {
+    file: GenesisFile
+    extra: ExtraConfig
+}
+
+priv fn read_raw(v: std.json.Value) -> Raw fails { pallas.configs.Error } {
+    let coeff: Option<pallas.primitives.RationalNumber> = if present(v, "activeSlotsCoeff")? {
+        .Some(rational(v, "activeSlotsCoeff", .PositiveUnit, "")?)
+    } else {
+        .None
+    }
+    let slot_length: Option<u64> = if present(v, "slotLength")? {
+        .Some(pallas.configs.read_micros(pallas.configs.member(v, "slotLength", "")?, "slotLength")?)
+    } else {
+        .None
+    }
+    let extra: Option<ExtraConfig> = pallas.configs.optional(v, "extraConfig", "")?
+    let file = GenesisFile {
+        active_slots_coeff: coeff
+        epoch_length: pallas.configs.optional(v, "epochLength", "")?
+        gen_delegs: pallas.configs.optional(v, "genDelegs", "")?
+        initial_funds: pallas.configs.optional(v, "initialFunds", "")?
+        max_lovelace_supply: pallas.configs.optional(v, "maxLovelaceSupply", "")?
+        network_id: pallas.configs.optional(v, "networkId", "")?
+        network_magic: pallas.configs.optional(v, "networkMagic", "")?
+        protocol_params: pallas.configs.field(v, "protocolParams", "")?
+        security_param: pallas.configs.optional(v, "securityParam", "")?
+        slot_length_micros: slot_length
+        staking: pallas.configs.optional(v, "staking", "")?
+        system_start: pallas.configs.optional(v, "systemStart", "")?
+        update_quorum: pallas.configs.optional(v, "updateQuorum", "")?
+        max_kes_evolutions: pallas.configs.optional(v, "maxKESEvolutions", "")?
+        slots_per_kes_period: pallas.configs.optional(v, "slotsPerKESPeriod", "")?
+    }
+    if file.security_param is .Some(k) && k == 0 {
+        fail pallas.configs.Error.new("securityParam", "value is zero")
+    }
+    Raw { file: move file, extra: extra ?? std.Default.default() }
+}
+
+priv fn present(v: std.json.Value, key: str) -> bool fails { pallas.configs.Error } {
+    pallas.configs.expect_object(v, "")?
+    if v.get_view(key) is .Some(x) { !x.is_null() } else { false }
+}
+
+/// Merges `extraConfig` into the file.
+priv fn fold(move raw: Raw) -> GenesisFile fails { pallas.configs.Error } {
+    let Raw { file, extra } = move raw
+    let had_staking = file.staking.is_some()
+    let staking: Staking = file.staking.clone() ?? std.Default.default()
+    file.initial_funds = pallas.configs.resolve("initialFunds", "initialFunds", extra.initial_funds.clone(), file.initial_funds.clone())?
+    staking.pools = pallas.configs.resolve("stakePools", "staking.pools", extra.stake_pools.clone(), staking.pools.clone())?
+    staking.stake = pallas.configs.resolve("stakeCredentials", "staking.stake", extra.stake_credentials.clone(), staking.stake.clone())?
+    file.staking = if had_staking || staking.pools.is_some() || staking.stake.is_some() { .Some(staking) } else { .None }
+    file
+}
+
+/// Reads a genesis from a parsed document. Refuses one that names injection files, which only
+/// [[from_file]] can read.
+pub fn from_json(v: std.json.Value) -> GenesisFile fails { pallas.configs.Error } { fold(read_raw(v)?)? }
+
+/// Reads a genesis file, and the injection files it names from the same directory.
+pub fn from_file(path: str) -> GenesisFile needs { std.sys.Fs } fails { pallas.configs.Error } {
+    let raw = read_raw(pallas.configs.read_file(path)?)?
+    let directory = std.path.parent(path) ?? "."
+    let staking: Staking = raw.file.staking.clone() ?? std.Default.default()
+    raw.extra.initial_funds = pallas.configs.load_injection(directory, "initialFunds", "initialFunds", raw.extra.initial_funds.clone(), raw.file.initial_funds)?
+    raw.extra.stake_pools = pallas.configs.load_injection(directory, "stakePools", "staking.pools", raw.extra.stake_pools.clone(), staking.pools)?
+    raw.extra.stake_credentials = pallas.configs.load_injection(directory, "stakeCredentials", "staking.stake", raw.extra.stake_credentials.clone(), staking.stake)?
+    fold(raw)?
+}

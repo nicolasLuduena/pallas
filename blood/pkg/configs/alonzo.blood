@@ -1,0 +1,69 @@
+/// The Alonzo genesis file.
+namespace pallas.configs.alonzo
+
+/// What the Alonzo hard fork adds to a network's parameters.
+///
+/// These are the values at the fork. Later eras and update proposals changed them, the cost models
+/// included; a node reads the current ones from its ledger state.
+@derive(Eq, Show)
+pub struct GenesisFile {
+    pub lovelace_per_utxo_word: u64
+    pub execution_prices: pallas.primitives.ExUnitPrices
+    pub max_tx_ex_units: pallas.primitives.ExUnits
+    pub max_block_ex_units: pallas.primitives.ExUnits
+    pub max_value_size: u32
+    pub collateral_percentage: u16
+    pub max_collateral_inputs: u16
+    /// Those of `extraConfig` included, which replace the top-level ones language by language.
+    pub cost_models: pallas.configs.GenesisCostModels
+}
+
+/// `priceMemory` and `priceSteps`, or the older `prMem` and `prSteps`. Prefers the current names.
+pub fn read_prices(v: std.json.Value, at: str) -> pallas.primitives.ExUnitPrices fails { pallas.configs.Error } {
+    let mem: Price = pallas.configs.renamed(v, "priceMemory", "prMem", at)?
+    let step: Price = pallas.configs.renamed(v, "priceSteps", "prSteps", at)?
+    pallas.primitives.ExUnitPrices { mem_price: mem.value, step_price: step.value }
+}
+
+/// 0 or more.
+@derive(Copy)
+priv struct Price { value: pallas.primitives.RationalNumber }
+
+impl pallas.configs.Read for Price {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        Price { value: pallas.configs.read_rational(v, .NonNegative, at)? }
+    }
+}
+
+/// `memory` and `steps`, or the older `exUnitsMem` and `exUnitsSteps`. Prefers the current names.
+pub fn read_ex_units(v: std.json.Value, at: str) -> pallas.primitives.ExUnits fails { pallas.configs.Error } {
+    pallas.primitives.ExUnits {
+        mem: pallas.configs.renamed(v, "memory", "exUnitsMem", at)?
+        steps: pallas.configs.renamed(v, "steps", "exUnitsSteps", at)?
+    }
+}
+
+pub fn from_json(v: std.json.Value) -> GenesisFile fails { pallas.configs.Error } {
+    let models: pallas.configs.GenesisCostModels = pallas.configs.field(v, "costModels", "")?
+    if models.plutus_v1.is_none() {
+        fail pallas.configs.Error.new("costModels", "missing the `PlutusV1` cost model")
+    }
+    if v.get_view("extraConfig") is .Some(extra) && !extra.is_null() {
+        let injected: Option<pallas.configs.GenesisCostModels> = pallas.configs.optional(extra, "costModels", "extraConfig")?
+        if move injected is .Some(more) { models = models.override_with(more) }
+    }
+    GenesisFile {
+        lovelace_per_utxo_word: pallas.configs.field(v, "lovelacePerUTxOWord", "")?
+        execution_prices: read_prices(pallas.configs.member(v, "executionPrices", "")?, "executionPrices")?
+        max_tx_ex_units: read_ex_units(pallas.configs.member(v, "maxTxExUnits", "")?, "maxTxExUnits")?
+        max_block_ex_units: read_ex_units(pallas.configs.member(v, "maxBlockExUnits", "")?, "maxBlockExUnits")?
+        max_value_size: pallas.configs.field(v, "maxValueSize", "")?
+        collateral_percentage: pallas.configs.field(v, "collateralPercentage", "")?
+        max_collateral_inputs: pallas.configs.field(v, "maxCollateralInputs", "")?
+        cost_models: move models
+    }
+}
+
+pub fn from_file(path: str) -> GenesisFile needs { std.sys.Fs } fails { pallas.configs.Error } {
+    from_json(pallas.configs.read_file(path)?)?
+}

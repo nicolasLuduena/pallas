@@ -1,0 +1,163 @@
+/// Exact JSON numbers.
+namespace pallas.configs
+
+/// The most decimal places the ledger takes in a rational (`maxDecimalsWord64`).
+const MAX_DECIMALS: i64 = 19
+
+/// More digits than any number the ledger keeps from a genesis can have.
+const MAX_DIGITS: u64 = 100
+
+/// `digits * 10^exponent`, negated when `negative`. Like `normalize` of Haskell's `Scientific`:
+/// `digits` has no zero at either end, and zero has no digits and exponent 0.
+priv struct Scientific {
+    negative: bool
+    digits: str
+    exponent: i64
+}
+
+impl Read for Scientific {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        if v is .Number { value } { scientific(value.text) } else { fail wrong_type(v, at, "a number") }
+    }
+}
+
+/// `text` is a JSON number, so its shape is known.
+priv fn scientific(text: str) -> Scientific {
+    let negative = text.starts_with("-")
+    let digits: str = ""
+    let places: i64 = 0
+    let written: i64 = 0
+    let written_negative = false
+    let part: u64 = 0 // 0 for the whole digits, 1 for the fraction, 2 for the exponent
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' {
+            part = 1
+        } else if c == 'e' || c == 'E' {
+            part = 2
+        } else if c == '-' {
+            if part == 2 { written_negative = true }
+        } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_i64()
+            if part == 2 {
+                // Past this no amount of digits brings the number back into range.
+                if written < 1_000_000_000_000_000 { written = written * 10 + d }
+            } else {
+                if part == 1 { places += 1 }
+                if c != '0' || !digits.is_empty() { digits.push(text[i..i + 1]) }
+            }
+        }
+    }
+    let kept = digits.len()
+    while kept > 0 && digits.byte(kept - 1) == '0' { kept -= 1 }
+    if kept == 0 { return Scientific { negative: false, digits: "", exponent: 0 } }
+    let dropped = (digits.len() - kept).to_i64()
+    let exponent = (if written_negative { -written } else { written }) - places + dropped
+    Scientific { negative, digits: digits[0..kept].clone(), exponent }
+}
+
+priv fn Scientific.coefficient(s: Scientific, at: str) -> std.bigint.BigInt fails { Error } {
+    if s.digits.is_empty() { return std.bigint.BigInt.zero() }
+    if s.digits.len() > MAX_DIGITS { fail Error.new(at, "number with too many digits") }
+    let n = std.bigint.BigInt.parse(s.digits) catch { _ => fail Error.new(at, "invalid number") }
+    if s.negative { n.neg() } else { n }
+}
+
+priv fn ten_to(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+/// A whole number of any size: `5e2` and `500.0` are 500, as for the ledger.
+priv fn read_integer(v: std.json.Value, at: str) -> std.bigint.BigInt fails { Error } {
+    let s = Scientific.read(v, at)?
+    if s.exponent < 0 { fail Error.new(at, "invalid value: a fraction, expected an integer") }
+    if s.exponent > MAX_DIGITS.to_i64() { fail Error.new(at, "integer out of range") }
+    s.coefficient(at)?.mul(ten_to(s.exponent))
+}
+
+/// Which numbers a rational field takes.
+@derive(Copy)
+pub enum Interval {
+    /// From 0 to 1, both included. The ledger's `UnitInterval`.
+    Unit
+    /// Above 0, up to 1. `PositiveUnitInterval`.
+    PositiveUnit
+    /// 0 or more. `NonNegativeInterval`.
+    NonNegative
+}
+
+/// Reads a decimal such as `0.05`, or an object with `numerator` and `denominator`, in lowest
+/// terms. Follows `FromJSON (BoundedRatio b Word64)` of `Cardano.Ledger.BaseTypes`.
+pub fn read_rational(
+    v: std.json.Value,
+    interval: Interval,
+    at: str,
+) -> pallas.primitives.RationalNumber fails { Error } {
+    let one = std.bigint.BigInt.one()
+    let n = one.clone()
+    let d = one.clone()
+    if v.is_object() {
+        n = read_integer(member(v, "numerator", at)?, join_path(at, "numerator"))?
+        d = read_integer(member(v, "denominator", at)?, join_path(at, "denominator"))?
+        if d.is_zero() { fail Error.new(at, "zero denominator") }
+    } else {
+        let s = Scientific.read(v, at)?
+        if s.negative { fail Error.new(at, "value is negative") }
+        if s.exponent < -MAX_DECIMALS { fail Error.new(at, "value is too precise") }
+        if s.exponent > MAX_DECIMALS { fail Error.new(at, "value is too big") }
+        n = s.coefficient(at)?
+        if s.exponent < 0 { d = ten_to(-s.exponent) } else { n = n.mul(ten_to(s.exponent)) }
+    }
+    let r = lowest_terms(n, d, at)?
+    let above_one = r.numerator > r.denominator
+    let fits = match interval {
+        .Unit => !above_one
+        .PositiveUnit => !above_one && r.numerator != 0
+        .NonNegative => true
+    }
+    if !fits { fail Error.new(at, "value is outside of bounds") }
+    r
+}
+
+/// Fails when the fraction is negative or its lowest terms need more than 64 bits. The inputs have
+/// at most 200 digits, which bounds Euclid's algorithm.
+priv fn lowest_terms(
+    n: std.bigint.BigInt,
+    d: std.bigint.BigInt,
+    at: str,
+) -> pallas.primitives.RationalNumber fails { Error } {
+    if !n.is_zero() && n.is_neg() != d.is_neg() { fail Error.new(at, "value is negative") }
+    let num = n.abs()
+    let den = d.abs()
+    let a = num.clone()
+    let b = den.clone()
+    while !b.is_zero() {
+        let r = a.rem(b) ?? std.bigint.BigInt.zero()
+        a = b
+        b = r
+    }
+    try {
+        pallas.primitives.RationalNumber {
+            numerator: num.div(a)?.to_u64_checked()?
+            denominator: den.div(a)?.to_u64_checked()?
+        }
+    } catch {
+        _ => fail Error.new(at, "value does not fit a ratio of 64-bit integers")
+    }
+}
+
+/// Microseconds in a number of seconds, dropping anything finer, like the ledger's
+/// `NominalDiffTimeMicro`.
+pub fn read_micros(v: std.json.Value, at: str) -> u64 fails { Error } {
+    let s = Scientific.read(v, at)?
+    if s.negative { fail Error.new(at, "value is negative") }
+    let exponent = s.exponent + 6
+    if exponent > MAX_DECIMALS { fail Error.new(at, "value is too big") }
+    let n = s.coefficient(at)?
+    let micros = if exponent >= 0 {
+        n.mul(ten_to(exponent))
+    } else if -exponent > MAX_DIGITS.to_i64() {
+        std.bigint.BigInt.zero()
+    } else {
+        n.div(ten_to(-exponent)) ?? std.bigint.BigInt.zero()
+    }
+    micros.to_u64_checked() catch { _ => fail Error.new(at, "value is too big") }
+}

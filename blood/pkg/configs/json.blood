@@ -1,0 +1,205 @@
+/// Reads genesis files the way the ledger's JSON instances do: numbers are taken from their text,
+/// never through a float, so 0.05 is exactly 1/20.
+namespace pallas.configs
+
+/// Why a genesis was refused, and where: `at` is a path such as `protocolParams.rho`, or empty.
+@derive(Eq, Show)
+pub struct Error {
+    pub at: str
+    pub msg: str
+}
+
+pub fn Error.new(at: str, msg: str) -> Error { Error { at: at.clone(), msg: msg.clone() } }
+
+pub fn Error.to_str(e: Error) -> str { if e.at.is_empty() { e.msg.clone() } else { "${e.at}: ${e.msg}" } }
+
+/// A value that a genesis spells in JSON.
+pub trait Read {
+    /// `at` is the path of `v`, for errors.
+    fn read(v: std.json.Value, at: str) -> Self from {} fails { Error };
+}
+
+/// Parses a whole document. Refuses an object that names a key twice: the ledger would keep one of
+/// the two, and Rust Pallas would refuse some and keep the other of the rest.
+pub fn parse_json(bytes: [u8]) -> std.json.Value fails { Error } {
+    let v = std.json.Value.parse_bytes(bytes) catch { e => fail Error { at: "", msg: e.format_in(bytes) } }
+    refuse_repeated_keys(v, "")?
+    v
+}
+
+/// The parser bounds the depth, so this recursion is bounded too.
+priv fn refuse_repeated_keys(v: std.json.Value, at: str) fails { Error } {
+    if v is .Object { keys, values } {
+        let sorted: Vec<str> = []
+        for i in 0..v.len() { sorted.push(keys[i].clone()) }
+        sorted.sort()
+        for i in 1..sorted.len() {
+            if sorted[i] == sorted[i - 1] { fail Error.new(at, "duplicate field `${sorted[i]}`") }
+        }
+        for i in 0..v.len() {
+            if values[i].is_object() || values[i].is_array() {
+                refuse_repeated_keys(values[i], join_path(at, keys[i]))?
+            }
+        }
+    } else if v is .List { items } {
+        for i in 0..v.len() { refuse_repeated_keys(items[i], "$at[$i]")? }
+    }
+}
+
+pub fn join_path(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at.$key" } }
+
+/// Fails unless `v` is an object.
+pub fn expect_object(v: std.json.Value, at: str) fails { Error } {
+    if !v.is_object() { fail wrong_type(v, at, "an object") }
+}
+
+priv fn wrong_type(v: std.json.Value, at: str, wanted: str) -> Error {
+    let found = match v.kind() {
+        .Null => "null"
+        .Bool => "a boolean"
+        .Number => "a number"
+        .Str => "a string"
+        .Array => "an array"
+        .Object => "an object"
+    }
+    Error.new(at, "invalid type: $found, expected $wanted")
+}
+
+/// The value of a key that must be there. `null` counts as a value.
+pub fn member(o: std.json.Value, key: str, at: str) -> view std.json.Value from { o } fails { Error } {
+    expect_object(o, at)?
+    if o.get_view(key) is .Some(v) { return v }
+    fail Error.new(at, "missing field `$key`")
+}
+
+/// Reads the value of a key that must be there.
+pub fn field<T: Read>(o: std.json.Value, key: str, at: str) -> T fails { Error } {
+    T.read(member(o, key, at)?, join_path(at, key))?
+}
+
+/// `.None` when the key is missing or `null`.
+pub fn optional<T: Read>(o: std.json.Value, key: str, at: str) -> Option<T> fails { Error } {
+    expect_object(o, at)?
+    if o.get_view(key) is .Some(v) && !v.is_null() { return .Some(T.read(v, join_path(at, key))?) }
+    .None
+}
+
+/// The value under the current name or, when that is missing or unreadable, under the older one.
+/// This is the ledger's `o .: current <|> o .: older`.
+pub fn renamed<T: Read>(o: std.json.Value, current: str, older: str, at: str) -> T fails { Error } {
+    expect_object(o, at)?
+    let first = try field<T>(o, current, at)
+    let error = match move first {
+        .Ok(x) => return x
+        .Err(e) => e.to_str()
+    }
+    field<T>(o, older, at) catch {
+        e => fail Error.new(at, "neither `$current` nor `$older` can be read ($error; ${e.to_str()})")
+    }
+}
+
+impl Read for bool {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        if v.as_bool() is .Some(x) { x } else { fail wrong_type(v, at, "a boolean") }
+    }
+}
+
+impl Read for str {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        if v.as_str() is .Some(x) { x } else { fail wrong_type(v, at, "a string") }
+    }
+}
+
+impl Read for u64 {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        if v.as_u64() is .Some(x) { return x }
+        let n = read_integer(v, at)?
+        n.to_u64_checked() catch { _ => fail Error.new(at, "integer out of the range of 64 bits") }
+    }
+}
+
+impl Read for i64 {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        if v.as_i64() is .Some(x) { return x }
+        let n = read_integer(v, at)?
+        n.to_i64_checked() catch { _ => fail Error.new(at, "integer out of the range of 64 bits") }
+    }
+}
+
+impl Read for u32 {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let n: u64 = Read.read(v, at)?
+        if n > 0xffff_ffff { fail Error.new(at, "integer out of the range of 32 bits") }
+        n.to_u32()
+    }
+}
+
+impl Read for u16 {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let n: u64 = Read.read(v, at)?
+        if n > 0xffff { fail Error.new(at, "integer out of the range of 16 bits") }
+        n.to_u16()
+    }
+}
+
+impl Read for pallas.crypto.Hash28 {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let text: str = Read.read(v, at)?
+        pallas.crypto.Hash28.from_hex(text) catch { _ => fail Error.new(at, "`$text` is not a 28-byte hash") }
+    }
+}
+
+impl Read for pallas.crypto.Hash32 {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let text: str = Read.read(v, at)?
+        pallas.crypto.Hash32.from_hex(text) catch { _ => fail Error.new(at, "`$text` is not a 32-byte hash") }
+    }
+}
+
+impl<T: Read> Read for Vec<T> {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let out: Vec<T> = []
+        if v is .List { items } {
+            for i in 0..v.len() { out.push(T.read(items[i], "$at[$i]")?) }
+        } else {
+            fail wrong_type(v, at, "an array")
+        }
+        out
+    }
+}
+
+/// A value that a genesis uses as the key of an object.
+pub trait Key {
+    /// `at` is the path of the object, for errors.
+    fn read_key(key: str, at: str) -> Self from {} fails { Error };
+}
+
+impl Key for str {
+    fn read_key(key: str, _at: str) -> Self fails { Error } { key.clone() }
+}
+
+impl Key for pallas.crypto.Hash28 {
+    fn read_key(key: str, at: str) -> Self fails { Error } {
+        pallas.crypto.Hash28.from_hex(key) catch {
+            _ => fail Error.new(at, "the key `$key` is not a 28-byte hash")
+        }
+    }
+}
+
+/// Keeps the order of the file. Refuses two spellings of one key.
+impl<K: Key + Eq + Hash, V: Read> Read for Map<K, V> {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let out: Map<K, V> = Map.new()
+        if v is .Object { keys, values } {
+            for i in 0..v.len() {
+                let key: K = Key.read_key(keys[i], at)?
+                if out.contains(key) { fail Error.new(at, "duplicate field `${keys[i]}`") }
+                let value: V = Read.read(values[i], join_path(at, keys[i]))?
+                out.insert(key, value)
+            }
+        } else {
+            fail wrong_type(v, at, "an object")
+        }
+        out
+    }
+}

@@ -1,0 +1,126 @@
+namespace pallas.configs
+
+priv const INJECTED_FILE_HASH: str = "5f5ef4cb568ce42c470afcf6bfbca574ae345e1323b26be0de40d471db835ad7"
+
+priv fn injection(text: str) -> Injection<Map<str, u64>> fails { Error } { Read.read(json(text)?, "")? }
+
+/// Whether `r` failed with a message that has all of `parts`.
+priv fn refused_with<T>(r: Result<T, Error>, parts: Vec<str>) -> bool {
+    if r is .Err(e) {
+        let text = e.to_str()
+        for part in parts { if !text.contains(part) { return false } }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn funds(key: str, amount: u64) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    out.insert(key.clone(), amount)
+    out
+}
+
+priv fn resolve_funds(
+    move found: Option<Injection<Map<str, u64>>>,
+    move top_level: Option<Map<str, u64>>,
+) -> Option<Map<str, u64>> fails { Error } {
+    resolve("initialFunds", "initialFunds", found, top_level)?
+}
+
+test "an injection is data, a file or nothing" {
+    assert injection("{ \"data\": { \"aa\": 7 } }")? == .Embedded(funds("aa", 7))
+    assert injection("{}")? is .Absent
+    assert injection("{ \"data\": null, \"file\": null }")? is .Absent
+    assert injection("{ \"file\": [\"genesis\", \"funds.json\"], \"hash\": \"abcd\" }")?
+        == .FromFile { file: ["genesis", "funds.json"], hash: "abcd" }
+}
+
+test "a malformed injection is refused" {
+    assert refused_with(try injection("{ \"data\": { \"aa\": \"not a number\" } }"), ["invalid type"])
+    assert refused_with(try injection("{ \"data\": { \"aa\": 7 }, \"file\": [\"funds.json\"], \"hash\": \"abcd\" }"), ["both a data payload"])
+    assert refused_with(try injection("{ \"datum\": { \"aa\": 7 } }"), ["unknown field", "datum"])
+    assert refused_with(try injection("{ \"file\": [\"funds.json\"] }"), ["without its hash"])
+}
+
+test "no injection reads the top level" {
+    assert resolve_funds(.None, .Some(funds("aa", 7)))? == .Some(funds("aa", 7))
+    assert resolve_funds(.Some(.Absent), .Some(funds("aa", 7)))? == .Some(funds("aa", 7))
+    assert resolve_funds(.None, .None)? is .None
+}
+
+test "an injection beats an empty or missing top level" {
+    assert resolve_funds(.Some(.Embedded(funds("bb", 9))), .Some(Map.new()))? == .Some(funds("bb", 9))
+    assert resolve_funds(.Some(.Embedded(funds("bb", 9))), .None)? == .Some(funds("bb", 9))
+    assert resolve_funds(.Some(.Embedded(Map.new())), .Some(Map.new()))? == .Some(Map.new())
+}
+
+test "two sources are refused, even when the injection is empty" {
+    // Different keys on purpose, so the refusal does not rest on a clash.
+    assert refused_with(try resolve_funds(.Some(.Embedded(funds("bb", 9))), .Some(funds("aa", 7))), ["initialFunds", "both populated"])
+    assert refused_with(try resolve_funds(.Some(.Embedded(Map.new())), .Some(funds("aa", 7))), ["both populated"])
+}
+
+test "without a file system an injection file is refused" {
+    let found: Option<Injection<Map<str, u64>>> = .Some(.FromFile { file: ["genesis", "pools.json"], hash: "abcd" })
+    let r = try resolve("stakePools", "staking.pools", found, .Some(Map.new()))
+    assert refused_with(r, ["stakePools", "genesis/pools.json", "cannot be read while parsing"])
+}
+
+priv fn load(
+    move file: Vec<str>,
+    hash: str,
+    top_level: Option<Map<str, u64>>,
+) -> Option<Map<str, u64>> needs { std.sys.Fs } fails { Error } {
+    let named: Option<Injection<Map<str, u64>>> = .Some(.FromFile { file, hash: hash.clone() })
+    let found = load_injection(DATA, "initialFunds", "initialFunds", named, top_level)?
+    resolve_funds(found, top_level.clone())?
+}
+
+test "an injection file is read" {
+    provide { std.sys.Host } {
+        let m = load(["file-injection", "initial-funds.json"], INJECTED_FILE_HASH, .Some(Map.new()))? ?? Map.new()
+        assert m.len() == 3
+        assert m.get_cloned_str("6004d2cf712cfcaafb8bda85dc31baf3a35168d2e28029e0b56c562d37") == .Some(2_250_000_000_000)
+    }
+}
+
+test "an injection file must be there and hash to what the genesis names" {
+    provide { std.sys.Host } {
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+        let file: Vec<str> = ["file-injection", "initial-funds.json"]
+        assert refused_with(try load(file.clone(), wrong, .None), ["initial-funds.json", INJECTED_FILE_HASH, wrong])
+        assert refused_with(try load(["file-injection", "absent.json"], INJECTED_FILE_HASH, .None), ["absent.json", "that extraConfig.initialFunds names cannot be read"])
+        assert refused_with(try load(file.clone(), "abcd", .None), ["abcd", "blake2b-256"])
+    }
+}
+
+test "an injection file must hold the map" {
+    provide { std.sys.Host } {
+        let name = "file-injection-shelley-genesis.json"
+        let hash = pallas.crypto.Hasher256.hash(std.sys.Fs.read("$DATA/$name")?).to_hex()
+        assert refused_with(try load([name.clone()], hash, .None), [name, "does not hold the map extraConfig.initialFunds"])
+    }
+}
+
+test "two sources are refused before the file is read" {
+    provide { std.sys.Host } {
+        let r = try load(["file-injection", "initial-funds.json"], INJECTED_FILE_HASH, .Some(funds("aa", 7)))
+        assert refused_with(r, ["initialFunds", "both populated"])
+        let absent = try load(["file-injection", "absent.json"], INJECTED_FILE_HASH, .Some(funds("aa", 7)))
+        assert refused_with(absent, ["both populated"])
+        assert !refused_with(absent, ["cannot be read"])
+    }
+}
+
+test "a path segment names one file or directory" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = ["", ".", "..", "/etc", "file-injection/initial-funds.json", "a\\b", "a\0b"]
+        for segment in bad {
+            let r = try load([segment.clone(), "initial-funds.json"], INJECTED_FILE_HASH, .None)
+            assert refused_with(r, ["initialFunds", "\"$segment\"", "not one file or directory name"])
+        }
+        assert refused_with(try load(["..", "test_data", "file-injection", "initial-funds.json"], INJECTED_FILE_HASH, .None), ["not one file"])
+        assert refused_with(try load([], INJECTED_FILE_HASH, .None), ["no path"])
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "pallas_configs"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "pallas_crypto" }
+        Dep { name: "pallas_primitives" }
+    ]
+}

@@ -1,0 +1,32 @@
+namespace pallas.configs
+
+test "mainnet and preview conway hold their published values" {
+    provide { std.sys.Host } {
+        let mainnet = pallas.configs.conway.from_file("$DATA/mainnet-conway-genesis.json")?
+        assert ratio(mainnet.pool_voting_thresholds.pp_security_group) == "51/100"
+        assert ratio(mainnet.d_rep_voting_thresholds.pp_gov_group) == "3/4"
+        assert ratio(mainnet.d_rep_voting_thresholds.committee_no_confidence) == "3/5"
+        assert ratio(mainnet.committee.threshold) == "2/3"
+        assert ratio(mainnet.min_fee_ref_script_cost_per_byte) == "15/1"
+        assert mainnet.plutus_v3_cost_model.len() == initial_parameter_count(3)
+        assert mainnet.committee.members.len() == 7
+        assert mainnet.skipped.is_empty()
+        let preview = pallas.configs.conway.from_file("$DATA/preview-conway-genesis.json")?
+        assert preview.committee.members.len() == 1
+        let member = hash28("ff9babf23fef3f54ec29132c07a8e23807d7b395b143ecd8ff79f4c7")?
+        assert preview.committee.members.get(.ScriptHash(member))? == 1000
+    }
+}
+
+test "a committee member is a script or a key" {
+    provide { std.sys.Host } {
+        let v = document("preview-conway")?
+        let hash = "ff9babf23fef3f54ec29132c07a8e23807d7b395b143ecd8ff79f4c7"
+        let with_key = with_edit(v, "committee.members", "{\"keyHash-$hash\":5}")?
+        assert pallas.configs.conway.from_json(with_key)?.committee.members.get(.AddrKeyhash(hash28(hash)?))? == 5
+        for bad in ["$hash", "keyhash-$hash", "keyHash-", "keyHash-ff", "keyHash-$hash-", "keyHash$hash"] {
+            let r = try pallas.configs.conway.from_json(with_edit(v, "committee.members", "{\"$bad\":5}")?)
+            assert refused_with(r, ["committee.members", "not a credential"])
+        }
+    }
+}

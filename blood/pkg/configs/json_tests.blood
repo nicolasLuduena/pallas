@@ -1,0 +1,138 @@
+namespace pallas.configs
+
+priv fn json(text: str) -> std.json.Value fails { Error } { parse_json(std.bytes.of_str(text))? }
+
+/// The rational, or the message of the refusal.
+priv fn rational_text(text: str, interval: Interval) -> str {
+    try { ratio(read_rational(json(text)?, interval, "")?) } catch { e => e.msg.clone() }
+}
+
+test "a decimal is read from its text, exactly" {
+    assert rational_text("0.05", .Unit) == "1/20"
+    assert rational_text("5.0e-2", .Unit) == "1/20"
+    assert rational_text("0.050", .Unit) == "1/20"
+    assert rational_text("5E-2", .Unit) == "1/20"
+    assert rational_text("7.21e-5", .Unit) == "721/10000000"
+    assert rational_text("0.51", .Unit) == "51/100"
+    assert rational_text("1", .Unit) == "1/1"
+    assert rational_text("1.000", .Unit) == "1/1"
+    assert rational_text("10e-1", .Unit) == "1/1"
+    assert rational_text("0", .Unit) == "0/1"
+    assert rational_text("0.0", .Unit) == "0/1"
+    assert rational_text("-0", .Unit) == "0/1"
+    assert rational_text("0e999999999999999999999999", .Unit) == "0/1"
+    // More digits than f32 and f64 hold.
+    assert rational_text("0.1234567890123456789", .Unit) == "1234567890123456789/10000000000000000000"
+    assert rational_text("0.3333333333333333333", .Unit) == "3333333333333333333/10000000000000000000"
+    assert rational_text("44.0000000000000000001", .NonNegative) == "value does not fit a ratio of 64-bit integers"
+}
+
+test "a decimal obeys the ledger's limits" {
+    // At most 19 places once trailing zeros are gone (`maxDecimalsWord64`).
+    assert rational_text("0.0000000000000000001", .Unit) == "1/10000000000000000000"
+    assert rational_text("0.00000000000000000010", .Unit) == "1/10000000000000000000"
+    assert rational_text("0.00000000000000000001", .Unit) == "value is too precise"
+    assert rational_text("1e-20", .Unit) == "value is too precise"
+    assert rational_text("1e-999999999999999999999", .Unit) == "value is too precise"
+    assert rational_text("1e19", .NonNegative) == "10000000000000000000/1"
+    assert rational_text("2e19", .NonNegative) == "value does not fit a ratio of 64-bit integers"
+    assert rational_text("1e20", .NonNegative) == "value is too big"
+    assert rational_text("1e999999999999999999999", .NonNegative) == "value is too big"
+    assert rational_text("18446744073709551615", .NonNegative) == "18446744073709551615/1"
+    assert rational_text("18446744073709551616", .NonNegative) == "value does not fit a ratio of 64-bit integers"
+    assert rational_text("-0.1", .NonNegative) == "value is negative"
+    assert rational_text("1.0000001", .Unit) == "value is outside of bounds"
+    assert rational_text("0", .PositiveUnit) == "value is outside of bounds"
+    assert rational_text("1.1", .PositiveUnit) == "value is outside of bounds"
+    assert rational_text("1", .PositiveUnit) == "1/1"
+    assert rational_text("1.1", .NonNegative) == "11/10"
+    assert rational_text("\"0.1\"", .Unit) == "invalid type: a string, expected a number"
+    assert rational_text("null", .Unit) == "invalid type: null, expected a number"
+}
+
+test "a ratio is reduced and must fit 64 bits" {
+    assert rational_text("{\"numerator\":2,\"denominator\":4}", .Unit) == "1/2"
+    assert rational_text("{\"numerator\":0,\"denominator\":4}", .Unit) == "0/1"
+    assert rational_text("{\"numerator\":-2,\"denominator\":-4}", .Unit) == "1/2"
+    assert rational_text("{\"numerator\":2e0,\"denominator\":4.0}", .Unit) == "1/2"
+    assert rational_text("{\"numerator\":36893488147419103230,\"denominator\":55340232221128654845}", .Unit) == "2/3"
+    assert rational_text("{\"numerator\":36893488147419103230,\"denominator\":36893488147419103232}", .Unit) == "value does not fit a ratio of 64-bit integers"
+    assert rational_text("{\"numerator\":1,\"denominator\":0}", .Unit) == "zero denominator"
+    assert rational_text("{\"numerator\":0,\"denominator\":0}", .Unit) == "zero denominator"
+    assert rational_text("{\"numerator\":-1,\"denominator\":2}", .Unit) == "value is negative"
+    assert rational_text("{\"numerator\":3,\"denominator\":2}", .Unit) == "value is outside of bounds"
+    assert rational_text("{\"numerator\":1.5,\"denominator\":2}", .Unit) == "invalid value: a fraction, expected an integer"
+    assert rational_text("{\"numerator\":1}", .Unit) == "missing field `denominator`"
+}
+
+test "integers are whole numbers however they are written" {
+    assert (try Read.read<u64>(json("5e2")?, "")).ok() == .Some(500)
+    assert (try Read.read<u64>(json("500.0")?, "")).ok() == .Some(500)
+    assert (try Read.read<u64>(json("18446744073709551615")?, "")).ok() == .Some(std.u64.MAX)
+    assert (try Read.read<i64>(json("-9223372036854775808")?, "")).ok() == .Some(std.i64.MIN)
+    assert (try Read.read<u32>(json("4294967295")?, "")).ok() == .Some(4294967295)
+    assert (try Read.read<u16>(json("65535")?, "")).ok() == .Some(65535)
+    for bad in ["-1", "0.5", "1e999999999999999", "18446744073709551616", "true", "\"1\"", "null", "[]", "{}"] {
+        assert (try Read.read<u64>(json(bad)?, "")).is_err()
+    }
+    assert (try Read.read<i64>(json("9223372036854775808")?, "")).is_err()
+    assert (try Read.read<u32>(json("4294967296")?, "")).is_err()
+    assert (try Read.read<u16>(json("65536")?, "")).is_err()
+}
+
+test "a slot length has microseconds" {
+    assert read_micros(json("1")?, "")? == 1_000_000
+    assert read_micros(json("0.1")?, "")? == 100_000
+    assert read_micros(json("0.0000019")?, "")? == 1
+    assert read_micros(json("1e-999999999")?, "")? == 0
+    assert (try read_micros(json("1e99")?, "")).is_err()
+    assert (try read_micros(json("-1")?, "")).is_err()
+}
+
+test "errors name the place" {
+    let e = (try field<Vec<u64>>(json("{\"a\":[1,true]}")?, "a", "")).err() ?? Error.new("", "none")
+    assert e.to_str() == "a[1]: invalid type: a boolean, expected a number"
+}
+
+test "a repeated key is refused at any depth" {
+    assert (try json("{\"a\":1,\"a\":1}")).is_err()
+    assert (try json("{\"a\":[{\"b\":1,\"c\":2,\"b\":3}]}")).is_err()
+    assert (try json("{\"a\":1,\"\\u0061\":1}")).is_err()
+    assert (try json("{\"a\":{\"b\":1},\"b\":1}")).is_ok()
+}
+
+test "hostile documents are refused, not trapped on" {
+    for depth: u64 in [200u64, 100_000] {
+        let open = ""
+        for _ in 0..depth { open.push("[") }
+        assert (try json(open)).is_err()
+        for _ in 0..depth { open.push("]") }
+        assert (try json(open)).is_err()
+        let objects = ""
+        for _ in 0..depth { objects.push("{\"a\":") }
+        assert (try json(objects)).is_err()
+    }
+    let long = "1"
+    for _ in 0..100_000 { long.push("0") }
+    assert (try read_rational(json(long)?, .NonNegative, "")).is_err()
+    assert (try read_rational(json("0.$long")?, .NonNegative, "")).is_ok()
+    let digits = "0."
+    for _ in 0..100_000 { digits.push("7") }
+    assert (try read_rational(json(digits)?, .NonNegative, "")).is_err()
+    assert (try Read.read<u64>(json(digits)?, "")).is_err()
+}
+
+/// Every proper prefix of a real file is refused, and none traps.
+test "a genesis cut at any byte is refused" {
+    provide { std.sys.Host } {
+        for file in ["mainnet-conway", "generated-shelley", "mainnet-alonzo", "preview-byron"] {
+            let bytes = std.sys.Fs.read("$DATA/$file-genesis.json")?
+            // A file may end in white space, which can go.
+            let end = bytes.len()
+            while end > 0 && bytes[end - 1] != '}' { end -= 1 }
+            assert end > 1000
+            assert (try parse_json(bytes.view_of()[0..end])).is_ok()
+            for n in 0..end { assert (try parse_json(bytes.view_of()[0..n])).is_err() }
+        }
+    }
+}

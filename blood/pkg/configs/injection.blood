@@ -1,0 +1,142 @@
+/// Genesis fields written under `extraConfig` instead of at the top level.
+///
+/// Current tooling writes a chain's starting funds, pools and delegations there and leaves the old
+/// fields empty. A reader that only looks at the top level sees an empty chain and no error.
+namespace pallas.configs
+
+/// One `extraConfig` entry.
+@derive(Eq, Show)
+pub enum Injection<T> {
+    /// The data, written inline under `data`.
+    Embedded(T)
+    /// The data is in a separate file: its path segments, and the Blake2b-256 hash its bytes must
+    /// have, in hex.
+    FromFile { file: Vec<str>, hash: str }
+    /// No `data` and no `file`, so nothing is injected.
+    Absent
+}
+
+impl<T: Read> Read for Injection<T> {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        refuse_unknown_fields(v, ["data", "file", "hash"], at)?
+        let data: Option<T> = optional(v, "data", at)?
+        let file: Option<Vec<str>> = optional(v, "file", at)?
+        let hash: Option<str> = optional(v, "hash", at)?
+        if data is .Some(_) && file is .Some(_) {
+            fail Error.new(at, "an injection names both a data payload and a file")
+        }
+        if move data is .Some(x) { return .Embedded(x) }
+        if move file is .Some(segments) {
+            if move hash is .Some(h) { return .FromFile { file: segments, hash: h } }
+            fail Error.new(at, "an injection file is named without its hash")
+        }
+        .Absent
+    }
+}
+
+pub fn refuse_unknown_fields(v: std.json.Value, known: Vec<str>, at: str) fails { Error } {
+    expect_object(v, at)?
+    if v is .Object { keys, .. } {
+        for i in 0..v.len() {
+            if !known.contains(keys[i]) {
+                fail Error.new(at, "unknown field `${keys[i]}`, expected one of ${std.text.join(known, ", ")}")
+            }
+        }
+    }
+}
+
+/// Picks which of the two places a genesis field was written in: the injection, or the top level
+/// when there is none. Two sources are refused, as is an injection still in a file: see
+/// [[load_injection]].
+///
+/// `injected_name` is the key under `extraConfig` and `top_level_name` the field it replaces.
+pub fn resolve<K, V>(
+    injected_name: str,
+    top_level_name: str,
+    move injection: Option<Injection<Map<K, V>>>,
+    move top_level: Option<Map<K, V>>,
+) -> Option<Map<K, V>> fails { Error } {
+    let .Some(found) = injection else { return top_level }
+    match move found {
+        .Absent => top_level
+        .Embedded(injected) => {
+            refuse_two_sources(injected_name, top_level_name, top_level)?
+            .Some(injected)
+        }
+        .FromFile { file, .. } => {
+            refuse_two_sources(injected_name, top_level_name, top_level)?
+            fail Error.new("", "extraConfig.$injected_name names an injection file (${std.text.join(file, "/")}), which cannot be read while parsing")
+        }
+    }
+}
+
+priv fn refuse_two_sources<K, V>(
+    injected_name: str,
+    top_level_name: str,
+    top_level: Option<Map<K, V>>,
+) fails { Error } {
+    if top_level is .Some(m) && !m.is_empty() {
+        fail Error.new("", "extraConfig.$injected_name and $top_level_name are both populated, so the genesis names two sources for one field")
+    }
+}
+
+/// Replaces an injection that is in a file by its data. The file is looked up under `directory`,
+/// that of the shelley genesis, which the node uses for every era. Its hash is checked before its
+/// contents are parsed, and two sources are refused before it is read.
+pub fn load_injection<K: Key + Eq + Hash, V: Read>(
+    directory: str,
+    injected_name: str,
+    top_level_name: str,
+    move injection: Option<Injection<Map<K, V>>>,
+    top_level: Option<Map<K, V>>,
+) -> Option<Injection<Map<K, V>>> needs { std.sys.Fs } fails { Error } {
+    let .Some(found) = injection else { return .None }
+    match move found {
+        .FromFile { file, hash } => {
+            refuse_two_sources(injected_name, top_level_name, top_level)?
+            .Some(.Embedded(read_injection_file<Map<K, V>>(directory, injected_name, file, hash)?))
+        }
+        .Embedded(x) => .Some(.Embedded(x))
+        .Absent => .Some(.Absent)
+    }
+}
+
+priv fn read_injection_file<T: Read>(
+    directory: str,
+    injected_name: str,
+    file: Vec<str>,
+    hash: str,
+) -> T needs { std.sys.Fs } fails { Error } {
+    let field = "extraConfig.$injected_name"
+    if file.is_empty() { fail Error.new("", "$field names a file with no path") }
+    for segment in file {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains("/")
+            || segment.contains("\\") || segment.contains("\0") {
+            fail Error.new("", "$field names the path segment \"$segment\", which is not one file or directory name")
+        }
+    }
+    let expected = pallas.crypto.Hash32.from_hex(hash) catch {
+        _ => fail Error.new("", "$field names the hash $hash, which is not a blake2b-256 hash")
+    }
+    let path = directory.clone()
+    for segment in file { path = std.path.join(path, segment) }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail Error.new("", "the injection file $path that $field names cannot be read ($e)")
+    }
+    let found = pallas.crypto.Hasher256.hash(bytes)
+    if found != expected {
+        fail Error.new("", "the injection file $path hashes to ${found.to_hex()}, not the ${expected.to_hex()} that $field names")
+    }
+    let v = parse_json(bytes) catch {
+        e => fail Error.new("", "the injection file $path does not hold the map $field stands for (${e.to_str()})")
+    }
+    T.read(v, "") catch {
+        e => fail Error.new("", "the injection file $path does not hold the map $field stands for (${e.to_str()})")
+    }
+}
+
+/// Reads a genesis file whole.
+pub fn read_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail Error.new("", "cannot read $path ($e)") }
+    parse_json(bytes)?
+}

@@ -1,0 +1,118 @@
+/// Plutus cost models as a genesis gives them, and the names of their parameters.
+namespace pallas.configs
+
+/// The cost models a genesis starts a network with, each as it was written: the length is not
+/// checked and nothing is padded or cut.
+///
+/// These are not the cost models in force later on. Parameter updates replace them, append
+/// parameters and add languages; a node takes those from the ledger state at the slot it is at.
+@derive(Eq, Show, Default)
+pub struct GenesisCostModels {
+    pub plutus_v1: Option<Vec<i64>>
+    pub plutus_v2: Option<Vec<i64>>
+    pub plutus_v3: Option<Vec<i64>>
+    /// The other keys of the object, whose models were not read.
+    pub skipped: Vec<str>
+}
+
+/// Each language holds either an array of values or an object of values by name. An object must
+/// name exactly the parameters its language was introduced with, as in the ledger, which only
+/// ever used the form for those.
+impl Read for GenesisCostModels {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        expect_object(v, at)?
+        let out: GenesisCostModels = std.Default.default()
+        if v is .Object { keys, values } {
+            for i in 0..v.len() {
+                let path = join_path(at, keys[i])
+                if keys[i] == "PlutusV1" {
+                    out.plutus_v1 = read_cost_model(1, values[i], path)?
+                } else if keys[i] == "PlutusV2" {
+                    out.plutus_v2 = read_cost_model(2, values[i], path)?
+                } else if keys[i] == "PlutusV3" {
+                    out.plutus_v3 = read_cost_model(3, values[i], path)?
+                } else {
+                    out.skipped.push(keys[i].clone())
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `base` with every language that `injected` holds replaced by it: the ledger's
+/// `overrideCostModels`.
+pub fn GenesisCostModels.override_with(
+    move base: GenesisCostModels,
+    move injected: GenesisCostModels,
+) -> GenesisCostModels {
+    let skipped = base.skipped.clone()
+    for name in injected.skipped { if !skipped.contains(name) { skipped.push(name.clone()) } }
+    GenesisCostModels {
+        plutus_v1: if injected.plutus_v1.is_some() { injected.plutus_v1.clone() } else { base.plutus_v1.clone() }
+        plutus_v2: if injected.plutus_v2.is_some() { injected.plutus_v2.clone() } else { base.plutus_v2.clone() }
+        plutus_v3: if injected.plutus_v3.is_some() { injected.plutus_v3.clone() } else { base.plutus_v3.clone() }
+        skipped: move skipped
+    }
+}
+
+priv fn read_cost_model(version: u64, v: std.json.Value, at: str) -> Option<Vec<i64>> fails { Error } {
+    if v.is_null() { return .None }
+    if v.is_array() { return .Some(Read.read(v, at)?) }
+    let named: Map<str, i64> = Read.read(v, at)?
+    let out: Vec<i64> = []
+    let names = initial_names(version)
+    for name in names {
+        if named.get_cloned_str(name) is .Some(x) {
+            out.push(x)
+        } else {
+            fail Error.new(at, "missing the cost model parameter `$name`")
+        }
+    }
+    if named.len() != out.len() {
+        for key in named.keys_view() {
+            if !names.contains(key) { fail Error.new(at, "unknown cost model parameter `$key`") }
+        }
+    }
+    .Some(out)
+}
+
+/// How many parameters each Plutus version had when it was introduced, which is how many a genesis
+/// holds: 166, 175 and 251. Zero for a version without a table. Later updates only append.
+pub fn initial_parameter_count(plutus_version: u64) -> u64 {
+    match plutus_version {
+        1 => 166
+        2 => 175
+        3 => 251
+        _ => 0
+    }
+}
+
+priv fn initial_names(plutus_version: u64) -> Vec<str> {
+    get_names_for_version(plutus_version).slice(0, initial_parameter_count(plutus_version))
+}
+
+/// The names of all parameters of Plutus version 1, 2 or 3 in the order of their values, those that
+/// updates appended included. Empty for any other version.
+pub fn get_names_for_version(plutus_version: u64) -> Vec<str> {
+    match plutus_version {
+        1 => std.slice.to_vec(V1_NAMES)
+        2 => std.slice.to_vec(V2_NAMES)
+        3 => std.slice.to_vec(V3_NAMES)
+        _ => []
+    }
+}
+
+/// The name of one parameter, or `unknown`.
+pub fn get_name_for_value_index(plutus_version: u64, value_index: u64) -> str {
+    let names = get_names_for_version(plutus_version)
+    if value_index < names.len() { names[value_index].clone() } else { "unknown" }
+}
+
+/// `values` by parameter name. Values past the last known name are left out.
+pub fn cost_model_by_name(plutus_version: u64, values: [i64]) -> Map<str, i64> {
+    let names = get_names_for_version(plutus_version)
+    let out: Map<str, i64> = Map.new()
+    for i in 0..std.num.min(names.len(), values.len()) { out.insert(names[i].clone(), values[i]) }
+    out
+}

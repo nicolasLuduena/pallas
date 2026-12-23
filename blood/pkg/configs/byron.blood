@@ -1,0 +1,234 @@
+/// The Byron genesis file.
+namespace pallas.configs.byron
+
+/// A Byron genesis: what a network starts from.
+@derive(Eq, Show)
+pub struct GenesisFile {
+    /// Lovelace by redeem key in base64url: the vouchers of the pre-sale.
+    pub avvm_distr: Map<str, u64>
+    pub block_version_data: BlockVersionData
+    pub fts_seed: Option<str>
+    pub protocol_consts: ProtocolConsts
+    /// In seconds since 1970.
+    pub start_time: u64
+    /// Weights by the hash of a stakeholder's key.
+    pub boot_stakeholders: Map<pallas.crypto.Hash28, u16>
+    /// By the hash of the issuer's key.
+    pub heavy_delegation: Map<pallas.crypto.Hash28, HeavyDelegation>
+    /// Lovelace by address in base58.
+    pub non_avvm_balances: Map<str, u64>
+    pub vss_certs: Option<Map<pallas.crypto.Hash28, VssCert>>
+}
+
+/// The Byron protocol parameters a network starts with. Not those in force at a later slot: update
+/// proposals change them.
+@derive(Eq, Show)
+pub struct BlockVersionData {
+    pub script_version: u16
+    pub heavy_del_thd: u64
+    pub max_block_size: u64
+    pub max_header_size: u64
+    pub max_proposal_size: u64
+    pub max_tx_size: u64
+    pub mpc_thd: u64
+    /// In milliseconds.
+    pub slot_duration: u64
+    pub softfork_rule: SoftForkRule
+    pub tx_fee_policy: TxFeePolicy
+    pub unlock_stake_epoch: u64
+    pub update_implicit: u64
+    pub update_proposal_thd: u64
+    pub update_vote_thd: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolConsts {
+    pub k: u64
+    pub protocol_magic: u32
+    pub vss_max_ttl: Option<u32>
+    pub vss_min_ttl: Option<u32>
+}
+
+/// Keys in base64 and a signature in hex, all unchecked.
+@derive(Eq, Show)
+pub struct HeavyDelegation {
+    pub issuer_pk: str
+    pub delegate_pk: str
+    pub cert: str
+}
+
+/// Keys in base64 and a signature in hex, all unchecked.
+@derive(Eq, Show)
+pub struct VssCert {
+    pub vss_key: str
+    pub expiry_epoch: u32
+    pub signature: str
+    pub signing_key: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct SoftForkRule {
+    pub init_thd: u64
+    pub min_thd: u64
+    pub thd_decrement: u64
+}
+
+/// The fee is `summand + multiplier * size`, both in billionths of a lovelace.
+@derive(Copy, Eq, Show)
+pub struct TxFeePolicy {
+    pub multiplier: u64
+    pub summand: u64
+}
+
+/// A bare number. The canonical JSON of Byron has no fractions and no exponents, so unlike in the
+/// later files `7e0` is refused.
+@derive(Copy)
+priv struct Plain { n: u64 }
+
+impl pallas.configs.Read for Plain {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        if v.as_u64() is .Some(n) { return Plain { n } }
+        fail pallas.configs.Error.new(at, "expected a whole number of 64 bits")
+    }
+}
+
+priv fn plain(v: std.json.Value, key: str, most: u64, at: str) -> u64 fails { pallas.configs.Error } {
+    let x: Plain = pallas.configs.field(v, key, at)?
+    if x.n > most { fail pallas.configs.Error.new(pallas.configs.join_path(at, key), "integer out of range") }
+    x.n
+}
+
+priv fn optional_u32(v: std.json.Value, key: str, at: str) -> Option<u32> fails { pallas.configs.Error } {
+    if v.get_view(key) is .Some(x) && !x.is_null() { .Some(plain(v, key, U32_MAX, at)?.to_u32()) } else { .None }
+}
+
+const U16_MAX: u64 = 0xffff
+const U32_MAX: u64 = 0xffff_ffff
+
+/// A number written as a string of digits, as Byron writes most of them.
+@derive(Copy)
+priv struct Quoted { n: u64 }
+
+impl pallas.configs.Read for Quoted {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        let text: str = pallas.configs.Read.read(v, at)?
+        for i in 0..text.len() {
+            if text.byte(i) < '0' || text.byte(i) > '9' {
+                fail pallas.configs.Error.new(at, "`$text` is not a number")
+            }
+        }
+        let n = std.num.parse_u64(text) catch { _ => fail pallas.configs.Error.new(at, "`$text` is not a number of 64 bits") }
+        Quoted { n }
+    }
+}
+
+priv fn quoted(v: std.json.Value, key: str, at: str) -> u64 fails { pallas.configs.Error } {
+    let q: Quoted = pallas.configs.field(v, key, at)?
+    q.n
+}
+
+priv fn balances(v: std.json.Value, key: str) -> Map<str, u64> fails { pallas.configs.Error } {
+    let read: Map<str, Quoted> = pallas.configs.field(v, key, "")?
+    let out: Map<str, u64> = Map.with_capacity(read.len())
+    read.for_each { k, q => out.insert(k.clone(), q.n) }
+    out
+}
+
+priv fn weights(v: std.json.Value) -> Map<pallas.crypto.Hash28, u16> fails { pallas.configs.Error } {
+    let read: Map<pallas.crypto.Hash28, Plain> = pallas.configs.field(v, "bootStakeholders", "")?
+    let out: Map<pallas.crypto.Hash28, u16> = Map.new()
+    for key in read.keys_view() {
+        if read.get_view(key) is .Some(w) {
+            if w.n > U16_MAX { fail pallas.configs.Error.new("bootStakeholders", "integer out of range") }
+            out.insert(key, w.n.to_u16())
+        }
+    }
+    out
+}
+
+impl pallas.configs.Read for BlockVersionData {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        BlockVersionData {
+            script_version: plain(v, "scriptVersion", U16_MAX, at)?.to_u16()
+            heavy_del_thd: quoted(v, "heavyDelThd", at)?
+            max_block_size: quoted(v, "maxBlockSize", at)?
+            max_header_size: quoted(v, "maxHeaderSize", at)?
+            max_proposal_size: quoted(v, "maxProposalSize", at)?
+            max_tx_size: quoted(v, "maxTxSize", at)?
+            mpc_thd: quoted(v, "mpcThd", at)?
+            slot_duration: quoted(v, "slotDuration", at)?
+            softfork_rule: pallas.configs.field(v, "softforkRule", at)?
+            tx_fee_policy: pallas.configs.field(v, "txFeePolicy", at)?
+            unlock_stake_epoch: quoted(v, "unlockStakeEpoch", at)?
+            update_implicit: quoted(v, "updateImplicit", at)?
+            update_proposal_thd: quoted(v, "updateProposalThd", at)?
+            update_vote_thd: quoted(v, "updateVoteThd", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for ProtocolConsts {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        ProtocolConsts {
+            k: plain(v, "k", std.u64.MAX, at)?
+            protocol_magic: plain(v, "protocolMagic", U32_MAX, at)?.to_u32()
+            vss_max_ttl: optional_u32(v, "vssMaxTTL", at)?
+            vss_min_ttl: optional_u32(v, "vssMinTTL", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for HeavyDelegation {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        HeavyDelegation {
+            issuer_pk: pallas.configs.field(v, "issuerPk", at)?
+            delegate_pk: pallas.configs.field(v, "delegatePk", at)?
+            cert: pallas.configs.field(v, "cert", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for VssCert {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        VssCert {
+            vss_key: pallas.configs.field(v, "vssKey", at)?
+            expiry_epoch: plain(v, "expiryEpoch", U32_MAX, at)?.to_u32()
+            signature: pallas.configs.field(v, "signature", at)?
+            signing_key: pallas.configs.field(v, "signingKey", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for SoftForkRule {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        SoftForkRule {
+            init_thd: quoted(v, "initThd", at)?
+            min_thd: quoted(v, "minThd", at)?
+            thd_decrement: quoted(v, "thdDecrement", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for TxFeePolicy {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        TxFeePolicy { multiplier: quoted(v, "multiplier", at)?, summand: quoted(v, "summand", at)? }
+    }
+}
+
+pub fn from_json(v: std.json.Value) -> GenesisFile fails { pallas.configs.Error } {
+    GenesisFile {
+        avvm_distr: balances(v, "avvmDistr")?
+        block_version_data: pallas.configs.field(v, "blockVersionData", "")?
+        fts_seed: pallas.configs.optional(v, "ftsSeed", "")?
+        protocol_consts: pallas.configs.field(v, "protocolConsts", "")?
+        start_time: plain(v, "startTime", std.u64.MAX, "")?
+        boot_stakeholders: weights(v)?
+        heavy_delegation: pallas.configs.field(v, "heavyDelegation", "")?
+        non_avvm_balances: balances(v, "nonAvvmBalances")?
+        vss_certs: pallas.configs.optional(v, "vssCerts", "")?
+    }
+}
+
+pub fn from_file(path: str) -> GenesisFile needs { std.sys.Fs } fails { pallas.configs.Error } {
+    from_json(pallas.configs.read_file(path)?)?
+}

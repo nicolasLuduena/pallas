@@ -1,0 +1,168 @@
+namespace pallas.configs
+
+priv fn alonzo_file(name: str) -> pallas.configs.alonzo.GenesisFile needs { std.sys.Fs } fails { Error } {
+    pallas.configs.alonzo.from_file("$DATA/$name-alonzo-genesis.json")?
+}
+
+priv fn prices_json(steps_key: str, mem_key: str) -> str {
+    "{\"$steps_key\":{\"numerator\":721,\"denominator\":10000000},\"$mem_key\":{\"numerator\":577,\"denominator\":10000}}"
+}
+
+priv fn prices(text: str) -> str fails { Error } {
+    let p = pallas.configs.alonzo.read_prices(json(text)?, "")?
+    "${ratio(p.step_price)} ${ratio(p.mem_price)}"
+}
+
+priv fn units(text: str) -> str fails { Error } {
+    let u = pallas.configs.alonzo.read_ex_units(json(text)?, "")?
+    "${u.mem} ${u.steps}"
+}
+
+test "prices and units parse under the current and the older names" {
+    assert prices(prices_json("priceSteps", "priceMemory"))? == "721/10000000 577/10000"
+    assert prices(prices_json("prSteps", "prMem"))? == "721/10000000 577/10000"
+    assert units("{\"memory\":140000000,\"steps\":10000000000}")? == "140000000 10000000000"
+    assert units("{\"exUnitsMem\":140000000,\"exUnitsSteps\":10000000000}")? == "140000000 10000000000"
+}
+
+test "a field spelled both ways follows the current name" {
+    let v = json(prices_json("priceSteps", "priceMemory"))?
+    let both = with_edit(with_edit(v, "prSteps", "0.5")?, "prMem", "0.75")?
+    assert prices(both.encode())? == "721/10000000 577/10000"
+    assert units("{\"memory\":140000000,\"steps\":10000000000,\"exUnitsMem\":1,\"exUnitsSteps\":2}")? == "140000000 10000000000"
+}
+
+test "a field spelled neither way is refused" {
+    assert refused_with(try prices(prices_json("priceStep", "priceMemory")), ["priceSteps", "prSteps"])
+    assert refused_with(try units("{\"mem\":140000000,\"steps\":10000000000}"), ["memory", "exUnitsMem"])
+}
+
+/// Units, prices, and the length and three values of the V1 model.
+priv struct Expected { name: str, tx: str, block: str, v1: Vec<i64>, v2_len: u64 }
+
+test "each alonzo genesis holds its published values" {
+    provide { std.sys.Host } {
+        let rows: Vec<Expected> = [
+            Expected { name: "mainnet", tx: "10000000 10000000000", block: "50000000 40000000000", v1: [197209, 112536, 1], v2_len: 0 },
+            Expected { name: "preview", tx: "10000000 10000000000", block: "50000000 40000000000", v1: [197209, 112536, 1], v2_len: 0 },
+            Expected { name: "musashi", tx: "16500000 10000000000", block: "72000000 20000000000", v1: [197209, 112536, 1], v2_len: 0 },
+            Expected { name: "devnet", tx: "140000000 10000000000", block: "62000000 20000000000", v1: [205665, 216773, 10], v2_len: 175 }
+        ]
+        for row in rows {
+            let g = alonzo_file(row.name)?
+            assert "${g.max_tx_ex_units.mem} ${g.max_tx_ex_units.steps}" == row.tx
+            assert "${g.max_block_ex_units.mem} ${g.max_block_ex_units.steps}" == row.block
+            assert ratio(g.execution_prices.mem_price) == "577/10000"
+            assert ratio(g.execution_prices.step_price) == "721/10000000"
+            let v1 = g.cost_models.plutus_v1 ?? []
+            assert v1.len() == 166
+            assert [v1[0], v1[60], v1[165]] == row.v1
+            assert (g.cost_models.plutus_v2 ?? []).len() == row.v2_len
+            assert g.cost_models.plutus_v3 is .None
+        }
+    }
+}
+
+test "the fixtures spell the names the last test relies on" {
+    provide { std.sys.Host } {
+        let devnet = document("devnet-alonzo")?
+        for path in ["executionPrices.priceSteps", "executionPrices.priceMemory", "maxTxExUnits.memory", "maxTxExUnits.steps", "maxBlockExUnits.memory", "maxBlockExUnits.steps"] {
+            assert text_at(devnet, path) != "null"
+        }
+        assert count(devnet, "costModels.PlutusV1") == 166
+        assert text_at(devnet, "costModels.PlutusV2") == "null"
+        assert count(devnet, "extraConfig.costModels.PlutusV2") == 175
+        let musashi = document("musashi-alonzo")?
+        assert text_at(musashi, "executionPrices.priceSteps") != "null"
+        assert text_at(musashi, "maxTxExUnits.exUnitsMem") != "null"
+        for name in ["mainnet-alonzo", "musashi-alonzo"] { assert document(name)?.get_view("extraConfig") is .None }
+    }
+}
+
+test "injected cost models replace and add languages" {
+    provide { std.sys.Host } {
+        let v2 = alonzo_file("devnet")?.cost_models.plutus_v2 ?? []
+        assert v2[0] == 205665 && v2[174] == 10
+
+        let v = document("devnet-alonzo")?
+        let both = with_edit(with_edit(v, "costModels.PlutusV1.0", "1")?, "extraConfig.costModels.PlutusV1.0", "2")?
+        let v1 = pallas.configs.alonzo.from_json(both)?.cost_models.plutus_v1 ?? []
+        assert v1[0] == 2
+
+        let top_only = pallas.configs.alonzo.from_json(without(v, "extraConfig.costModels.PlutusV1"))?.cost_models
+        assert (top_only.plutus_v1 ?? []).len() == 166
+        assert (top_only.plutus_v1 ?? [])[0] == 205665
+        assert (top_only.plutus_v2 ?? []).len() == 175
+    }
+}
+
+test "a cost model keeps the length it was written with" {
+    provide { std.sys.Host } {
+        let v = document("devnet-alonzo")?
+        for n: u64 in [0u64, 1, 165, 167, 300] {
+            let values: Vec<i64> = []
+            for i in 0..n { values.push(7 - i.to_i64()) }
+            let text = "[${joined(values).replace(" ", ",")}]"
+            for language in ["PlutusV1", "PlutusV2", "PlutusV3"] {
+                let g = pallas.configs.alonzo.from_json(with_edit(v, "extraConfig.costModels.$language", text)?)?
+                let got = match language { "PlutusV1" => g.cost_models.plutus_v1, "PlutusV2" => g.cost_models.plutus_v2, _ => g.cost_models.plutus_v3 }
+                assert got == .Some(values.clone())
+            }
+        }
+        let conway = with_edit(document("mainnet-conway")?, "plutusV3CostModel", "[1,-2]")?
+        assert pallas.configs.conway.from_json(conway)?.plutus_v3_cost_model == [1, -2]
+    }
+}
+
+test "languages without a table are reported, not dropped" {
+    provide { std.sys.Host } {
+        let v = with_edit(document("devnet-alonzo")?, "extraConfig.costModels.PlutusV4", "[1]")?
+        assert pallas.configs.alonzo.from_json(v)?.cost_models.skipped == ["PlutusV4"]
+        assert alonzo_file("devnet")?.cost_models.skipped.is_empty()
+        let c = with_edit(document("mainnet-conway")?, "initialDReps", "{}")?
+        assert pallas.configs.conway.from_json(c)?.skipped == ["initialDReps"]
+    }
+}
+
+test "a cost model by name must name every parameter and no other" {
+    provide { std.sys.Host } {
+        let v = document("mainnet-alonzo")?
+        let missing = without(v, "costModels.PlutusV1.addInteger-cpu-arguments-slope")
+        assert refused_with(try pallas.configs.alonzo.from_json(missing), ["costModels.PlutusV1", "addInteger-cpu-arguments-slope"])
+        let extra = with_edit(v, "costModels.PlutusV1.addInteger", "1")?
+        assert refused_with(try pallas.configs.alonzo.from_json(extra), ["unknown cost model parameter `addInteger`"])
+        assert refused_with(try pallas.configs.alonzo.from_json(without(v, "costModels.PlutusV1")), ["PlutusV1"])
+    }
+}
+
+test "parameter names follow Plutus" {
+    assert initial_parameter_count(1) == 166 && initial_parameter_count(2) == 175 && initial_parameter_count(3) == 251
+    assert get_names_for_version(1).len() == 351
+    assert get_names_for_version(2).len() == 351
+    assert get_names_for_version(3).len() == 369
+    assert get_names_for_version(4).is_empty()
+    assert get_name_for_value_index(1, 0) == "addInteger-cpu-arguments-intercept"
+    assert get_name_for_value_index(1, 165) == "verifySignature-memory-arguments"
+    assert get_name_for_value_index(2, 174) == "verifySchnorrSecp256k1Signature-memory-arguments"
+    assert get_name_for_value_index(3, 351) != "unknown"
+    assert get_name_for_value_index(3, 369) == "unknown"
+    assert get_name_for_value_index(0, 0) == "unknown"
+    // `V3/ParamName.hs` line 157. Rust Pallas lacks this name and shifts the ten after it.
+    assert get_name_for_value_index(3, 138) == "quotientInteger-memory-arguments-intercept"
+    assert get_name_for_value_index(3, 139) == "quotientInteger-memory-arguments-minimum"
+    assert get_name_for_value_index(3, 140) == "quotientInteger-memory-arguments-slope"
+    for version in 1u64..=3 {
+        let unique: Set<str> = Set.new()
+        for name in get_names_for_version(version) { unique.insert(name.clone()) }
+        assert unique.len() == get_names_for_version(version).len()
+    }
+}
+
+test "mainnet's named cost model sits in the order of the names" {
+    provide { std.sys.Host } {
+        let v = document("mainnet-alonzo")?
+        let named: Map<str, i64> = field(member(v, "costModels", "")?, "PlutusV1", "")?
+        let values = alonzo_file("mainnet")?.cost_models.plutus_v1 ?? []
+        assert cost_model_by_name(1, values) == named
+    }
+}

@@ -1,0 +1,54 @@
+/// Shared ledger types as genesis files spell them.
+namespace pallas.configs
+
+impl Read for pallas.primitives.NetworkId {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let name: str = Read.read(v, at)?
+        match name {
+            "Mainnet" => .Mainnet
+            "Testnet" => .Testnet
+            _ => fail Error.new(at, "unknown network `$name`, expected `Mainnet` or `Testnet`")
+        }
+    }
+}
+
+/// `{"keyHash": ..}` or `{"scriptHash": ..}`, each also with a space in its name.
+impl Read for pallas.primitives.StakeCredential {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let script = try renamed<pallas.crypto.Hash28>(v, "scriptHash", "script hash", at)
+        if script is .Ok(hash) { return .ScriptHash(hash) }
+        .AddrKeyhash(renamed(v, "keyHash", "key hash", at)?)
+    }
+}
+
+/// `keyHash-<hex>` or `scriptHash-<hex>`.
+impl Key for pallas.primitives.StakeCredential {
+    fn read_key(key: str, at: str) -> Self fails { Error } {
+        let parts = key.split("-")
+        if parts.len() == 2 {
+            let hash = try pallas.crypto.Hash28.from_hex(parts[1])
+            if hash is .Ok(h) {
+                if parts[0] == "scriptHash" { return .ScriptHash(h) }
+                if parts[0] == "keyHash" { return .AddrKeyhash(h) }
+            }
+        }
+        fail Error.new(at, "the key `$key` is not a credential")
+    }
+}
+
+impl Read for pallas.primitives.ProtocolVersion {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let minor: u32 = field(v, "minor", at)?
+        pallas.primitives.ProtocolVersion { major: field(v, "major", at)?, minor: minor.to_u64() }
+    }
+}
+
+impl Read for pallas.primitives.PoolMetadata {
+    fn read(v: std.json.Value, at: str) -> Self fails { Error } {
+        let hash: str = field(v, "hash", at)?
+        let bytes = pallas.codec.Bytes.from_hex(hash) catch {
+            _ => fail Error.new(join_path(at, "hash"), "`$hash` is not hex")
+        }
+        pallas.primitives.PoolMetadata { url: field(v, "url", at)?, hash: bytes }
+    }
+}

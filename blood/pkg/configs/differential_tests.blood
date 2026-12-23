@@ -1,0 +1,387 @@
+/// Against Rust Pallas, with the vectors of `oracle/configs`.
+namespace pallas.configs
+
+priv const DATA: str = "../test_data"
+priv const VECTORS: str = "pkg/configs/vectors"
+
+/// Rows of tab-separated fields.
+priv fn table(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$VECTORS/$name")?
+    let out: Vec<Vec<str>> = []
+    for line in text.lines() { if !line.is_empty() { out.push(line.split("\t")) } }
+    out
+}
+
+/// A copy of `v` where the value at `path`, as object keys and array indices, is `with`, or gone
+/// when `with` is `.None`.
+priv fn edited(v: std.json.Value, path: [str], with: Option<std.json.Value>) -> std.json.Value {
+    let last = path.len() == 1
+    if v is .Object { keys, values } {
+        let o = std.json.object()
+        let found = false
+        for i in 0..v.len() {
+            if keys[i] != path[0] {
+                o.push(keys[i], values[i])
+            } else {
+                found = true
+                if !last {
+                    o.push(keys[i], edited(values[i], path[1..], with))
+                } else if with is .Some(x) {
+                    o.push(keys[i], x)
+                }
+            }
+        }
+        if !found && last && with is .Some(x) { o.push(path[0], x) }
+        return o.finish()
+    }
+    if v is .List { items } {
+        let out: buf<std.json.Value> = std.buf.new()
+        for i in 0..v.len() {
+            if std.text.show(i) != path[0] {
+                out.push(items[i].clone())
+            } else if !last {
+                out.push(edited(items[i], path[1..], with))
+            } else if with is .Some(x) {
+                out.push(x.clone())
+            }
+        }
+        return .List { items: move out }
+    }
+    v.clone()
+}
+
+/// [[edited]] with a path written `a.b.0`.
+priv fn with_edit(v: std.json.Value, path: str, json: str) -> std.json.Value fails { std.json.Bad } {
+    edited(v, path.split("."), .Some(std.json.Value.parse(json)?))
+}
+
+priv fn without(v: std.json.Value, path: str) -> std.json.Value { edited(v, path.split("."), .None) }
+
+test "edits change one place" {
+    let v = std.json.Value.parse("{\"a\":[1,{\"b\":2}],\"c\":3}")?
+    assert with_edit(v, "a.1.b", "[]")?.encode() == "{\"a\":[1,{\"b\":[]}],\"c\":3}"
+    assert with_edit(v, "d", "4")?.encode() == "{\"a\":[1,{\"b\":2}],\"c\":3,\"d\":4}"
+    assert without(v, "a.0").encode() == "{\"a\":[{\"b\":2}],\"c\":3}"
+}
+
+priv fn accepts(era: str, v: std.json.Value) -> bool {
+    match era {
+        "byron" => (try pallas.configs.byron.from_json(v)).is_ok()
+        "shelley" => (try pallas.configs.shelley.from_json(v)).is_ok()
+        "alonzo" => (try pallas.configs.alonzo.from_json(v)).is_ok()
+        _ => (try pallas.configs.conway.from_json(v)).is_ok()
+    }
+}
+
+/// `mainnet-byron-genesis.json` is `byron`.
+priv fn era_of(file: str) -> str {
+    let parts = file.split("-")
+    parts[parts.len() - 2].clone()
+}
+
+/// The document with only the first two entries, by key, of a map of more than 200, as the oracle
+/// cuts it before editing.
+priv fn cut(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let o = std.json.object()
+        let names: Vec<str> = []
+        for i in 0..v.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for i in 0..v.len() {
+            if v.len() > 200 && keys[i] != names[0] && keys[i] != names[1] { continue }
+            o.push(keys[i], cut(values[i]))
+        }
+        return o.finish()
+    }
+    v.clone()
+}
+
+/// Whether a path such as `genDelegs/ab12/vrf` fits the pattern `genDelegs/*/vrf`.
+priv fn fits(path: [str], pattern: str) -> bool {
+    let want = pattern.split("/")
+    if want.len() != path.len() { return false }
+    for i in 0..want.len() { if want[i] != "*" && want[i] != path[i] { return false } }
+    true
+}
+
+/// Every place of every genesis, edited in 16 ways: we accept what Rust Pallas accepts and refuse
+/// what it refuses, but for the rows of `verdict-deviations.tsv`, which name the ledger's rule.
+test "edited genesis files are accepted and refused like Rust Pallas, but for the listed rules" {
+    provide { std.sys.Host } {
+        let listed = table("verdict-deviations.tsv")?
+        let seen: Set<str> = Set.new()
+        let file = ""
+        let original: std.json.Value = .Null
+        let checked: u64 = 0
+        let deviations: u64 = 0
+        let unlisted: Vec<str> = []
+        for row in table("verdicts.tsv")? {
+            if row[0] != file {
+                file = row[0].clone()
+                original = cut(read_file("$DATA/$file")?)
+            }
+            let path: Vec<str> = []
+            for part in row[1].split("/") { path.push(part.replace("~1", "/").replace("~0", "~")) }
+            path = path.slice(1, path.len())
+            let with: Option<std.json.Value> = if row[2] == "remove" { .None } else { .Some(std.json.Value.parse(row[2])?) }
+            let era = era_of(file)
+            let ours = if accepts(era, edited(original, path, with)) { "ok" } else { "refused" }
+            checked += 1
+            if ours == row[3] { continue }
+            deviations += 1
+            let known = false
+            for i in 0..listed.len() {
+                let rule = listed[i].clone()
+                if rule[0] == era && rule[2] == row[3] && fits(path, rule[1]) && rule[3].split(" ").contains(row[2]) {
+                    seen.insert("$i ${row[2]}")
+                    known = true
+                }
+            }
+            if !known { unlisted.push("$file ${row[1]} ${row[2]} ${row[3]}") }
+        }
+        assert checked == 13_376
+        assert deviations == 1224
+        assert std.text.join(unlisted, "\n") == ""
+        // Nothing in the list is stale.
+        let expected: u64 = 0
+        for rule in listed { expected += rule[3].split(" ").len() }
+        assert seen.len() == expected
+    }
+}
+
+priv fn put<T: std.Show>(mut out: Map<str, str>, key: str, x: T) { out.insert(key.clone(), std.text.show(x)) }
+
+priv fn put_optional<T: std.Show>(mut out: Map<str, str>, key: str, x: Option<T>) {
+    out.insert(key.clone(), if x is .Some(v) { std.text.show(v) } else { "-" })
+}
+
+priv fn ratio(r: pallas.primitives.RationalNumber) -> str { "${r.numerator}/${r.denominator}" }
+
+priv fn joined(xs: [i64]) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(" ") }
+        out.push_i64(xs[i])
+    }
+    out
+}
+
+/// The number of entries, and the hash of `key value` lines in the order of the keys.
+priv fn digest<V: std.Show>(m: Map<str, V>) -> str {
+    let lines: Vec<str> = []
+    m.for_each { k, v => lines.push("$k $v\n") }
+    lines.sort()
+    "${m.len()} ${pallas.crypto.Hasher256.hash(std.bytes.of_str(std.text.join(lines, ""))).to_hex()}"
+}
+
+priv fn byron_rows(g: pallas.configs.byron.GenesisFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert("avvmDistr", digest(g.avvm_distr))
+    out.insert("nonAvvmBalances", digest(g.non_avvm_balances))
+    let b = g.block_version_data
+    put(mut out, "scriptVersion", b.script_version)
+    put(mut out, "heavyDelThd", b.heavy_del_thd)
+    put(mut out, "maxBlockSize", b.max_block_size)
+    put(mut out, "maxHeaderSize", b.max_header_size)
+    put(mut out, "maxProposalSize", b.max_proposal_size)
+    put(mut out, "maxTxSize", b.max_tx_size)
+    put(mut out, "mpcThd", b.mpc_thd)
+    put(mut out, "slotDuration", b.slot_duration)
+    put(mut out, "initThd", b.softfork_rule.init_thd)
+    put(mut out, "minThd", b.softfork_rule.min_thd)
+    put(mut out, "thdDecrement", b.softfork_rule.thd_decrement)
+    put(mut out, "multiplier", b.tx_fee_policy.multiplier)
+    put(mut out, "summand", b.tx_fee_policy.summand)
+    put(mut out, "unlockStakeEpoch", b.unlock_stake_epoch)
+    put(mut out, "updateImplicit", b.update_implicit)
+    put(mut out, "updateProposalThd", b.update_proposal_thd)
+    put(mut out, "updateVoteThd", b.update_vote_thd)
+    put(mut out, "startTime", g.start_time)
+    put(mut out, "k", g.protocol_consts.k)
+    put(mut out, "protocolMagic", g.protocol_consts.protocol_magic)
+    put_optional(mut out, "vssMaxTTL", g.protocol_consts.vss_max_ttl)
+    put_optional(mut out, "vssMinTTL", g.protocol_consts.vss_min_ttl)
+    put_optional(mut out, "ftsSeed", g.fts_seed)
+    g.boot_stakeholders.for_each { k, v => put(mut out, "bootStakeholders.${k.to_hex()}", v) }
+    g.heavy_delegation.for_each { k, v => out.insert("heavyDelegation.${k.to_hex()}", "${v.issuer_pk} ${v.delegate_pk} ${v.cert}") }
+    if g.vss_certs is .Some(certs) {
+        certs.for_each { k, v => out.insert("vssCerts.${k.to_hex()}", "${v.vss_key} ${v.expiry_epoch} ${v.signature} ${v.signing_key}") }
+    }
+    out
+}
+
+priv fn hex28(h: Option<pallas.crypto.Hash28>) -> str { if h is .Some(x) { x.to_hex() } else { "-" } }
+priv fn hex32(h: Option<pallas.crypto.Hash32>) -> str { if h is .Some(x) { x.to_hex() } else { "-" } }
+priv fn network_name(n: pallas.primitives.NetworkId) -> str { match n { .Mainnet => "Mainnet", .Testnet => "Testnet" } }
+
+priv fn shelley_rows(g: pallas.configs.shelley.GenesisFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert("activeSlotsCoeff", if g.active_slots_coeff is .Some(r) { ratio(r) } else { "-" })
+    put_optional(mut out, "epochLength", g.epoch_length)
+    put_optional(mut out, "maxLovelaceSupply", g.max_lovelace_supply)
+    out.insert("networkId", if g.network_id is .Some(n) { network_name(n) } else { "-" })
+    put_optional(mut out, "networkMagic", g.network_magic)
+    put_optional(mut out, "securityParam", g.security_param)
+    put_optional(mut out, "slotLength", g.slot_length_micros)
+    put_optional(mut out, "systemStart", g.system_start)
+    put_optional(mut out, "updateQuorum", g.update_quorum)
+    put_optional(mut out, "maxKESEvolutions", g.max_kes_evolutions)
+    put_optional(mut out, "slotsPerKESPeriod", g.slots_per_kes_period)
+    let p = g.protocol_params
+    out.insert("protocolVersion", "${p.protocol_version.major}.${p.protocol_version.minor}")
+    put(mut out, "maxTxSize", p.max_tx_size)
+    put(mut out, "maxBlockBodySize", p.max_block_body_size)
+    put(mut out, "maxBlockHeaderSize", p.max_block_header_size)
+    put(mut out, "keyDeposit", p.key_deposit)
+    put(mut out, "minUTxOValue", p.min_utxo_value)
+    put(mut out, "minFeeA", p.min_fee_a)
+    put(mut out, "minFeeB", p.min_fee_b)
+    put(mut out, "poolDeposit", p.pool_deposit)
+    put(mut out, "nOpt", p.n_opt)
+    put(mut out, "minPoolCost", p.min_pool_cost)
+    put(mut out, "eMax", p.e_max)
+    out.insert("extraEntropy", match p.extra_entropy { .NeutralNonce => "neutral", .Nonce(h) => "nonce ${h.to_hex()}" })
+    out.insert("decentralisationParam", ratio(p.decentralisation_param))
+    out.insert("rho", ratio(p.rho))
+    out.insert("tau", ratio(p.tau))
+    out.insert("a0", ratio(p.a0))
+    if g.gen_delegs is .Some(delegs) {
+        delegs.for_each { k, v => out.insert("genDelegs.${k.to_hex()}", "${hex28(v.delegate)} ${hex32(v.vrf)}") }
+    }
+    if g.initial_funds is .Some(funds) { funds.for_each { k, v => put(mut out, "initialFunds.$k", v) } }
+    if g.staking is .Some(staking) {
+        if staking.stake is .Some(stake) { stake.for_each { k, v => out.insert("stake.${k.to_hex()}", v.to_hex()) } }
+        if staking.pools is .Some(pools) { pools.for_each { k, v => pool_rows(mut out, k.to_hex(), v) } }
+    } else {
+        out.insert("staking", "-")
+    }
+    out
+}
+
+priv fn pool_rows(mut out: Map<str, str>, id: str, p: pallas.configs.shelley.Pool) {
+    let owners: Vec<str> = []
+    for o in p.owners { owners.push(o.to_hex()) }
+    let credential = match p.reward_account.credential {
+        .AddrKeyhash(h) => "key ${h.to_hex()}"
+        .ScriptHash(h) => "script ${h.to_hex()}"
+    }
+    let metadata = if p.metadata is .Some(m) { "${m.url} ${m.hash.to_hex()}" } else { "-" }
+    out.insert("pools.$id", "${p.public_key.to_hex()} ${p.vrf.to_hex()} ${p.cost} ${p.pledge} ${ratio(p.margin)} ${p.relays.len()} $credential ${network_name(p.reward_account.network)} [${std.text.join(owners, " ")}] $metadata")
+    for i in 0..p.relays.len() { put(mut out, "relays.$id.$i", p.relays[i]) }
+}
+
+priv fn alonzo_rows(g: pallas.configs.alonzo.GenesisFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    put(mut out, "lovelacePerUTxOWord", g.lovelace_per_utxo_word)
+    out.insert("memPrice", ratio(g.execution_prices.mem_price))
+    out.insert("stepPrice", ratio(g.execution_prices.step_price))
+    out.insert("maxTxExUnits", "${g.max_tx_ex_units.mem} ${g.max_tx_ex_units.steps}")
+    out.insert("maxBlockExUnits", "${g.max_block_ex_units.mem} ${g.max_block_ex_units.steps}")
+    put(mut out, "maxValueSize", g.max_value_size)
+    put(mut out, "collateralPercentage", g.collateral_percentage)
+    put(mut out, "maxCollateralInputs", g.max_collateral_inputs)
+    out.insert("PlutusV1", if g.cost_models.plutus_v1 is .Some(m) { cost_row(1, m) } else { "-" })
+    out.insert("PlutusV2", if g.cost_models.plutus_v2 is .Some(m) { cost_row(2, m) } else { "-" })
+    out
+}
+
+/// The values in order, and the hash of them by name.
+priv fn cost_row(version: u64, values: Vec<i64>) -> str {
+    let by_name = digest(cost_model_by_name(version, values)).split(" ")
+    "${joined(values)} ${by_name[1]}"
+}
+
+priv fn conway_rows(g: pallas.configs.conway.GenesisFile) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let p = g.pool_voting_thresholds
+    out.insert("pool.committeeNormal", ratio(p.committee_normal))
+    out.insert("pool.committeeNoConfidence", ratio(p.committee_no_confidence))
+    out.insert("pool.hardForkInitiation", ratio(p.hard_fork_initiation))
+    out.insert("pool.motionNoConfidence", ratio(p.motion_no_confidence))
+    out.insert("pool.ppSecurityGroup", ratio(p.pp_security_group))
+    let d = g.d_rep_voting_thresholds
+    out.insert("drep.motionNoConfidence", ratio(d.motion_no_confidence))
+    out.insert("drep.committeeNormal", ratio(d.committee_normal))
+    out.insert("drep.committeeNoConfidence", ratio(d.committee_no_confidence))
+    out.insert("drep.updateToConstitution", ratio(d.update_to_constitution))
+    out.insert("drep.hardForkInitiation", ratio(d.hard_fork_initiation))
+    out.insert("drep.ppNetworkGroup", ratio(d.pp_network_group))
+    out.insert("drep.ppEconomicGroup", ratio(d.pp_economic_group))
+    out.insert("drep.ppTechnicalGroup", ratio(d.pp_technical_group))
+    out.insert("drep.ppGovGroup", ratio(d.pp_gov_group))
+    out.insert("drep.treasuryWithdrawal", ratio(d.treasury_withdrawal))
+    put(mut out, "committeeMinSize", g.committee_min_size)
+    put(mut out, "committeeMaxTermLength", g.committee_max_term_length)
+    put(mut out, "govActionLifetime", g.gov_action_lifetime)
+    put(mut out, "govActionDeposit", g.gov_action_deposit)
+    put(mut out, "dRepDeposit", g.d_rep_deposit)
+    put(mut out, "dRepActivity", g.d_rep_activity)
+    out.insert("minFeeRefScriptCostPerByte", ratio(g.min_fee_ref_script_cost_per_byte))
+    out.insert("plutusV3CostModel", joined(g.plutus_v3_cost_model))
+    out.insert("anchor", "${g.constitution.anchor.url} ${g.constitution.anchor.data_hash.to_hex()}")
+    out.insert("script", hex28(g.constitution.script))
+    g.committee.members.for_each { k, v =>
+        let name = match k { .ScriptHash(h) => "scriptHash-${h.to_hex()}", .AddrKeyhash(h) => "keyHash-${h.to_hex()}" }
+        put(mut out, "members.$name", v)
+    }
+    out.insert("threshold", ratio(g.committee.threshold))
+    out
+}
+
+priv fn rows_of(file: str) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let path = "$DATA/$file"
+    match era_of(file) {
+        "byron" => byron_rows(pallas.configs.byron.from_file(path)?)
+        "shelley" => shelley_rows(pallas.configs.shelley.from_file(path)?)
+        "alonzo" => alonzo_rows(pallas.configs.alonzo.from_file(path)?)
+        _ => conway_rows(pallas.configs.conway.from_file(path)?)
+    }
+}
+
+/// How `ours` should read where Rust Pallas has `theirs`. It holds some rationals as `f32`, whose
+/// decimal text is exact here, and the slot length in seconds.
+priv fn restated(key: str, theirs: str) -> str fails { Error, std.json.Bad } {
+    let float = key == "activeSlotsCoeff" || key == "minFeeRefScriptCostPerByte" || key.starts_with("pool.") || key.starts_with("drep.")
+    if float { return ratio(read_rational(std.json.Value.parse(theirs)?, .NonNegative, key)?) }
+    if key == "slotLength" { return "${theirs}000000" }
+    theirs.clone()
+}
+
+test "every field of every genesis equals what Rust Pallas reads" {
+    provide { std.sys.Host } {
+        let file = ""
+        let ours: Map<str, str> = Map.new()
+        let left: u64 = 0
+        let files: u64 = 0
+        for row in table("parsed.tsv")? {
+            if row[0] != file {
+                assert left == 0
+                file = row[0].clone()
+                ours = rows_of(file)?
+                left = ours.len()
+                files += 1
+            }
+            // Pallas reads every relay as an address: see the next test.
+            if !row[1].starts_with("relays.") {
+                assert ours.get_cloned_str(row[1]) == .Some(restated(row[1], row[2])?)
+            }
+            left -= 1
+        }
+        assert left == 0
+        assert files == 15
+    }
+}
+
+test "the key says which relay it is, where Rust Pallas always reads an address" {
+    provide { std.sys.Host } {
+        let g = pallas.configs.shelley.from_file("$DATA/golden-shelley-genesis.json")?
+        let pools = (g.staking ?? std.Default.default()).pools ?? Map.new()
+        assert pools.len() == 1
+        let want: Vec<pallas.configs.shelley.Relay> = [
+            .SingleHostAddr { port: .Some(1234), ipv4: .Some("0.0.0.0"), ipv6: .Some("2001:db8:a::123") },
+            .SingleHostName { port: .None, dns_name: "cool.domain.com" },
+            .MultiHostName { dns_name: "cool.domain.com" }
+        ]
+        for p in pools.values_view() { assert p.relays == want }
+    }
+}

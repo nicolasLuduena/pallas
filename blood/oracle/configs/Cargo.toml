@@ -1,0 +1,17 @@
+# Writes the vectors of pkg/configs from Rust Pallas:
+# `cargo run -- ../../../test_data ../../pkg/configs/vectors`.
+[package]
+name = "pallas-configs-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pallas-addresses = { path = "../../../pallas-addresses" }
+pallas-configs = { path = "../../../pallas-configs" }
+pallas-crypto = { path = "../../../pallas-crypto" }
+pallas-primitives = { path = "../../../pallas-primitives" }
+# No features: they would change how Pallas itself reads numbers.
+serde_json = "1"
+
+[workspace]

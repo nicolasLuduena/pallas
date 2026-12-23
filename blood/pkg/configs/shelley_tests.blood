@@ -1,0 +1,244 @@
+namespace pallas.configs
+
+priv const INJECTED_POOL: str = "9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d"
+priv const INJECTED_DELEGATOR: str = "ae1537988b77a8815a7502eb6e02026bc71d0a7729cddc2a21582980"
+priv const INJECTED_VRF: str = "63986178c45c411fb4ab0fe4f8717a102168ceb6727bcfec68edf577c08349bd"
+priv const INJECTED_CREDENTIAL: str = "8c2bc8429a2fb885c1b17a8095b927cfcfe97e4fa5fe83f0dd4418ab"
+
+priv fn document(name: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    read_file("$DATA/$name-genesis.json")?
+}
+
+priv fn shelley_file(name: str) -> pallas.configs.shelley.GenesisFile needs { std.sys.Fs } fails { Error } {
+    pallas.configs.shelley.from_file("$DATA/$name-shelley-genesis.json")?
+}
+
+priv fn hash28(hex: str) -> pallas.crypto.Hash28 fails { std.Malformed } { pallas.crypto.Hash28.from_hex(hex)? }
+
+/// The value at `a.b.c`, or null.
+priv fn value_at(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for key in path.split(".") {
+        let next = at.get(key) ?? .Null
+        at = next
+    }
+    at
+}
+
+/// How many entries the object or list at a path has.
+priv fn count(v: std.json.Value, path: str) -> u64 { value_at(v, path).len() }
+
+/// The JSON text at a path.
+priv fn text_at(v: std.json.Value, path: str) -> str { value_at(v, path).encode() }
+
+priv fn injected_funds() -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    out.insert("00fbd8c60336e0f03852209dcb827dd30e789ee80e6d104369097a3cb2ae1537988b77a8815a7502eb6e02026bc71d0a7729cddc2a21582980", 4_500_000_000_000)
+    out.insert("6004d2cf712cfcaafb8bda85dc31baf3a35168d2e28029e0b56c562d37", 2_250_000_000_000)
+    out.insert("607d1ca70e7e84c99e23c3f9494bc48a9fe30e98e02e25745f96d7a731", 2_250_000_000_000)
+    out
+}
+
+test "every shelley genesis loads with its exact rationals" {
+    provide { std.sys.Host } {
+        for name in ["preview", "mainnet", "musashi", "partner", "golden", "generated", "file-injection"] {
+            let g = shelley_file(name)?
+            let want = match name { "partner" => "2/5", "golden" => "259/1000", _ => "1/20" }
+            assert g.active_slots_coeff is .Some(f) && ratio(f) == want
+            assert g.slot_length_micros == .Some(if name == "golden" { 8_000_000 } else { 1_000_000 })
+        }
+    }
+}
+
+test "partner staking parses" {
+    provide { std.sys.Host } {
+        let staking = shelley_file("partner")?.staking ?? std.Default.default()
+        let pools = staking.pools ?? Map.new()
+        assert pools.len() == 3
+        let id = hash28("2d0de269b0996fdcd8f19f0b6d7d0bf14363984482f181a5a1ccd036")?
+        let pool = pools.get(id)?
+        assert pool.public_key == id
+        assert pool.cost == 0 && pool.pledge == 0
+        assert pool.owners.is_empty() && pool.relays.is_empty()
+        assert pool.reward_account.network is .Testnet
+        assert pool.reward_account.credential == .AddrKeyhash(hash28("f0834f87e577f514cecdd41db9feabcc42671b4b15cd5a27924e571c")?)
+        assert pool.vrf.to_hex() == "72255c577e9fa3146e397ffeb45a187c48505a5f950216d7b1224d85dc4fbbac"
+        assert ratio(pool.margin) == "0/1"
+        let stake = staking.stake ?? Map.new()
+        assert stake.len() == 3
+        assert stake.get(hash28("f441c3ef7ef4a8ade039f4f4224b9ae494125bbcff284df64e8e73d8")?)? == id
+    }
+}
+
+test "injected funds become the initial funds, inline or from a file" {
+    provide { std.sys.Host } {
+        let inline = document("generated-shelley")?
+        assert count(inline, "initialFunds") == 0
+        assert count(inline, "extraConfig.initialFunds.data") == 3
+        assert shelley_file("generated")?.initial_funds == .Some(injected_funds())
+        assert pallas.configs.shelley.from_json(inline)?.initial_funds == .Some(injected_funds())
+
+        let in_file = document("file-injection-shelley")?
+        assert count(in_file, "initialFunds") == 0
+        assert count(in_file, "extraConfig.initialFunds.file") == 2
+        assert shelley_file("file-injection")?.initial_funds == .Some(injected_funds())
+        assert refused_with(try pallas.configs.shelley.from_json(in_file), ["initialFunds", "file-injection/initial-funds.json", "cannot be read while parsing"])
+    }
+}
+
+test "injected staking becomes the staking" {
+    provide { std.sys.Host } {
+        let v = document("generated-shelley")?
+        assert count(v, "staking.pools") == 0 && count(v, "staking.stake") == 0
+        let staking = shelley_file("generated")?.staking ?? std.Default.default()
+        let pools = staking.pools ?? Map.new()
+        assert pools.keys() == [hash28(INJECTED_POOL)?]
+        let pool = pools.get(hash28(INJECTED_POOL)?)?
+        assert pool.public_key.to_hex() == INJECTED_POOL
+        assert pool.vrf.to_hex() == INJECTED_VRF
+        assert pool.reward_account.network is .Testnet
+        assert pool.reward_account.credential == .AddrKeyhash(hash28(INJECTED_CREDENTIAL)?)
+        let stake = staking.stake ?? Map.new()
+        assert stake.len() == 1
+        assert stake.get(hash28(INJECTED_DELEGATOR)?)?.to_hex() == INJECTED_POOL
+    }
+}
+
+priv fn from_edit(v: std.json.Value) -> Result<pallas.configs.shelley.GenesisFile, Error> {
+    try pallas.configs.shelley.from_json(v)
+}
+
+test "one field with two sources is refused" {
+    provide { std.sys.Host } {
+        let v = document("generated-shelley")?
+        let funds_text = text_at(v, "extraConfig.initialFunds.data")
+        let moved = with_edit(with_edit(v, "initialFunds", funds_text)?, "extraConfig.initialFunds", "{\"data\":{}}")?
+        assert refused_with(from_edit(moved), ["both populated"])
+        let funds = with_edit(v, "initialFunds", "{\"6000000000000000000000000000000000000000000000000000000001\":1}")?
+        assert refused_with(from_edit(funds), ["initialFunds", "both populated"])
+
+        let other = "0000000000000000000000000000000000000000000000000000000f"
+        let pool = pool_json("publicKey", "rewardAccount")
+        assert refused_with(from_edit(with_edit(v, "staking.pools", "{\"$other\":$pool}")?), ["stakePools", "both populated"])
+        let stake = "{\"0000000000000000000000000000000000000000000000000000000e\":\"$other\"}"
+        assert refused_with(from_edit(with_edit(v, "staking.stake", stake)?), ["stakeCredentials", "both populated"])
+    }
+}
+
+test "extraConfig refuses what it does not know" {
+    provide { std.sys.Host } {
+        let v = document("generated-shelley")?
+        let unknown = with_edit(v, "extraConfig.initialDReps", "{\"data\":{}}")?
+        assert refused_with(from_edit(unknown), ["unknown field", "initialDReps"])
+        let file = with_edit(v, "extraConfig.initialFunds", "{\"file\":[\"genesis\",\"funds.json\"],\"hash\":\"abcd\"}")?
+        assert refused_with(from_edit(file), ["initialFunds", "genesis/funds.json"])
+    }
+}
+
+test "an absent injection leaves the top level" {
+    provide { std.sys.Host } {
+        let v = document("generated-shelley")?
+        let funds_text = text_at(v, "extraConfig.initialFunds.data")
+        let moved = with_edit(with_edit(v, "initialFunds", funds_text)?, "extraConfig.initialFunds", "{}")?
+        assert pallas.configs.shelley.from_json(moved)?.initial_funds == .Some(injected_funds())
+    }
+}
+
+test "staking is there when either place names it" {
+    provide { std.sys.Host } {
+        let v = document("generated-shelley")?
+        let staking = pallas.configs.shelley.from_json(without(v, "staking"))?.staking ?? std.Default.default()
+        assert (staking.pools ?? Map.new()).len() == 1
+        assert (staking.stake ?? Map.new()).len() == 1
+        let bare = without(without(v, "staking"), "extraConfig")
+        assert pallas.configs.shelley.from_json(bare)?.staking is .None
+        let empty = pallas.configs.shelley.from_json(with_edit(bare, "staking", "{}")?)?.staking
+        assert empty == .Some(std.Default.default())
+    }
+}
+
+test "a genesis without extraConfig keeps its own maps" {
+    provide { std.sys.Host } {
+        for name in ["golden", "partner"] {
+            let v = document("$name-shelley")?
+            assert v.get_view("extraConfig") is .None
+            let (fund_count, pool_count): (u64, u64) = if name == "golden" { (1, 1) } else { (4, 3) }
+            let g = shelley_file(name)?
+            let own: Map<str, u64> = field(v, "initialFunds", "")?
+            assert own.len() == fund_count
+            assert g.initial_funds == .Some(own)
+            assert count(v, "staking.pools") == pool_count
+            let ids: Map<str, bool> = Map.new()
+            let staking = g.staking ?? std.Default.default()
+            for id in (staking.pools ?? Map.new()).keys() { ids.insert(id.to_hex(), true) }
+            assert ids.len() == pool_count
+            if member(member(v, "staking", "")?, "pools", "")? is .Object { keys, .. } {
+                for i in 0..ids.len() { assert ids.contains(keys[i]) }
+            }
+        }
+    }
+}
+
+priv fn pool_json(id_key: str, account_key: str) -> str {
+    "{\"$id_key\":\"$INJECTED_POOL\",\"$account_key\":{\"credential\":{\"keyHash\":\"$INJECTED_CREDENTIAL\"},\"network\":\"Testnet\"},\"cost\":0,\"margin\":0,\"metadata\":null,\"owners\":[],\"pledge\":0,\"relays\":[],\"vrf\":\"$INJECTED_VRF\"}"
+}
+
+priv fn read_pool(text: str) -> pallas.configs.shelley.Pool fails { Error } { Read.read(json(text)?, "")? }
+
+test "a pool parses under the current and the older names" {
+    let current = read_pool(pool_json("poolId", "accountAddress"))?
+    let older = read_pool(pool_json("publicKey", "rewardAccount"))?
+    assert current == older
+    assert current.public_key.to_hex() == INJECTED_POOL
+    assert current.reward_account.network is .Testnet
+    assert refused_with(try read_pool(pool_json("poolIdentifier", "accountAddress")), ["poolId", "publicKey"])
+    assert refused_with(try read_pool(pool_json("poolId", "account")), ["accountAddress", "rewardAccount"])
+}
+
+test "a pool with both spellings follows the current one" {
+    let v = json(pool_json("poolId", "accountAddress"))?
+    let both = with_edit(v, "publicKey", "\"0000000000000000000000000000000000000000000000000000000f\"")?
+    both = with_edit(both, "rewardAccount", "{\"credential\":{\"keyHash\":\"00000000000000000000000000000000000000000000000000000001\"},\"network\":\"Mainnet\"}")?
+    let pool: pallas.configs.shelley.Pool = Read.read(both, "")?
+    assert pool.public_key.to_hex() == INJECTED_POOL
+    assert pool.reward_account.network is .Testnet
+    assert pool.reward_account.credential == .AddrKeyhash(hash28(INJECTED_CREDENTIAL)?)
+    // The ledger turns to the older name when the current one cannot be read.
+    let fallback: pallas.configs.shelley.Pool = Read.read(with_edit(both, "poolId", "7")?, "")?
+    assert fallback.public_key.to_hex() == "0000000000000000000000000000000000000000000000000000000f"
+}
+
+test "a credential names a script or a key, in both spellings" {
+    let hash = hash28(INJECTED_CREDENTIAL)?
+    let rows: Vec<(str, pallas.primitives.StakeCredential)> = [
+        ("scriptHash", .ScriptHash(hash)), ("script hash", .ScriptHash(hash)),
+        ("keyHash", .AddrKeyhash(hash)), ("key hash", .AddrKeyhash(hash))
+    ]
+    for row in rows {
+        let c: pallas.primitives.StakeCredential = Read.read(json("{\"${row.0}\":\"$INJECTED_CREDENTIAL\"}")?, "")?
+        assert c == row.1
+    }
+    assert (try Read.read<pallas.primitives.StakeCredential>(json("{}")?, "")).is_err()
+    assert (try Read.read<pallas.primitives.StakeCredential>(json("{\"keyhash\":\"$INJECTED_CREDENTIAL\"}")?, "")).is_err()
+}
+
+test "extra entropy is read from `contents`, as the ledger writes it" {
+    provide { std.sys.Host } {
+        let v = document("mainnet-shelley")?
+        assert pallas.configs.shelley.from_json(v)?.protocol_params.extra_entropy is .NeutralNonce
+        let some = with_edit(v, "protocolParams.extraEntropy", "{\"tag\":\"Nonce\",\"contents\":\"$INJECTED_VRF\"}")?
+        assert pallas.configs.shelley.from_json(some)?.protocol_params.extra_entropy
+            == .Nonce(pallas.crypto.Hash32.from_hex(INJECTED_VRF)?)
+        // Rust Pallas looks for `hash` and takes this one for a nonce without a value.
+        let lost = with_edit(v, "protocolParams.extraEntropy", "{\"tag\":\"Nonce\",\"hash\":\"$INJECTED_VRF\"}")?
+        assert refused_with(from_edit(lost), ["protocolParams.extraEntropy", "contents"])
+        assert refused_with(from_edit(with_edit(v, "protocolParams.extraEntropy", "{\"tag\":\"nonce\"}")?), ["unknown nonce tag"])
+    }
+}
+
+test "rationals a float would round are exact" {
+    provide { std.sys.Host } {
+        let v = with_edit(document("mainnet-shelley")?, "protocolParams.rho", "0.0030000001")?
+        assert ratio(pallas.configs.shelley.from_json(v)?.protocol_params.rho) == "30000001/10000000000"
+    }
+}

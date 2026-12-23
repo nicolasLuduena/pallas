@@ -1,0 +1,158 @@
+/// The Conway genesis file. Like Rust Pallas, this does not read the ledger's `delegs`,
+/// `initialDReps` and `extraConfig`; [[GenesisFile]] says when they were there.
+namespace pallas.configs.conway
+
+/// What the Conway hard fork adds to a network's parameters, with the first constitution and
+/// committee.
+///
+/// These are the values at the fork. Governance actions have changed them since, the Plutus V3 cost
+/// model included; a node reads the current ones from its ledger state.
+@derive(Eq, Show)
+pub struct GenesisFile {
+    pub pool_voting_thresholds: PoolVotingThresholds
+    pub d_rep_voting_thresholds: DRepVotingThresholds
+    pub committee_min_size: u16
+    pub committee_max_term_length: u32
+    pub gov_action_lifetime: u32
+    pub gov_action_deposit: u64
+    pub d_rep_deposit: u64
+    pub d_rep_activity: u32
+    pub min_fee_ref_script_cost_per_byte: pallas.primitives.RationalNumber
+    /// As written, whatever its length.
+    pub plutus_v3_cost_model: Vec<i64>
+    pub constitution: Constitution
+    pub committee: Committee
+    /// Which of `delegs`, `initialDReps` and `extraConfig` the file has. They are not read.
+    pub skipped: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct PoolVotingThresholds {
+    pub committee_normal: pallas.primitives.RationalNumber
+    pub committee_no_confidence: pallas.primitives.RationalNumber
+    pub hard_fork_initiation: pallas.primitives.RationalNumber
+    pub motion_no_confidence: pallas.primitives.RationalNumber
+    pub pp_security_group: pallas.primitives.RationalNumber
+}
+
+@derive(Eq, Show)
+pub struct DRepVotingThresholds {
+    pub motion_no_confidence: pallas.primitives.RationalNumber
+    pub committee_normal: pallas.primitives.RationalNumber
+    pub committee_no_confidence: pallas.primitives.RationalNumber
+    pub update_to_constitution: pallas.primitives.RationalNumber
+    pub hard_fork_initiation: pallas.primitives.RationalNumber
+    pub pp_network_group: pallas.primitives.RationalNumber
+    pub pp_economic_group: pallas.primitives.RationalNumber
+    pub pp_technical_group: pallas.primitives.RationalNumber
+    pub pp_gov_group: pallas.primitives.RationalNumber
+    pub treasury_withdrawal: pallas.primitives.RationalNumber
+}
+
+@derive(Eq, Show)
+pub struct Constitution {
+    pub anchor: Anchor
+    /// The hash of the guardrails script.
+    pub script: Option<pallas.crypto.Hash28>
+}
+
+@derive(Eq, Show)
+pub struct Anchor {
+    pub data_hash: pallas.crypto.Hash32
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct Committee {
+    /// Cold credentials, and the epoch each one's term ends.
+    pub members: Map<pallas.primitives.StakeCredential, u64>
+    pub threshold: pallas.primitives.RationalNumber
+}
+
+/// From 0 to 1.
+priv fn unit(v: std.json.Value, key: str, at: str) -> pallas.primitives.RationalNumber fails { pallas.configs.Error } {
+    pallas.configs.read_rational(pallas.configs.member(v, key, at)?, .Unit, pallas.configs.join_path(at, key))?
+}
+
+impl pallas.configs.Read for PoolVotingThresholds {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        PoolVotingThresholds {
+            committee_normal: unit(v, "committeeNormal", at)?
+            committee_no_confidence: unit(v, "committeeNoConfidence", at)?
+            hard_fork_initiation: unit(v, "hardForkInitiation", at)?
+            motion_no_confidence: unit(v, "motionNoConfidence", at)?
+            pp_security_group: unit(v, "ppSecurityGroup", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for DRepVotingThresholds {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        DRepVotingThresholds {
+            motion_no_confidence: unit(v, "motionNoConfidence", at)?
+            committee_normal: unit(v, "committeeNormal", at)?
+            committee_no_confidence: unit(v, "committeeNoConfidence", at)?
+            update_to_constitution: unit(v, "updateToConstitution", at)?
+            hard_fork_initiation: unit(v, "hardForkInitiation", at)?
+            pp_network_group: unit(v, "ppNetworkGroup", at)?
+            pp_economic_group: unit(v, "ppEconomicGroup", at)?
+            pp_technical_group: unit(v, "ppTechnicalGroup", at)?
+            pp_gov_group: unit(v, "ppGovGroup", at)?
+            treasury_withdrawal: unit(v, "treasuryWithdrawal", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for Constitution {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        Constitution {
+            anchor: pallas.configs.field(v, "anchor", at)?
+            script: pallas.configs.optional(v, "script", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for Anchor {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        Anchor {
+            data_hash: pallas.configs.field(v, "dataHash", at)?
+            url: pallas.configs.field(v, "url", at)?
+        }
+    }
+}
+
+impl pallas.configs.Read for Committee {
+    fn read(v: std.json.Value, at: str) -> Self fails { pallas.configs.Error } {
+        Committee {
+            members: pallas.configs.field(v, "members", at)?
+            threshold: unit(v, "threshold", at)?
+        }
+    }
+}
+
+pub fn from_json(v: std.json.Value) -> GenesisFile fails { pallas.configs.Error } {
+    let cost = pallas.configs.member(v, "minFeeRefScriptCostPerByte", "")?
+    let skipped: Vec<str> = []
+    for key in ["delegs", "initialDReps", "extraConfig"] {
+        if v.get_view(key).is_some() { skipped.push(key.clone()) }
+    }
+    GenesisFile {
+        pool_voting_thresholds: pallas.configs.field(v, "poolVotingThresholds", "")?
+        d_rep_voting_thresholds: pallas.configs.field(v, "dRepVotingThresholds", "")?
+        committee_min_size: pallas.configs.field(v, "committeeMinSize", "")?
+        committee_max_term_length: pallas.configs.field(v, "committeeMaxTermLength", "")?
+        gov_action_lifetime: pallas.configs.field(v, "govActionLifetime", "")?
+        gov_action_deposit: pallas.configs.field(v, "govActionDeposit", "")?
+        d_rep_deposit: pallas.configs.field(v, "dRepDeposit", "")?
+        d_rep_activity: pallas.configs.field(v, "dRepActivity", "")?
+        min_fee_ref_script_cost_per_byte: pallas.configs.read_rational(cost, .NonNegative, "minFeeRefScriptCostPerByte")?
+        plutus_v3_cost_model: pallas.configs.field(v, "plutusV3CostModel", "")?
+        constitution: pallas.configs.field(v, "constitution", "")?
+        committee: pallas.configs.field(v, "committee", "")?
+        skipped: move skipped
+    }
+}
+
+pub fn from_file(path: str) -> GenesisFile needs { std.sys.Fs } fails { pallas.configs.Error } {
+    from_json(pallas.configs.read_file(path)?)?
+}

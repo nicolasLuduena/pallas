@@ -1,0 +1,440 @@
+devnet-alonzo-genesis.json	lovelacePerUTxOWord	34482
+devnet-alonzo-genesis.json	memPrice	577/10000
+devnet-alonzo-genesis.json	stepPrice	721/10000000
+devnet-alonzo-genesis.json	maxTxExUnits	140000000 10000000000
+devnet-alonzo-genesis.json	maxBlockExUnits	62000000 20000000000
+devnet-alonzo-genesis.json	maxValueSize	5000
+devnet-alonzo-genesis.json	collateralPercentage	150
+devnet-alonzo-genesis.json	maxCollateralInputs	3
+devnet-alonzo-genesis.json	PlutusV1	205665 812 1 1 1000 571 0 1 1000 24177 4 1 1000 32 117366 10475 4 23000 100 23000 100 23000 100 23000 100 23000 100 23000 100 100 100 23000 100 19537 32 175354 32 46417 4 221973 511 0 1 89141 32 497525 14068 4 2 196500 453240 220 0 1 1 1000 28662 4 2 245000 216773 62 1 1060367 12586 1 208512 421 1 187000 1000 52998 1 80436 32 43249 32 1000 32 80556 1 57667 4 1000 10 197145 156 1 197145 156 1 204924 473 1 208896 511 1 52467 32 64832 32 65493 32 22558 32 16563 32 76511 32 196500 453240 220 0 1 1 69522 11687 0 1 60091 32 196500 453240 220 0 1 1 196500 453240 220 0 1 1 806990 30482 4 1927926 82523 4 265318 0 4 0 85931 32 205665 812 1 1 41182 32 212342 32 31220 32 32696 32 43357 32 32247 32 38314 32 57996947 18975 10 39cee9911853f2c9772a51a027831c90aab58aff6585862525d6a0cdc08d647f
+devnet-alonzo-genesis.json	PlutusV2	205665 812 1 1 1000 571 0 1 1000 24177 4 1 1000 32 117366 10475 4 23000 100 23000 100 23000 100 23000 100 23000 100 23000 100 100 100 23000 100 19537 32 175354 32 46417 4 221973 511 0 1 89141 32 497525 14068 4 2 196500 453240 220 0 1 1 1000 28662 4 2 245000 216773 62 1 1060367 12586 1 208512 421 1 187000 1000 52998 1 80436 32 43249 32 1000 32 80556 1 57667 4 1000 10 197145 156 1 197145 156 1 204924 473 1 208896 511 1 52467 32 64832 32 65493 32 22558 32 16563 32 76511 32 196500 453240 220 0 1 1 69522 11687 0 1 60091 32 196500 453240 220 0 1 1 196500 453240 220 0 1 1 1159724 392670 0 2 806990 30482 4 1927926 82523 4 265318 0 4 0 85931 32 205665 812 1 1 41182 32 212342 32 31220 32 32696 32 43357 32 32247 32 38314 32 35892428 10 9462713 1021 10 38887044 32947 10 8d18f06c54c56adc01f4b3ef8e4baa9c2634e5fd657b1d2b69a895e9e92aef91
+file-injection-shelley-genesis.json	activeSlotsCoeff	0.05
+file-injection-shelley-genesis.json	epochLength	432000
+file-injection-shelley-genesis.json	maxLovelaceSupply	10000000000000
+file-injection-shelley-genesis.json	networkId	Testnet
+file-injection-shelley-genesis.json	networkMagic	42
+file-injection-shelley-genesis.json	securityParam	2160
+file-injection-shelley-genesis.json	slotLength	1
+file-injection-shelley-genesis.json	systemStart	2026-09-08T22:41:07.04987665Z
+file-injection-shelley-genesis.json	updateQuorum	5
+file-injection-shelley-genesis.json	maxKESEvolutions	60
+file-injection-shelley-genesis.json	slotsPerKESPeriod	129600
+file-injection-shelley-genesis.json	protocolVersion	2.0
+file-injection-shelley-genesis.json	maxTxSize	16384
+file-injection-shelley-genesis.json	maxBlockBodySize	65536
+file-injection-shelley-genesis.json	maxBlockHeaderSize	1100
+file-injection-shelley-genesis.json	keyDeposit	400000
+file-injection-shelley-genesis.json	minUTxOValue	0
+file-injection-shelley-genesis.json	minFeeA	1
+file-injection-shelley-genesis.json	minFeeB	0
+file-injection-shelley-genesis.json	poolDeposit	0
+file-injection-shelley-genesis.json	nOpt	100
+file-injection-shelley-genesis.json	minPoolCost	0
+file-injection-shelley-genesis.json	eMax	18
+file-injection-shelley-genesis.json	extraEntropy	neutral
+file-injection-shelley-genesis.json	decentralisationParam	1/1
+file-injection-shelley-genesis.json	rho	1/10
+file-injection-shelley-genesis.json	tau	1/10
+file-injection-shelley-genesis.json	a0	0/1
+file-injection-shelley-genesis.json	genDelegs.85c1b9ba5adb577fe9b88da5b32dd47c072be15b492f561e0a479e04	7a1fbbee51d84468c3a3bab082bd8997bdad255847a85b6cb166fab1 91f2e5e63bb3c665c419434966a2a53c236b114241850d036bbfeb6d04908ab2
+file-injection-shelley-genesis.json	genDelegs.a1b7e719d695d9a38ea21989bc156d9d2a78782b48757ea4ff67fd22	62cec32ac154de5d116e014d68c309da6dc9a3b69c9065117b5b8128 2864de01f731e263005bee946672335e9a9896c9f8e652e4bc0a6d35f6ee096e
+file-injection-shelley-genesis.json	genDelegs.c337c88dc43204751b8a9de1df3969180e9428b44cd31f9a10b3aa4f	9e58d35c4fcca5963c5aaf114c1a40ef48c4732a3c2a98f59b983768 77d52981ec98db03064656145686af4284b6875abfe75733b2b65ee5a25311a6
+file-injection-shelley-genesis.json	initialFunds.00fbd8c60336e0f03852209dcb827dd30e789ee80e6d104369097a3cb2ae1537988b77a8815a7502eb6e02026bc71d0a7729cddc2a21582980	4500000000000
+file-injection-shelley-genesis.json	initialFunds.6004d2cf712cfcaafb8bda85dc31baf3a35168d2e28029e0b56c562d37	2250000000000
+file-injection-shelley-genesis.json	initialFunds.607d1ca70e7e84c99e23c3f9494bc48a9fe30e98e02e25745f96d7a731	2250000000000
+file-injection-shelley-genesis.json	stake.ae1537988b77a8815a7502eb6e02026bc71d0a7729cddc2a21582980	9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d
+file-injection-shelley-genesis.json	pools.9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d	9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d 63986178c45c411fb4ab0fe4f8717a102168ceb6727bcfec68edf577c08349bd 0 0 0/1 0 key 8c2bc8429a2fb885c1b17a8095b927cfcfe97e4fa5fe83f0dd4418ab Testnet [] -
+generated-shelley-genesis.json	activeSlotsCoeff	0.05
+generated-shelley-genesis.json	epochLength	432000
+generated-shelley-genesis.json	maxLovelaceSupply	10000000000000
+generated-shelley-genesis.json	networkId	Testnet
+generated-shelley-genesis.json	networkMagic	42
+generated-shelley-genesis.json	securityParam	2160
+generated-shelley-genesis.json	slotLength	1
+generated-shelley-genesis.json	systemStart	2026-09-08T22:41:07.04987665Z
+generated-shelley-genesis.json	updateQuorum	5
+generated-shelley-genesis.json	maxKESEvolutions	60
+generated-shelley-genesis.json	slotsPerKESPeriod	129600
+generated-shelley-genesis.json	protocolVersion	2.0
+generated-shelley-genesis.json	maxTxSize	16384
+generated-shelley-genesis.json	maxBlockBodySize	65536
+generated-shelley-genesis.json	maxBlockHeaderSize	1100
+generated-shelley-genesis.json	keyDeposit	400000
+generated-shelley-genesis.json	minUTxOValue	0
+generated-shelley-genesis.json	minFeeA	1
+generated-shelley-genesis.json	minFeeB	0
+generated-shelley-genesis.json	poolDeposit	0
+generated-shelley-genesis.json	nOpt	100
+generated-shelley-genesis.json	minPoolCost	0
+generated-shelley-genesis.json	eMax	18
+generated-shelley-genesis.json	extraEntropy	neutral
+generated-shelley-genesis.json	decentralisationParam	1/1
+generated-shelley-genesis.json	rho	1/10
+generated-shelley-genesis.json	tau	1/10
+generated-shelley-genesis.json	a0	0/1
+generated-shelley-genesis.json	genDelegs.85c1b9ba5adb577fe9b88da5b32dd47c072be15b492f561e0a479e04	7a1fbbee51d84468c3a3bab082bd8997bdad255847a85b6cb166fab1 91f2e5e63bb3c665c419434966a2a53c236b114241850d036bbfeb6d04908ab2
+generated-shelley-genesis.json	genDelegs.a1b7e719d695d9a38ea21989bc156d9d2a78782b48757ea4ff67fd22	62cec32ac154de5d116e014d68c309da6dc9a3b69c9065117b5b8128 2864de01f731e263005bee946672335e9a9896c9f8e652e4bc0a6d35f6ee096e
+generated-shelley-genesis.json	genDelegs.c337c88dc43204751b8a9de1df3969180e9428b44cd31f9a10b3aa4f	9e58d35c4fcca5963c5aaf114c1a40ef48c4732a3c2a98f59b983768 77d52981ec98db03064656145686af4284b6875abfe75733b2b65ee5a25311a6
+generated-shelley-genesis.json	initialFunds.00fbd8c60336e0f03852209dcb827dd30e789ee80e6d104369097a3cb2ae1537988b77a8815a7502eb6e02026bc71d0a7729cddc2a21582980	4500000000000
+generated-shelley-genesis.json	initialFunds.6004d2cf712cfcaafb8bda85dc31baf3a35168d2e28029e0b56c562d37	2250000000000
+generated-shelley-genesis.json	initialFunds.607d1ca70e7e84c99e23c3f9494bc48a9fe30e98e02e25745f96d7a731	2250000000000
+generated-shelley-genesis.json	stake.ae1537988b77a8815a7502eb6e02026bc71d0a7729cddc2a21582980	9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d
+generated-shelley-genesis.json	pools.9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d	9c70bd513f16961b3debef699da1fb8c77138edd149f00f9b3b5522d 63986178c45c411fb4ab0fe4f8717a102168ceb6727bcfec68edf577c08349bd 0 0 0/1 0 key 8c2bc8429a2fb885c1b17a8095b927cfcfe97e4fa5fe83f0dd4418ab Testnet [] -
+golden-shelley-genesis.json	activeSlotsCoeff	0.259
+golden-shelley-genesis.json	epochLength	1215
+golden-shelley-genesis.json	maxLovelaceSupply	71
+golden-shelley-genesis.json	networkId	Testnet
+golden-shelley-genesis.json	networkMagic	4036000900
+golden-shelley-genesis.json	securityParam	120842
+golden-shelley-genesis.json	slotLength	8
+golden-shelley-genesis.json	systemStart	2009-02-13T23:13:09Z
+golden-shelley-genesis.json	updateQuorum	16991
+golden-shelley-genesis.json	maxKESEvolutions	28899
+golden-shelley-genesis.json	slotsPerKESPeriod	8541
+golden-shelley-genesis.json	protocolVersion	2.0
+golden-shelley-genesis.json	maxTxSize	2048
+golden-shelley-genesis.json	maxBlockBodySize	239857
+golden-shelley-genesis.json	maxBlockHeaderSize	17569
+golden-shelley-genesis.json	keyDeposit	0
+golden-shelley-genesis.json	minUTxOValue	0
+golden-shelley-genesis.json	minFeeA	0
+golden-shelley-genesis.json	minFeeB	0
+golden-shelley-genesis.json	poolDeposit	0
+golden-shelley-genesis.json	nOpt	100
+golden-shelley-genesis.json	minPoolCost	0
+golden-shelley-genesis.json	eMax	0
+golden-shelley-genesis.json	extraEntropy	neutral
+golden-shelley-genesis.json	decentralisationParam	19/1000
+golden-shelley-genesis.json	rho	0/1
+golden-shelley-genesis.json	tau	0/1
+golden-shelley-genesis.json	a0	0/1
+golden-shelley-genesis.json	genDelegs.38e7c5986a34f334e19b712c0aa525146dab8f0ff889b2ad16894241	e6960dd671ee8d73de1a83d1345b661165dcddeba99623beef2f157a fce31c6f3187531ee4a39aa743c24d22275f415a8895e9cd22c30c8a25cdef0d
+golden-shelley-genesis.json	initialFunds.00e1bade2ab9465a24fd5eaa4b7388303917338f853a48b11a5fc9964af5ca93fb6516ebde3d150b3e2acb1909532730de33832ffb229cb20d	12157196
+golden-shelley-genesis.json	stake.83a192dec0e8da2188e520d0c536a69a747cf173a3df16a6daa94d86	649eda82bf644d34a6925f24ea4c4c36d27e51de1b44ef47e3560be7
+golden-shelley-genesis.json	pools.f583a45e4947c102091b96170ef50ef0cf8edb62666193a2163247bb	4e130c0bdeb7768edf2e8f85007fd52073e3dc1871f4c47f9dfca92e 68f9cfd33ac8f044facc664db5aa1b73c0b0f5435b85e7b520bb2f1a92f02999 5 1 1/4 3 key 4e88cc2d27c364aaf90648a87dfb95f8ee103ba67fa1f12f5e86c42a Testnet [4e88cc2d27c364aaf90648a87dfb95f8ee103ba67fa1f12f5e86c42a] best.pool.com 31303061627b7d31303061627b7d
+golden-shelley-genesis.json	relays.f583a45e4947c102091b96170ef50ef0cf8edb62666193a2163247bb.0	{"single host address": SingleHostAddr(SingleHostAddr { port: Some(1234), ipv6: Some("2001:db8:a::123"), ipv4: Some("0.0.0.0") })}
+golden-shelley-genesis.json	relays.f583a45e4947c102091b96170ef50ef0cf8edb62666193a2163247bb.1	{"single host name": SingleHostAddr(SingleHostAddr { port: None, ipv6: None, ipv4: None })}
+golden-shelley-genesis.json	relays.f583a45e4947c102091b96170ef50ef0cf8edb62666193a2163247bb.2	{"multi host name": SingleHostAddr(SingleHostAddr { port: None, ipv6: None, ipv4: None })}
+mainnet-alonzo-genesis.json	lovelacePerUTxOWord	34482
+mainnet-alonzo-genesis.json	memPrice	577/10000
+mainnet-alonzo-genesis.json	stepPrice	721/10000000
+mainnet-alonzo-genesis.json	maxTxExUnits	10000000 10000000000
+mainnet-alonzo-genesis.json	maxBlockExUnits	50000000 40000000000
+mainnet-alonzo-genesis.json	maxValueSize	5000
+mainnet-alonzo-genesis.json	collateralPercentage	150
+mainnet-alonzo-genesis.json	maxCollateralInputs	3
+mainnet-alonzo-genesis.json	PlutusV1	197209 0 1 1 396231 621 0 1 150000 1000 0 1 150000 32 2477736 29175 4 29773 100 29773 100 29773 100 29773 100 29773 100 29773 100 100 100 29773 100 150000 32 150000 32 150000 32 150000 1000 0 1 150000 32 150000 1000 0 8 148000 425507 118 0 1 1 150000 1000 0 8 150000 112536 247 1 150000 10000 1 136542 1326 1 1000 150000 1000 1 150000 32 150000 32 150000 32 1 1 150000 1 150000 4 103599 248 1 103599 248 1 145276 1366 1 179690 497 1 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 148000 425507 118 0 1 1 61516 11218 0 1 150000 32 148000 425507 118 0 1 1 148000 425507 118 0 1 1 2477736 29175 4 0 82363 4 150000 5000 0 1 150000 32 197209 0 1 1 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 3345831 1 1 06601f71edb60311905295422f8f78ad9c79cd641c51b9cc36e154e38a12d619
+mainnet-alonzo-genesis.json	PlutusV2	-
+mainnet-byron-genesis.json	avvmDistr	14505 b123ad4d5cc1cf0b7d441c5d8f1e6b0e8631c7a5afba7260912867348364f53e
+mainnet-byron-genesis.json	nonAvvmBalances	0 0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8
+mainnet-byron-genesis.json	scriptVersion	0
+mainnet-byron-genesis.json	heavyDelThd	300000000000
+mainnet-byron-genesis.json	maxBlockSize	2000000
+mainnet-byron-genesis.json	maxHeaderSize	2000000
+mainnet-byron-genesis.json	maxProposalSize	700
+mainnet-byron-genesis.json	maxTxSize	4096
+mainnet-byron-genesis.json	mpcThd	20000000000000
+mainnet-byron-genesis.json	slotDuration	20000
+mainnet-byron-genesis.json	initThd	900000000000000
+mainnet-byron-genesis.json	minThd	600000000000000
+mainnet-byron-genesis.json	thdDecrement	50000000000000
+mainnet-byron-genesis.json	multiplier	43946000000
+mainnet-byron-genesis.json	summand	155381000000000
+mainnet-byron-genesis.json	unlockStakeEpoch	18446744073709551615
+mainnet-byron-genesis.json	updateImplicit	10000
+mainnet-byron-genesis.json	updateProposalThd	100000000000000
+mainnet-byron-genesis.json	updateVoteThd	1000000000000
+mainnet-byron-genesis.json	startTime	1506203091
+mainnet-byron-genesis.json	k	2160
+mainnet-byron-genesis.json	protocolMagic	764824073
+mainnet-byron-genesis.json	vssMaxTTL	6
+mainnet-byron-genesis.json	vssMinTTL	2
+mainnet-byron-genesis.json	ftsSeed	76617361206f7061736120736b6f766f726f64612047677572646120626f726f64612070726f766f6461
+mainnet-byron-genesis.json	bootStakeholders.1deb82908402c7ee3efeb16f369d97fba316ee621d09b32b8969e54b	1
+mainnet-byron-genesis.json	bootStakeholders.43011479a595b300e0726910d0b602ffcdd20466a3b8ceeacd3fbc26	1
+mainnet-byron-genesis.json	bootStakeholders.5071d8802ddd05c59f4db907bd1749e82e6242caf6512b20a8368fcf	1
+mainnet-byron-genesis.json	bootStakeholders.5411c7bf87c252609831a337a713e4859668cba7bba70a9c3ef7c398	1
+mainnet-byron-genesis.json	bootStakeholders.65904a89e6d0e5f881513d1736945e051b76f095eca138ee869d543d	1
+mainnet-byron-genesis.json	bootStakeholders.6c9e14978b9d6629b8703f4f25e9df6ed4814b930b8403b0d45350ea	1
+mainnet-byron-genesis.json	bootStakeholders.af2800c124e599d6dec188a75f8bfde397ebb778163a18240371f2d1	1
+mainnet-byron-genesis.json	heavyDelegation.1deb82908402c7ee3efeb16f369d97fba316ee621d09b32b8969e54b	UHMxYf2vtsjLb64OJb35VVEFs2eO+wjxd1uekN5PXHe8yM7/+NkBHLJ4so/dyG2bqwmWVtd6eFbHYZEIy/ZXUg== 6MA6A8Cy3b6kGVyvOfQeZp99JR7PIh+7LydcCl1+BdGQ3MJG9WyOM6wANwZuL2ZN2qmF6lKECCZDMI3eT1v+3w== c8b39f094dc00608acb2d20ff274cb3e0c022ccb0ce558ea7c1a2d3a32cd54b42cc30d32406bcfbb7f2f86d05d2032848be15b178e3ad776f8b1bc56a671400d
+mainnet-byron-genesis.json	heavyDelegation.43011479a595b300e0726910d0b602ffcdd20466a3b8ceeacd3fbc26	0pZchpkBIxeYxdAtOfyip5qkfD6FSSG1hVyC/RRwiRUX4fp3FlXsjK0T7PblcZrcU5L8BX4XA9X1gzEeg3Ri8Q== kYDYGOac2ZfjRmPEGKZIwHby4ZzUGU5IbhWdhYC8bNqBNERAxq0OUwb9A1vvkoHaXY+9OPWfWI9wgQFu5hET0g== cf6ddc111545f61c2442b68bd7864ea952c428d145438948ef48a4af7e3f49b175564007685be5ae3c9ece0ab27de09721db0cb63aa67dc081a9f82d7e84210d
+mainnet-byron-genesis.json	heavyDelegation.5071d8802ddd05c59f4db907bd1749e82e6242caf6512b20a8368fcf	mTqPBW0tPlCwrGATnxDfj4Ej1ffEgXtA2sK13YqpSoLoU2gy5jEt38B4fXtTEMgVZVraT9vPaxIpfURY7Mwt+w== icKfjErye3rMvliXR4IBNOu6ocrzzpSScKPQx9z9VBsd7zJtLvDbeANByeJh8EiQze7x+cmfbZC47cp9PPwJiA== 496b29b5c57e8ac7cffc6e8b5e40b3d260e407ad4d09792decb0a22d54da7f8828265688a18aa1a5c76d9e7477a5f4a650501409fdcd3855b300fd2e2bc3c605
+mainnet-byron-genesis.json	heavyDelegation.5411c7bf87c252609831a337a713e4859668cba7bba70a9c3ef7c398	mm+jQ8jGw23ho1Vv60Eb/fhwjVr4jehibQ/Gv6Tuu22Zq4PZDWZTGtkSLT+ctLydBbJkSGclMqaNp5b5MoQx/Q== i1Mgdin5ow5LIBUETzN8AXNavmckPBlHDJ2ujHtzJ5gJiHufQg1vcO4enVDBYFKHjlRLZctdRL1pF1ayhM2Cmw== c946fd596bdb31949aa435390de19a549c9698cad1813e34ff2431bc06190188188f4e84001380713e3f916c7526096e7c4855904bff40385007b81e1e657d0e
+mainnet-byron-genesis.json	heavyDelegation.65904a89e6d0e5f881513d1736945e051b76f095eca138ee869d543d	C9sfXvPZlAN1k/ImYlXxNKVkZYuy34FLO5zvuW2jT6nIiFkchbdw/TZybV89mRxmiCiv/Hu+CHL9aZE25mTZ2A== X93u2t4nFNbbL54RBHQ9LY2Bjs3cMG4XYQjbFMqt1EG0V9WEDGD4hAuZyPeMKQriKdT4Qx5ni6elRcNWB7lN2w== 552741f728196e62f218047b944b24ce4d374300d04b9b281426f55aa000d53ded66989ad5ea0908e6ff6492001ff18ece6c7040a934060759e9ae09863bf203
+mainnet-byron-genesis.json	heavyDelegation.6c9e14978b9d6629b8703f4f25e9df6ed4814b930b8403b0d45350ea	JlZuhvxrmxd8hIDidbKxErVz9tBz+d7qU7jZnE7ZdrM1srOELw44AAHwkLySPKqWke2RFeKG2pQh4nRcesyH8Q== 8U9xLcYA15MFLUhC1QzvpOZYhOps+DcHB564zjAu/IXa6SLV6zg40rkXhPBIJNJnZ7+2W9NqNudP7EbQnZiFjQ== 8ab43e904b06e799c1817c5ced4f3a7bbe15cdbf422dea9d2d5dc2c6105ce2f4d4c71e5d4779f6c44b770a133636109949e1f7786acb5a732bcdea0470fea406
+mainnet-byron-genesis.json	heavyDelegation.af2800c124e599d6dec188a75f8bfde397ebb778163a18240371f2d1	G8l6L+AsKXiAzo7P2Zf+TB7AnuEP7u6faGdgFmsFKB1ig0aP/ZO+ywyVbM3dZC35sSRMkVkRGF+kk1X28iv6uQ== YSYalbdhPua/IGfa13twNJcpsMUNV7wc8w3g20oec6iF0AVK98I/xsN5GdukHGAqV+LQ+TKaeVS4ZzONb7LJRQ== e03e62f083df5576360e60a32e22bbb07b3c8df4fcab8079f1d6f61af3954d242ba8a06516c395939f24096f3df14e103a7d9c2b80a68a9363cf1f27c7a4e307
+mainnet-byron-genesis.json	vssCerts.0efd6f3b2849d5baf25b3e2bf2d46f88427b4e455fc3dc43f57819c5	WCECgow+hJK+BxjNx0gIYrap+onUsRocObQEVzvJsdj68vw= 5 d381d32a18cd12a1c6ff87da0229c9a5b998fd093ac29f5d932bfc918e7dbc6e1dc292a36c46a3e129c5b1ef661124361426b443480534ff51dacc82bf4b630f kYDYGOac2ZfjRmPEGKZIwHby4ZzUGU5IbhWdhYC8bNqBNERAxq0OUwb9A1vvkoHaXY+9OPWfWI9wgQFu5hET0g==
+mainnet-byron-genesis.json	vssCerts.1040655f58d5bf2be1c06f983abf66c7f01d28c239f27648a0c73e5d	WCECQoZjWJSu/6R74CC0ueh7cXmR0sasmTuCqf8X0BtAQ4o= 5 b02e89abb183da7c871bca87a563d38356b44f403348b6a5f24ee4459335290d980db69a6482455aae231a9880defe2fd4212272c4b2ea3da8744a8ba750440a icKfjErye3rMvliXR4IBNOu6ocrzzpSScKPQx9z9VBsd7zJtLvDbeANByeJh8EiQze7x+cmfbZC47cp9PPwJiA==
+mainnet-byron-genesis.json	vssCerts.1fa56ba63cff50d124b6af42f33b245a30fcd1b0170d7704b0b201c7	WCECNXeQRqiTZSPDDyeRJ3gl/QzYMLLtNH0yN+XOl17pu8Y= 5 7bb244c4fa1499021b0f2d36515a1f288a33cf00f1b88b57626998b439dcfb03ad88a7bc93101e4d83cdc75329799fbb2ccb28a7212a3e49737b06287d09b00c YSYalbdhPua/IGfa13twNJcpsMUNV7wc8w3g20oec6iF0AVK98I/xsN5GdukHGAqV+LQ+TKaeVS4ZzONb7LJRQ==
+mainnet-byron-genesis.json	vssCerts.5ffca3a329599727e39a7472c5270e54cf59a27b74306cc9f7fd0f5e	WCEDca27BxibVjQoA1QJaWx4gAE2MUB0lHfb6jJ3iorXD7s= 5 6cc8d84dd55b41efcf46c4b3086da1fb60c938182b4b66657650839d9fac1e2194a8253dc6d5c107ac0e9e714d1364fff9d2114eae07363d9937ee1d92b69c06 i1Mgdin5ow5LIBUETzN8AXNavmckPBlHDJ2ujHtzJ5gJiHufQg1vcO4enVDBYFKHjlRLZctdRL1pF1ayhM2Cmw==
+mainnet-byron-genesis.json	vssCerts.6bef444609d6e336cb1fe1daba278918dbc5768e6754c2945dd8d25c	WCED6k6ArqOnhQtfNRg0FSCxWmAtocZcyV33AdjMotjGwxI= 5 2d96e4d4a4c506cc5762128b814ffb20afb97d30eb976334cd241a3935bd155ea1d68772b0903bde4584470359206769d83fa2ce55f56a1027ec3c52cb5e8703 6MA6A8Cy3b6kGVyvOfQeZp99JR7PIh+7LydcCl1+BdGQ3MJG9WyOM6wANwZuL2ZN2qmF6lKECCZDMI3eT1v+3w==
+mainnet-byron-genesis.json	vssCerts.ce1e50f578d3043dc78d8777f5723cc7b6ca512d8cdbe8a09aafc9c3	WCECs1+lg8Lsm15FxfY8bhGyRuwe8yOaSH0wwSajLRYeW/s= 5 2b830f1a79d2baca791a90c3784d74ec9f00267efac5ccd3cd7082b854234f411c237b59f34736933ba626fadc87fd6b2114c44486de692892d7401343990e01 8U9xLcYA15MFLUhC1QzvpOZYhOps+DcHB564zjAu/IXa6SLV6zg40rkXhPBIJNJnZ7+2W9NqNudP7EbQnZiFjQ==
+mainnet-byron-genesis.json	vssCerts.eb649333a196ecb024a4a5919d3ce86084014136fd3e884e52ecd057	WCECS11PWxybUHKY2hHmBgm/zYaR2YsqsH+f3uPOp2ydz/E= 5 0b115a39935ce6008a4bbad0377f35463fd3510e282186ba43492768a02eb000bd4d3bc50799a24c53879ff2f2587179e797ee1c312acaf107cba67f91cb280b X93u2t4nFNbbL54RBHQ9LY2Bjs3cMG4XYQjbFMqt1EG0V9WEDGD4hAuZyPeMKQriKdT4Qx5ni6elRcNWB7lN2w==
+mainnet-conway-genesis.json	pool.committeeNormal	0.51
+mainnet-conway-genesis.json	pool.committeeNoConfidence	0.51
+mainnet-conway-genesis.json	pool.hardForkInitiation	0.51
+mainnet-conway-genesis.json	pool.motionNoConfidence	0.51
+mainnet-conway-genesis.json	pool.ppSecurityGroup	0.51
+mainnet-conway-genesis.json	drep.motionNoConfidence	0.67
+mainnet-conway-genesis.json	drep.committeeNormal	0.67
+mainnet-conway-genesis.json	drep.committeeNoConfidence	0.6
+mainnet-conway-genesis.json	drep.updateToConstitution	0.75
+mainnet-conway-genesis.json	drep.hardForkInitiation	0.6
+mainnet-conway-genesis.json	drep.ppNetworkGroup	0.67
+mainnet-conway-genesis.json	drep.ppEconomicGroup	0.67
+mainnet-conway-genesis.json	drep.ppTechnicalGroup	0.67
+mainnet-conway-genesis.json	drep.ppGovGroup	0.75
+mainnet-conway-genesis.json	drep.treasuryWithdrawal	0.67
+mainnet-conway-genesis.json	committeeMinSize	7
+mainnet-conway-genesis.json	committeeMaxTermLength	146
+mainnet-conway-genesis.json	govActionLifetime	6
+mainnet-conway-genesis.json	govActionDeposit	100000000000
+mainnet-conway-genesis.json	dRepDeposit	500000000
+mainnet-conway-genesis.json	dRepActivity	20
+mainnet-conway-genesis.json	minFeeRefScriptCostPerByte	15
+mainnet-conway-genesis.json	plutusV3CostModel	100788 420 1 1 1000 173 0 1 1000 59957 4 1 11183 32 201305 8356 4 16000 100 16000 100 16000 100 16000 100 16000 100 16000 100 100 100 16000 100 94375 32 132994 32 61462 4 72010 178 0 1 22151 32 91189 769 4 2 85848 123203 7305 -900 1716 549 57 85848 0 1 1 1000 42921 4 2 24548 29498 38 1 898148 27279 1 51775 558 1 39184 1000 60594 1 141895 32 83150 32 15299 32 76049 1 13169 4 22100 10 28999 74 1 28999 74 1 43285 552 1 44749 541 1 33852 32 68246 32 72362 32 7243 32 7391 32 11546 32 85848 123203 7305 -900 1716 549 57 85848 0 1 90434 519 0 1 74433 32 85848 123203 7305 -900 1716 549 57 85848 0 1 1 85848 123203 7305 -900 1716 549 57 85848 0 1 955506 213312 0 2 270652 22588 4 1457325 64566 4 20467 1 4 0 141992 32 100788 420 1 1 81663 32 59498 32 20142 32 24588 32 20744 32 25933 32 24623 32 43053543 10 53384111 14333 10 43574283 26308 10 16000 100 16000 100 962335 18 2780678 6 442008 1 52538055 3756 18 267929 18 76433006 8868 18 52948122 18 1995836 36 3227919 12 901022 1 166917843 4307 36 284546 36 158221314 26549 36 74698472 36 333849714 1 254006273 72 2174038 72 2261318 64571 4 207616 8310 4 1293828 28716 63 0 1 1006041 43623 251 0 1
+mainnet-conway-genesis.json	anchor	ipfs://bafkreifnwj6zpu3ixa4siz2lndqybyc5wnnt3jkwyutci4e2tmbnj3xrdm ca41a91f399259bcefe57f9858e91f6d00e1a38d6d9c63d4052914ea7bd70cb2
+mainnet-conway-genesis.json	script	fa24fb305126805cf2164c161d852a0e7330cf988f1fe558cf7d4a64
+mainnet-conway-genesis.json	members.scriptHash-349e55f83e9af24813e6cb368df6a80d38951b2a334dfcdf26815558	580
+mainnet-conway-genesis.json	members.scriptHash-84aebcfd3e00d0f87af918fc4b5e00135f407e379893df7e7d392c6a	580
+mainnet-conway-genesis.json	members.scriptHash-b6012034ba0a7e4afbbf2c7a1432f8824aee5299a48e38e41a952686	580
+mainnet-conway-genesis.json	members.scriptHash-ce8b37a72b178a37bbd3236daa7b2c158c9d3604e7aa667e6c6004b7	580
+mainnet-conway-genesis.json	members.scriptHash-df0e83bde65416dade5b1f97e7f115cc1ff999550ad968850783fe50	580
+mainnet-conway-genesis.json	members.scriptHash-e8165b3328027ee0d74b1f07298cb092fd99aa7697a1436f5997f625	580
+mainnet-conway-genesis.json	members.scriptHash-f0dc2c00d92a45521267be2d5de1c485f6f9d14466d7e16062897cf7	580
+mainnet-conway-genesis.json	threshold	2/3
+mainnet-shelley-genesis.json	activeSlotsCoeff	0.05
+mainnet-shelley-genesis.json	epochLength	432000
+mainnet-shelley-genesis.json	maxLovelaceSupply	45000000000000000
+mainnet-shelley-genesis.json	networkId	Mainnet
+mainnet-shelley-genesis.json	networkMagic	764824073
+mainnet-shelley-genesis.json	securityParam	2160
+mainnet-shelley-genesis.json	slotLength	1
+mainnet-shelley-genesis.json	systemStart	2017-09-23T21:44:51Z
+mainnet-shelley-genesis.json	updateQuorum	5
+mainnet-shelley-genesis.json	maxKESEvolutions	62
+mainnet-shelley-genesis.json	slotsPerKESPeriod	129600
+mainnet-shelley-genesis.json	protocolVersion	2.0
+mainnet-shelley-genesis.json	maxTxSize	16384
+mainnet-shelley-genesis.json	maxBlockBodySize	65536
+mainnet-shelley-genesis.json	maxBlockHeaderSize	1100
+mainnet-shelley-genesis.json	keyDeposit	2000000
+mainnet-shelley-genesis.json	minUTxOValue	1000000
+mainnet-shelley-genesis.json	minFeeA	44
+mainnet-shelley-genesis.json	minFeeB	155381
+mainnet-shelley-genesis.json	poolDeposit	500000000
+mainnet-shelley-genesis.json	nOpt	150
+mainnet-shelley-genesis.json	minPoolCost	340000000
+mainnet-shelley-genesis.json	eMax	18
+mainnet-shelley-genesis.json	extraEntropy	neutral
+mainnet-shelley-genesis.json	decentralisationParam	1/1
+mainnet-shelley-genesis.json	rho	3/1000
+mainnet-shelley-genesis.json	tau	1/5
+mainnet-shelley-genesis.json	a0	3/10
+mainnet-shelley-genesis.json	genDelegs.162f94554ac8c225383a2248c245659eda870eaa82d0ef25fc7dcd82	4485708022839a7b9b8b639a939c85ec0ed6999b5b6dc651b03c43f6 aba81e764b71006c515986bf7b37a72fbb5554f78e6775f08e384dbd572a4b32
+mainnet-shelley-genesis.json	genDelegs.2075a095b3c844a29c24317a94a643ab8e22d54a3a3a72a420260af6	6535db26347283990a252313a7903a45e3526ec25ddba381c071b25b fcaca997b8105bd860876348fc2c6e68b13607f9bbd23515cd2193b555d267af
+mainnet-shelley-genesis.json	genDelegs.268cfc0b89e910ead22e0ade91493d8212f53f3e2164b2e4bef0819b	1d4f2e1fda43070d71bb22a5522f86943c7c18aeb4fa47a362c27e23 63ef48bc5355f3e7973100c371d6a095251c80ceb40559f4750aa7014a6fb6db
+mainnet-shelley-genesis.json	genDelegs.60baee25cbc90047e83fd01e1e57dc0b06d3d0cb150d0ab40bbfead1	7f72a1826ae3b279782ab2bc582d0d2958de65bd86b2c4f82d8ba956 c0546d9aa5740afd569d3c2d9c412595cd60822bb6d9a4e8ce6c43d12bd0f674
+mainnet-shelley-genesis.json	genDelegs.ad5463153dc3d24b9ff133e46136028bdc1edbb897f5a7cf1b37950c	d9e5c76ad5ee778960804094a389f0b546b5c2b140a62f8ec43ea54d 64fa87e8b29a5b7bfbd6795677e3e878c505bc4a3649485d366b50abadec92d7
+mainnet-shelley-genesis.json	genDelegs.b9547b8a57656539a8d9bc42c008e38d9c8bd9c8adbb1e73ad529497	855d6fc1e54274e331e34478eeac8d060b0b90c1f9e8a2b01167c048 66d5167a1f426bd1adcc8bbf4b88c280d38c148d135cb41e3f5a39f948ad7fcc
+mainnet-shelley-genesis.json	genDelegs.f7b341c14cd58fca4195a9b278cce1ef402dc0e06deb77e543cd1757	69ae12f9e45c0c9122356c8e624b1fbbed6c22a2e3b4358cf0cb5011 6394a632af51a32768a6f12dac3485d9c0712d0b54e3f389f355385762a478f2
+mainnet-shelley-genesis.json	staking	-
+musashi-alonzo-genesis.json	lovelacePerUTxOWord	34482
+musashi-alonzo-genesis.json	memPrice	577/10000
+musashi-alonzo-genesis.json	stepPrice	721/10000000
+musashi-alonzo-genesis.json	maxTxExUnits	16500000 10000000000
+musashi-alonzo-genesis.json	maxBlockExUnits	72000000 20000000000
+musashi-alonzo-genesis.json	maxValueSize	5000
+musashi-alonzo-genesis.json	collateralPercentage	150
+musashi-alonzo-genesis.json	maxCollateralInputs	3
+musashi-alonzo-genesis.json	PlutusV1	197209 0 1 1 396231 621 0 1 150000 1000 0 1 150000 32 2477736 29175 4 29773 100 29773 100 29773 100 29773 100 29773 100 29773 100 100 100 29773 100 150000 32 150000 32 150000 32 150000 1000 0 1 150000 32 150000 1000 0 8 148000 425507 118 0 1 1 150000 1000 0 8 150000 112536 247 1 150000 10000 1 136542 1326 1 1000 150000 1000 1 150000 32 150000 32 150000 32 1 1 150000 1 150000 4 103599 248 1 103599 248 1 145276 1366 1 179690 497 1 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 148000 425507 118 0 1 1 61516 11218 0 1 150000 32 148000 425507 118 0 1 1 148000 425507 118 0 1 1 2477736 29175 4 0 82363 4 150000 5000 0 1 150000 32 197209 0 1 1 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 3345831 1 1 06601f71edb60311905295422f8f78ad9c79cd641c51b9cc36e154e38a12d619
+musashi-alonzo-genesis.json	PlutusV2	-
+musashi-shelley-genesis.json	activeSlotsCoeff	0.05
+musashi-shelley-genesis.json	epochLength	21600
+musashi-shelley-genesis.json	maxLovelaceSupply	45000000000000000
+musashi-shelley-genesis.json	networkId	Testnet
+musashi-shelley-genesis.json	networkMagic	164
+musashi-shelley-genesis.json	securityParam	108
+musashi-shelley-genesis.json	slotLength	1
+musashi-shelley-genesis.json	systemStart	2026-08-07T00:00:00Z
+musashi-shelley-genesis.json	updateQuorum	3
+musashi-shelley-genesis.json	maxKESEvolutions	62
+musashi-shelley-genesis.json	slotsPerKESPeriod	129600
+musashi-shelley-genesis.json	protocolVersion	11.0
+musashi-shelley-genesis.json	maxTxSize	16384
+musashi-shelley-genesis.json	maxBlockBodySize	90112
+musashi-shelley-genesis.json	maxBlockHeaderSize	1100
+musashi-shelley-genesis.json	keyDeposit	2000000
+musashi-shelley-genesis.json	minUTxOValue	1000000
+musashi-shelley-genesis.json	minFeeA	44
+musashi-shelley-genesis.json	minFeeB	155381
+musashi-shelley-genesis.json	poolDeposit	500000000
+musashi-shelley-genesis.json	nOpt	150
+musashi-shelley-genesis.json	minPoolCost	170000000
+musashi-shelley-genesis.json	eMax	18
+musashi-shelley-genesis.json	extraEntropy	neutral
+musashi-shelley-genesis.json	decentralisationParam	1/1
+musashi-shelley-genesis.json	rho	3/1000
+musashi-shelley-genesis.json	tau	1/5
+musashi-shelley-genesis.json	a0	3/10
+musashi-shelley-genesis.json	genDelegs.12d894311704be0bcbbf3c802d1df931c1042f165118b5950c38c4fb	28e61504346b2321a7474e84bb868d20282ecca551fa195b474134cd 815dfe31669dec6dae261a0c38009d6c195cb746b6f1053a12bb29fd585228bd
+musashi-shelley-genesis.json	genDelegs.293a1d21af16b2a6c4553e5a587c6518c7ed13aecf6d467a276c5f5b	aa43125599455749e209b6ac89f87f4b2b7829b951b278914ff41da7 ea3081e44ca2429c22bc1f8e09756a722ca76d9f89a1a637bac363d2d5fddefe
+musashi-shelley-genesis.json	genDelegs.aa57d73d4b8790ac4fd195c2cfb0aefb82abb828893f4203e5eaf223	3c633d470ebb66763f598b92366c034daf87bd32f5619d9be7421281 e431849e1f74782bde85e4030abebfbae6a5cd6c18c20ca35068d1c449287064
+musashi-shelley-genesis.json	initialFunds.0066878003c80c68e610236f87f742f06c53f30e4b051720faeff49f855e81366cb6f3c0d14837614afcea669d51b8be9519eaec4a237504f8	900000000
+musashi-shelley-genesis.json	initialFunds.60318277a23738a860d7b8f727b113236b2cd11cc413a5db0938241a27	30000000000000000
+musashi-shelley-genesis.json	stake.5e81366cb6f3c0d14837614afcea669d51b8be9519eaec4a237504f8	747aca09f322d2dfc56243b839e2d573ab92287684e5e37d66ec0f87
+musashi-shelley-genesis.json	pools.747aca09f322d2dfc56243b839e2d573ab92287684e5e37d66ec0f87	747aca09f322d2dfc56243b839e2d573ab92287684e5e37d66ec0f87 d8252bd637a90ba4dbd2cf63afda20a19888b7895ede067081ce7fb7411a972b 0 0 0/1 0 key bc2b888f42c68e4e118a4fa16ada52db896bffb61ceea51a58301bf6 Testnet [] -
+partner-shelley-genesis.json	activeSlotsCoeff	0.4
+partner-shelley-genesis.json	epochLength	120
+partner-shelley-genesis.json	maxLovelaceSupply	45000000000000000
+partner-shelley-genesis.json	networkId	Testnet
+partner-shelley-genesis.json	networkMagic	42
+partner-shelley-genesis.json	securityParam	5
+partner-shelley-genesis.json	slotLength	1
+partner-shelley-genesis.json	systemStart	2024-07-01T17:49:38Z
+partner-shelley-genesis.json	updateQuorum	1
+partner-shelley-genesis.json	maxKESEvolutions	64
+partner-shelley-genesis.json	slotsPerKESPeriod	129600
+partner-shelley-genesis.json	protocolVersion	10.0
+partner-shelley-genesis.json	maxTxSize	16384
+partner-shelley-genesis.json	maxBlockBodySize	65536
+partner-shelley-genesis.json	maxBlockHeaderSize	1100
+partner-shelley-genesis.json	keyDeposit	400000
+partner-shelley-genesis.json	minUTxOValue	1
+partner-shelley-genesis.json	minFeeA	44
+partner-shelley-genesis.json	minFeeB	155381
+partner-shelley-genesis.json	poolDeposit	500000000
+partner-shelley-genesis.json	nOpt	500
+partner-shelley-genesis.json	minPoolCost	0
+partner-shelley-genesis.json	eMax	18
+partner-shelley-genesis.json	extraEntropy	neutral
+partner-shelley-genesis.json	decentralisationParam	4/5
+partner-shelley-genesis.json	rho	11/5000
+partner-shelley-genesis.json	tau	1/20
+partner-shelley-genesis.json	a0	3/10
+partner-shelley-genesis.json	genDelegs.4090c4d9554ab626a30a393ae3dd1fde40336e0515b1d4f430d6ae92	145375666292cb07f76d583a87e2ca670c0f0a6df9fac87b9c730e6b a98e88c05a5213d70a4562686afaefaaa9c1b25e5ab13502d7fb59a56c997365
+partner-shelley-genesis.json	genDelegs.4d155b0043d217ba214ac5185830c4a3a2c12138d0ce75f6ca6fdd46	8ebe81d6fdaea9a69e34510479ea190ca38c28fe64e282d274910427 cf900e7709bd19d05cc3a79391df97dc57d2303193682ea2b44a79e6af47f519
+partner-shelley-genesis.json	genDelegs.bd025e4687723e07c8f011458ef72fd29a3d49ed5ebfd91913617854	63487d53beeb05ae2679654f0428555adf39f05745dd8bd5694b2682 3700fc4b7df160c211fd172bde8975e9e8afb04dd10f9a1ada40c6ea0448baf4
+partner-shelley-genesis.json	initialFunds.00207e498c990230dd7db797eaa2de8b8c9fce9b522b5a0f7d658c2974d27cb9a1a408b81239b55ec03f6e004deffcc094e7252d5c45743784	500000000
+partner-shelley-genesis.json	initialFunds.005281ccb1fceb0a3b038602500080dd771cccd6800dc753c9786ff5d3f441c3ef7ef4a8ade039f4f4224b9ae494125bbcff284df64e8e73d8	500000000
+partner-shelley-genesis.json	initialFunds.008a75c2002312f380c7ceaf3b18d5ee5aa8a3d309ef40c80fca9006b2d9267776d1289412d8d3c09599393044730deba14feb31f52b0e6ef2	3480000000000
+partner-shelley-genesis.json	initialFunds.6029390bd65da533dc5d03f5e1bf6fd8114c41d3cefdab7aae10e4d9ef	29993040000000000
+partner-shelley-genesis.json	stake.d27cb9a1a408b81239b55ec03f6e004deffcc094e7252d5c45743784	3ae3d52682660d1eaffe35747911481ccc9bc7eb4ea7c5b97f22a503
+partner-shelley-genesis.json	stake.d9267776d1289412d8d3c09599393044730deba14feb31f52b0e6ef2	bcf4107cca955239a101ef4a99795bd49ba4fde68ff82c913f547a7a
+partner-shelley-genesis.json	stake.f441c3ef7ef4a8ade039f4f4224b9ae494125bbcff284df64e8e73d8	2d0de269b0996fdcd8f19f0b6d7d0bf14363984482f181a5a1ccd036
+partner-shelley-genesis.json	pools.2d0de269b0996fdcd8f19f0b6d7d0bf14363984482f181a5a1ccd036	2d0de269b0996fdcd8f19f0b6d7d0bf14363984482f181a5a1ccd036 72255c577e9fa3146e397ffeb45a187c48505a5f950216d7b1224d85dc4fbbac 0 0 0/1 0 key f0834f87e577f514cecdd41db9feabcc42671b4b15cd5a27924e571c Testnet [] -
+partner-shelley-genesis.json	pools.3ae3d52682660d1eaffe35747911481ccc9bc7eb4ea7c5b97f22a503	3ae3d52682660d1eaffe35747911481ccc9bc7eb4ea7c5b97f22a503 771d4c6125b9dabb6d9136f35b2e82f5404aa4d9a852bb9e5f4f0de8481e68c4 0 0 0/1 0 key 62513bb8ef979efcf5a4c9164ffd9b4355ad50584bc729bcbe09bdb0 Testnet [] -
+partner-shelley-genesis.json	pools.bcf4107cca955239a101ef4a99795bd49ba4fde68ff82c913f547a7a	bcf4107cca955239a101ef4a99795bd49ba4fde68ff82c913f547a7a 77a49752e0586e0837093601810436500a8fff4819aef1e973582197a070475b 0 0 0/1 0 key 65e49bf8ffe6111464a60f41b0df36d1861ed9666d17da360f38bf05 Testnet [] -
+preview-alonzo-genesis.json	lovelacePerUTxOWord	34482
+preview-alonzo-genesis.json	memPrice	577/10000
+preview-alonzo-genesis.json	stepPrice	721/10000000
+preview-alonzo-genesis.json	maxTxExUnits	10000000 10000000000
+preview-alonzo-genesis.json	maxBlockExUnits	50000000 40000000000
+preview-alonzo-genesis.json	maxValueSize	5000
+preview-alonzo-genesis.json	collateralPercentage	150
+preview-alonzo-genesis.json	maxCollateralInputs	3
+preview-alonzo-genesis.json	PlutusV1	197209 0 1 1 396231 621 0 1 150000 1000 0 1 150000 32 2477736 29175 4 29773 100 29773 100 29773 100 29773 100 29773 100 29773 100 100 100 29773 100 150000 32 150000 32 150000 32 150000 1000 0 1 150000 32 150000 1000 0 8 148000 425507 118 0 1 1 150000 1000 0 8 150000 112536 247 1 150000 10000 1 136542 1326 1 1000 150000 1000 1 150000 32 150000 32 150000 32 1 1 150000 1 150000 4 103599 248 1 103599 248 1 145276 1366 1 179690 497 1 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 148000 425507 118 0 1 1 61516 11218 0 1 150000 32 148000 425507 118 0 1 1 148000 425507 118 0 1 1 2477736 29175 4 0 82363 4 150000 5000 0 1 150000 32 197209 0 1 1 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 150000 32 3345831 1 1 06601f71edb60311905295422f8f78ad9c79cd641c51b9cc36e154e38a12d619
+preview-alonzo-genesis.json	PlutusV2	-
+preview-byron-genesis.json	avvmDistr	0 0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8
+preview-byron-genesis.json	nonAvvmBalances	8 c179bd50ad1594e47b3e53206322bce9634e90b520853ec7a2f5f722917273b4
+preview-byron-genesis.json	scriptVersion	0
+preview-byron-genesis.json	heavyDelThd	300000000000
+preview-byron-genesis.json	maxBlockSize	2000000
+preview-byron-genesis.json	maxHeaderSize	2000000
+preview-byron-genesis.json	maxProposalSize	700
+preview-byron-genesis.json	maxTxSize	4096
+preview-byron-genesis.json	mpcThd	20000000000000
+preview-byron-genesis.json	slotDuration	20000
+preview-byron-genesis.json	initThd	900000000000000
+preview-byron-genesis.json	minThd	600000000000000
+preview-byron-genesis.json	thdDecrement	50000000000000
+preview-byron-genesis.json	multiplier	43946000000
+preview-byron-genesis.json	summand	155381000000000
+preview-byron-genesis.json	unlockStakeEpoch	18446744073709551615
+preview-byron-genesis.json	updateImplicit	10000
+preview-byron-genesis.json	updateProposalThd	100000000000000
+preview-byron-genesis.json	updateVoteThd	1000000000000
+preview-byron-genesis.json	startTime	1666656000
+preview-byron-genesis.json	k	432
+preview-byron-genesis.json	protocolMagic	2
+preview-byron-genesis.json	vssMaxTTL	-
+preview-byron-genesis.json	vssMinTTL	-
+preview-byron-genesis.json	ftsSeed	-
+preview-byron-genesis.json	bootStakeholders.021e737009040bf7f1e7b1bcc148f29d748d4a6b561902c95e4a9f36	1
+preview-byron-genesis.json	bootStakeholders.0bc82ced9544980b9ffe7f64b1538bbda6804a5cc32c8035485e184b	1
+preview-byron-genesis.json	bootStakeholders.18ed9844deef98cf9ba8b39791dede0538d2d2fa79bf67ef37dcc826	1
+preview-byron-genesis.json	bootStakeholders.66cfa84ad0ee5ca8586244c8393007cf3d9622d77cfa03fd4f35065b	1
+preview-byron-genesis.json	bootStakeholders.76c4d6c68c0ef81ae364411a84e52ce66089ed006ca29adfc0227901	1
+preview-byron-genesis.json	bootStakeholders.8cc6b89fec65cc83d34b7bab2e6494db631d8476a86625767dd0c2a0	1
+preview-byron-genesis.json	bootStakeholders.e90060fdc085ac9f63cdb3b32ba1d84e0f7eb98561687b213b4c8770	1
+preview-byron-genesis.json	heavyDelegation.021e737009040bf7f1e7b1bcc148f29d748d4a6b561902c95e4a9f36	6hSFCotivD08t02n43RMiaF9LzwtYVrFMu/WX6ShfEsxfdXFL5Y6c+DwHSZOCywU0RJz5er2icIO03UytC9NTg== JEnSVQTPGriTx1+lAMkKhCNsMBDNPGw+NiEvNPh4ui6IdvxrO+WkQPTy5U865XB4VFvi/zb7d+H1bilnztQNBg== 558952d17442e8cc73f0c7dd606e329b38ed2ec0c1f83fe2567d28b21ef2223d2d23640cd0531f75832b50e519631c48643fcfaa7168851645dce07b90d87f0e
+preview-byron-genesis.json	heavyDelegation.0bc82ced9544980b9ffe7f64b1538bbda6804a5cc32c8035485e184b	MJ7IskKU8GKk0Eeg3zhfSOK1DDVXOMHD2V/zhEpODUtL9YB0Y7sXnbZfg3+Df05hskP5Jz+dZvdC6DH/dP9jmQ== hwO7NJL7LfAk5e/QG61FKcdORoK60tvprE3063Muh4EQKrWA6l7t23B2GziK8D0hRO0j5W1Gzpn8WW69XLIlKA== 2bccf50d0c3cbb03dd29cfba817e8ba615db3d7722b41b264ad08722e548cfe83d069b29d13e490823d7519ecdd9940ea49573f6027056c4bd58da1adf75020e
+preview-byron-genesis.json	heavyDelegation.18ed9844deef98cf9ba8b39791dede0538d2d2fa79bf67ef37dcc826	pXbW4Jak8maeuWiosvrurykKnqDSHswUjroonSDS3fTnWS+BKe+vjT4zZJNKhQ33KbagiHVJ5CJUNggfsCtG2g== rbJAZp3kWCUvp8dnLR6qsgpGU+qKAFow4NHYKWiKCkfm1qFCFONob50N1IbNWCGWAhg38ZPTvBazTasjsfj6yQ== 89e1638e31fd3d402cecb897ba773d8c2c11c2d3cff2462b266e21461539b1a4fe8fb528e159b9af473799b51e49aa5b5816a88f10c484aa7cef7ad12850830a
+preview-byron-genesis.json	heavyDelegation.66cfa84ad0ee5ca8586244c8393007cf3d9622d77cfa03fd4f35065b	/LGZjmmcAMRisP7Rf454GM2QUKgj2aAyqE+iQo2PIEhcistFOlT+idtbLTceZAnQcwwPJDtTcNi+EnPQyscZOg== rinFUiKKCPPFY0ULEKn1SPRgLVmOS3jdTXDtrxK6VI1I11G3uBS1Olxi0mQSN3kf+B3hm/xHkuUDVNaSXNiBeQ== 3e7f30bb68c5bc4d23c2a730ac154a188a1fd45aac3f438efd380303171443d2ca4f50e5a1ff66b40ae3da64697f2599956ae06c21b73fa828b8c0dc9fb27302
+preview-byron-genesis.json	heavyDelegation.76c4d6c68c0ef81ae364411a84e52ce66089ed006ca29adfc0227901	9EE85tTLdSSR4T1Xoy6n9wr6jlbavCdfp9oQKusskO3DSSyNqRYS7QzYQ96j/WnphUey63082YkKijMfF9A4eA== dvyHDkXg8LFtb0K6Sitl8OGSEZPvfCVQYLDR6Au6t6/ROvlerMKQ8uri4fG7hQQzbHKtdKWgv94t+zuFJTQ1fw== 5ec0ed46ae7e575bdb089f1bceca3b2689b13a7162fe08578fe60ba64607fffaa507412a97652c3c81cc0ef93ff404cf809a628ae19faba1a035fca0505c1d04
+preview-byron-genesis.json	heavyDelegation.8cc6b89fec65cc83d34b7bab2e6494db631d8476a86625767dd0c2a0	Hr5S5PAxf9HSB4FzmtZzaFcXrNrctrI5XUrDrnCkOUTX6rhbtOMkXU3sWVDOvU6LNSSr3/Ws2+iCYZIr7LmTWg== FaLH2b5H/XS31YRnm98N6fP4Etx6m+GbniVAXMwOp8KhYXPKBJBsX/EjIy3pSkvRBhGCjsycB0yrDxWMi5ZsIQ== 10f06304cceb42071605ebba67b308c7568e5e6fe0d773c58f7e8c13bc8d8a340f70a4fd5e1b4a1c1db1de5c7646802bbc929d6c82d7adb8a77cb6ad77eac50a
+preview-byron-genesis.json	heavyDelegation.e90060fdc085ac9f63cdb3b32ba1d84e0f7eb98561687b213b4c8770	B2R+VXzy3c8bxncdOpQ2Z/tblxRNQO8AXQ0OsJDQvZYnLeGQcLD78kyYLpi3nfuS4SfnLar23NV4yiEVwaw+Yw== nACHGIBacymrKwn07iW/a5ZKJCPZ2cKQqeXw3ivR7WOYVUuufWhZlCoUTZ7rtBqoDaexblUQwkC7hA7AmNA3FA== b5440daa05f7fae557df46e4f1b7c5802b86f465daad1137e315abf6e72f1c877207276abb8dcba86e18e42d39b34c2f0fa82ba2919944cdc8e2e5264baa450b
+preview-conway-genesis.json	pool.committeeNormal	0.51
+preview-conway-genesis.json	pool.committeeNoConfidence	0.51
+preview-conway-genesis.json	pool.hardForkInitiation	0.51
+preview-conway-genesis.json	pool.motionNoConfidence	0.51
+preview-conway-genesis.json	pool.ppSecurityGroup	0.51
+preview-conway-genesis.json	drep.motionNoConfidence	0.67
+preview-conway-genesis.json	drep.committeeNormal	0.67
+preview-conway-genesis.json	drep.committeeNoConfidence	0.6
+preview-conway-genesis.json	drep.updateToConstitution	0.75
+preview-conway-genesis.json	drep.hardForkInitiation	0.6
+preview-conway-genesis.json	drep.ppNetworkGroup	0.67
+preview-conway-genesis.json	drep.ppEconomicGroup	0.67
+preview-conway-genesis.json	drep.ppTechnicalGroup	0.67
+preview-conway-genesis.json	drep.ppGovGroup	0.75
+preview-conway-genesis.json	drep.treasuryWithdrawal	0.67
+preview-conway-genesis.json	committeeMinSize	0
+preview-conway-genesis.json	committeeMaxTermLength	365
+preview-conway-genesis.json	govActionLifetime	30
+preview-conway-genesis.json	govActionDeposit	100000000000
+preview-conway-genesis.json	dRepDeposit	500000000
+preview-conway-genesis.json	dRepActivity	20
+preview-conway-genesis.json	minFeeRefScriptCostPerByte	15
+preview-conway-genesis.json	plutusV3CostModel	100788 420 1 1 1000 173 0 1 1000 59957 4 1 11183 32 201305 8356 4 16000 100 16000 100 16000 100 16000 100 16000 100 16000 100 100 100 16000 100 94375 32 132994 32 61462 4 72010 178 0 1 22151 32 91189 769 4 2 85848 123203 7305 -900 1716 549 57 85848 0 1 1 1000 42921 4 2 24548 29498 38 1 898148 27279 1 51775 558 1 39184 1000 60594 1 141895 32 83150 32 15299 32 76049 1 13169 4 22100 10 28999 74 1 28999 74 1 43285 552 1 44749 541 1 33852 32 68246 32 72362 32 7243 32 7391 32 11546 32 85848 123203 7305 -900 1716 549 57 85848 0 1 90434 519 0 1 74433 32 85848 123203 7305 -900 1716 549 57 85848 0 1 1 85848 123203 7305 -900 1716 549 57 85848 0 1 955506 213312 0 2 270652 22588 4 1457325 64566 4 20467 1 4 0 141992 32 100788 420 1 1 81663 32 59498 32 20142 32 24588 32 20744 32 25933 32 24623 32 43053543 10 53384111 14333 10 43574283 26308 10 16000 100 16000 100 962335 18 2780678 6 442008 1 52538055 3756 18 267929 18 76433006 8868 18 52948122 18 1995836 36 3227919 12 901022 1 166917843 4307 36 284546 36 158221314 26549 36 74698472 36 333849714 1 254006273 72 2174038 72 2261318 64571 4 207616 8310 4 1293828 28716 63 0 1 1006041 43623 251 0 1
+preview-conway-genesis.json	anchor	ipfs://bafkreifnwj6zpu3ixa4siz2lndqybyc5wnnt3jkwyutci4e2tmbnj3xrdm ca41a91f399259bcefe57f9858e91f6d00e1a38d6d9c63d4052914ea7bd70cb2
+preview-conway-genesis.json	script	fa24fb305126805cf2164c161d852a0e7330cf988f1fe558cf7d4a64
+preview-conway-genesis.json	members.scriptHash-ff9babf23fef3f54ec29132c07a8e23807d7b395b143ecd8ff79f4c7	1000
+preview-conway-genesis.json	threshold	2/3
+preview-shelley-genesis.json	activeSlotsCoeff	0.05
+preview-shelley-genesis.json	epochLength	86400
+preview-shelley-genesis.json	maxLovelaceSupply	45000000000000000
+preview-shelley-genesis.json	networkId	Testnet
+preview-shelley-genesis.json	networkMagic	2
+preview-shelley-genesis.json	securityParam	432
+preview-shelley-genesis.json	slotLength	1
+preview-shelley-genesis.json	systemStart	2022-10-25T00:00:00Z
+preview-shelley-genesis.json	updateQuorum	5
+preview-shelley-genesis.json	maxKESEvolutions	62
+preview-shelley-genesis.json	slotsPerKESPeriod	129600
+preview-shelley-genesis.json	protocolVersion	6.0
+preview-shelley-genesis.json	maxTxSize	16384
+preview-shelley-genesis.json	maxBlockBodySize	65536
+preview-shelley-genesis.json	maxBlockHeaderSize	1100
+preview-shelley-genesis.json	keyDeposit	2000000
+preview-shelley-genesis.json	minUTxOValue	1000000
+preview-shelley-genesis.json	minFeeA	44
+preview-shelley-genesis.json	minFeeB	155381
+preview-shelley-genesis.json	poolDeposit	500000000
+preview-shelley-genesis.json	nOpt	150
+preview-shelley-genesis.json	minPoolCost	340000000
+preview-shelley-genesis.json	eMax	18
+preview-shelley-genesis.json	extraEntropy	neutral
+preview-shelley-genesis.json	decentralisationParam	1/1
+preview-shelley-genesis.json	rho	3/1000
+preview-shelley-genesis.json	tau	1/5
+preview-shelley-genesis.json	a0	3/10
+preview-shelley-genesis.json	genDelegs.12b0f443d02861948a0fce9541916b014e8402984c7b83ad70a834ce	7c54a168c731f2f44ced620f3cca7c2bd90731cab223d5167aa994e6 62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec
+preview-shelley-genesis.json	genDelegs.3df542796a64e399b60c74acfbdb5afa1e114532fa36b46d6368ef3a	c44bc2f3cc7e98c0f227aa399e4035c33c0d775a0985875fff488e20 4f9d334decadff6eba258b2df8ae1f02580a2628bce47ae7d957e1acd3f42a3c
+preview-shelley-genesis.json	genDelegs.93fd5083ff20e7ab5570948831730073143bea5a5d5539852ed45889	82a02922f10105566b70366b07c758c8134fa91b3d8ae697dfa5e8e0 8a57e94a9b4c65ec575f35d41edb1df399fa30fdf10775389f5d1ef670ca3f9f
+preview-shelley-genesis.json	genDelegs.a86cab3ea72eabb2e8aafbbf4abbd2ba5bdfd04eea26a39b126a78e4	10257f6d3bae913514bdc96c9170b3166bf6838cca95736b0e418426 1b54aad6b013145a0fc74bb5c2aa368ebaf3999e88637d78e09706d0cc29874a
+preview-shelley-genesis.json	genDelegs.b799804a28885bd49c0e1b99d8b3b26de0fac17a5cf651ecf0c872f0	ebe606e22d932d51be2c1ce87e7d7e4c9a7d1f7df4a5535c29e23d22 b3fc06a1f8ee69ff23185d9af453503be8b15b2652e1f9fb7c3ded6797a2d6f9
+preview-shelley-genesis.json	genDelegs.d125812d6ab973a2c152a0525b7fd32d36ff13555a427966a9cac9b1	e302198135fb5b00bfe0b9b5623426f7cf03179ab7ba75f945d5b79b b45ca2ed95f92248fa0322ce1fc9f815a5a5aa2f21f1adc2c42c4dccfc7ba631
+preview-shelley-genesis.json	genDelegs.ef27651990a26449a40767d5e06cdef1670a3f3ff4b951d385b51787	0e0b11e80d958732e587585d30978d683a061831d1b753878f549d05 b860ec844f6cd476c4fabb4aa1ca72d5c74d82f3835aed3c9515a35b6e048719
+preview-shelley-genesis.json	staking	-
