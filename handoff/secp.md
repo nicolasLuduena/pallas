@@ -10,9 +10,8 @@
   secp tests (all three went through `land.sh`).
 
 ## Ready to land
-- `b1e4020` feat(blood/wallet), plus the mutate.py commit and this handoff (which sits outside
-  `blood/`, so land.sh's "only blood/ may change" check will refuse it: land the two blood
-  commits without it, or drop the file first). The wallet run was killed at the land lock,
+- `b1e4020` feat(blood/wallet), plus the mutate.py commit and this handoff (outside `blood/`:
+  land.sh's "only blood/ may change" check refuses it, so land the blood commits without it). The wallet run was killed at the land lock,
   never at a test.
 
 ## Broken or half done
@@ -68,4 +67,4 @@ Nothing is broken. Not done, by design, with the reasons in `blood/pkg/wallet/PO
   equivalent in each README (no input short of a discrete log or a hash preimage), not proven.
 - Whether any protocol version changes these builtins: plutus-core uses `_semvar` for both, so
   no change was found; when the builtins are available is up to the Plutus machine.
-- Timing claims (constant-time word scan) were not measured.
+- Timing claims were not measured.
