@@ -2,13 +2,14 @@ namespace pallas.primitives.alonzo
 
 /// An amount of a native asset.
 pub trait Quantity {
-    fn is_zero(x: Self) -> bool;
+    /// Not `is_zero`: that name would make dot calls to `pallas.bls12_381`'s ambiguous.
+    fn quantity_is_zero(x: Self) -> bool;
 }
 
-impl Quantity for u64 { fn is_zero(x: Self) -> bool { x == 0 } }
-impl Quantity for i64 { fn is_zero(x: Self) -> bool { x == 0 } }
-impl Quantity for pallas.codec.PositiveCoin { fn is_zero(x: Self) -> bool { x.is_zero() } }
-impl Quantity for pallas.codec.NonZeroInt { fn is_zero(_x: Self) -> bool { false } }
+impl Quantity for u64 { fn quantity_is_zero(x: Self) -> bool { x == 0 } }
+impl Quantity for i64 { fn quantity_is_zero(x: Self) -> bool { x == 0 } }
+impl Quantity for pallas.codec.PositiveCoin { fn quantity_is_zero(x: Self) -> bool { x.is_zero() } }
+impl Quantity for pallas.codec.NonZeroInt { fn quantity_is_zero(_x: Self) -> bool { false } }
 
 /// `{* policy id => {* asset name => quantity}}`, as written: order, repeats, zeros and policies
 /// without assets are kept, and equality sees them. Rust's `Multiasset<A>` is a `BTreeMap`.
@@ -34,7 +35,7 @@ pub fn Multiasset.has_empty<A: Quantity>(x: Multiasset<A>) -> bool {
     for policy in x.policies.pairs() {
         if policy.1.is_empty() { return true }
         for asset in policy.1.pairs() {
-            if Quantity.is_zero(asset.1) { return true }
+            if Quantity.quantity_is_zero(asset.1) { return true }
         }
     }
     false
@@ -68,7 +69,7 @@ priv fn fits_compact_form<A: Quantity>(x: Multiasset<A>) -> bool {
         let assets = policies[i].1.pairs()
         let count: u64 = 0
         for j in last_of_each(assets) {
-            if !Quantity.is_zero(assets[j].1) { count += 1 }
+            if !Quantity.quantity_is_zero(assets[j].1) { count += 1 }
         }
         if count > 0 { size += 44 * count + 28 }
     }

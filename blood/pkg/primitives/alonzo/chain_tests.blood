@@ -1,0 +1,87 @@
+/// Transactions and blocks from mainnet, and the ledger's own golden ones, Shelley to Babbage.
+namespace pallas.primitives
+
+/// The lines of a vector file, split at spaces, without comments.
+priv fn data_rows(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows: Vec<Vec<str>> = []
+    for line in vector_lines(name)? {
+        if !line.starts_with("#") { rows.push(line.split(" ")) }
+    }
+    rows
+}
+
+/// What a transaction says about itself, whichever type read it: its id, and the auxiliary data hash
+/// it carries against the one it has.
+priv struct TxFacts {
+    id: pallas.crypto.Hash32
+    declared: Option<pallas.crypto.Hash32>
+    actual: Option<pallas.crypto.Hash32>
+}
+
+/// Checks that `input` round-trips.
+priv fn tx_facts(era: str, input: [u8]) -> TxFacts fails { pallas.codec.Error } {
+    if era == "babbage" {
+        let tx: pallas.primitives.babbage.Tx = pallas.codec.decode_full(input)?
+        assert pallas.codec.to_vec(tx) == input
+        return TxFacts {
+            id: pallas.crypto.Hasher256.hash(tx.transaction_body.raw_cbor())
+            declared: tx.transaction_body.inner.auxiliary_data_hash
+            actual: match tx.auxiliary_data { .Some(x) => .Some(pallas.crypto.Hasher256.hash(x.raw_cbor())), .None => .None }
+        }
+    }
+    let tx: pallas.primitives.alonzo.Tx = pallas.codec.decode_full(input)?
+    assert pallas.codec.to_vec(tx) == input
+    TxFacts {
+        id: pallas.crypto.Hasher256.hash(tx.transaction_body.raw_cbor())
+        declared: tx.transaction_body.inner.auxiliary_data_hash
+        actual: match tx.auxiliary_data { .Some(x) => .Some(pallas.crypto.Hasher256.hash(x.raw_cbor())), .None => .None }
+    }
+}
+
+test "mainnet transactions round-trip and match their ids and auxiliary data" {
+    provide { std.sys.Host } {
+        let rows = data_rows("mainnet_txs.txt")?
+        assert rows.len() == 1131
+        for row in rows {
+            let facts = tx_facts(row[0], from_hex(row[4]))?
+            assert facts.id.to_hex() == row[3]
+            assert facts.actual == facts.declared
+        }
+    }
+}
+
+test "mainnet blocks with parameter updates round-trip and match their own hashes" {
+    provide { std.sys.Host } {
+        let rows = data_rows("mainnet_updates.txt")?
+        assert rows.len() == 6
+        for row in rows {
+            let input = from_hex(row[2])
+            // Mary, two of Alonzo, three of Babbage.
+            let header = if input[1] == 6 {
+                check_babbage_block(input)?
+                pallas.codec.decode<(u16, pallas.primitives.babbage.Block)>(input)?.1.header.to_cbor()
+            } else {
+                check_alonzo_block(input[1].to_u16(), input)?
+                pallas.codec.decode<(u16, pallas.primitives.alonzo.Block)>(input)?.1.header.to_cbor()
+            }
+            assert pallas.crypto.Hasher256.hash(header).to_hex() == row[1]
+        }
+    }
+}
+
+test "the ledger's golden transactions and blocks round-trip" {
+    provide { std.sys.Host } {
+        let rows = data_rows("ledger_txs.txt")?
+        assert rows.len() == 67
+        for row in rows {
+            let input = from_hex(row[2])
+            if row[1].starts_with("block") {
+                let block: pallas.primitives.alonzo.Block = pallas.codec.decode_full(input)?
+                assert pallas.codec.to_vec(block) == input
+                assert block.body_hash() == block.header.inner.header_body.block_body_hash
+            } else {
+                let _ = tx_facts(row[0], input)?
+            }
+        }
+    }
+}
