@@ -48,4 +48,5 @@ cargo run --bin oracle-addresses -- 1 1 ../../pkg/addresses/vectors
 cargo run --bin chain -- ../../../test_data ../../pkg/addresses/vectors/chain.tsv
 ```
 
-The first two arguments are a scale and a seed: raise them for a longer run.
+`mainnet_extra_bytes_tx.txt` was fetched from mainnet; the test checks its transaction id.
+The first two arguments of the first command are a scale and a seed: raise them for a longer run.

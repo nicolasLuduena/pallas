@@ -101,9 +101,6 @@ it. It says nothing about private networks.
   (Pallas #178). All three numbers are 2^64 - 1 in their low 64 bits, and they end with the address.
 - Source: ledger `Address.hs:795-808`, `:893-902`, `Credential.hs:262-279`, e9a8eab79.
 - Port: `read_legacy_pointer_part`, `normalize_pointer`, `pointer_may_overflow`.
-- From Conway a part may still start with zero groups (`80 05` for 5), up to 5, 3 and 3 bytes in all:
-  the range check looks only at a part that uses its last byte. Source: `Address.hs:849-890`.
-  `Pointer::parse_strict` in Pallas refuses these; no ledger version does.
 - Pallas: **wrong**. `varuint::read` returns `u64::MAX` as soon as the value passes 64 bits, in the
   middle of the number, and reads the next part from there. Its comment says the node does this; the
   node does not. Dolos needs a hard-coded pointer because of it (section 9).
@@ -128,13 +125,6 @@ it. It says nothing about private networks.
   keys are kept as unparsed bytes and allowed below 128 bytes in all. The CDDL lacks the last case
   (Pallas #69, `byron7.block`). Shelley to Conway limit the attributes of a Byron address in an output
   to 64 bytes. Mainnet addresses carry no magic.
-- The whole address is checked when it is read, in every era: the CRC, tag 24, nothing left over,
-  attribute keys in increasing order, address type 0 or 2, and shortest forms for both known
-  attribute values and the type. Other headers may be longer than needed, and the bytes are kept.
-  Source: byron `Common/CBOR.hs:120-140`, `Common/AddrAttributes.hs:127-143`,
-  `Common/AddrSpendingData.hs:108-113`; `Decoding/Decoder.hs:731-751`. Port: `pkg/addresses`.
-- Pallas: `ByronAddress::from_bytes` checks none of this, not even the tag, and `decode` fails on any
-  key but 0, 1 and 2.
 - Source: ledger byron `Common/AddrAttributes.hs`, `UTxO/Validation.hs:247-296`.
 - Status: confirmed.
 

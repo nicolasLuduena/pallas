@@ -38,3 +38,40 @@ test "addresses in real blocks decode at their version" {
         assert rows == 1157 && pointers == 1
     }
 }
+
+test "a mainnet output of the Mary era has 21 bytes after its address" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("pkg/addresses/vectors/mainnet_extra_bytes_tx.txt")?.lines()
+        let tx = std.enc.hex_decode_vec(lines[5]["cbor: ".len()..])?
+        // The body is the first item of the transaction, and its hash is the transaction id.
+        let d = pallas.codec.Decoder.new(tx)?
+        assert d.array(tx)? == .Some(3)
+        let from = d.at()
+        d.skip(tx)?
+        let body = tx.view_of()[from..d.at()]
+        assert pallas.crypto.Hasher256.hash(body).to_hex() == lines[4]["tx: ".len()..]
+        let raw = first_output_address(body)?
+        assert raw.len() == 78
+        let mary = Address.from_output(raw, pallas.quirks.decoder_version(.Mary))?
+        assert mary.raw == raw
+        assert mary.address.to_vec() == std.slice.to_vec(raw.view_of()[0..57])
+        assert mary.address == Address.from_bytes(raw)?
+        let babbage = try Address.from_output(raw, pallas.quirks.decoder_version(.Babbage))
+        assert babbage.err() == .Some(.TrailingBytes(21))
+    }
+}
+
+/// The address bytes of the first output of a transaction body.
+priv fn first_output_address(body: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let d = pallas.codec.Decoder.new(body)?
+    let .Some(fields) = d.map(body)? else { fail d.error("indefinite body") }
+    for _ in 0..fields {
+        if d.u64(body)? == 1 {
+            let _ = d.array(body)?
+            let _ = d.array(body)?
+            return d.bytes(body)?
+        }
+        d.skip(body)?
+    }
+    fail d.error("no outputs")
+}

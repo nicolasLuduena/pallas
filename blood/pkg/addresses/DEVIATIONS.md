@@ -15,7 +15,7 @@ row where Pallas and the ledger part; the differential tests fail on any other d
 | `pointer-range` | Slot, transaction and certificate are 64-bit. Reading stops at the byte where an integer passes 64 bits, answers the largest 64-bit value, and starts the next integer in the middle of this one | Before version 9 the whole integer is read, its low 64 bits kept (893-900), and the pointer becomes `0, 0, 0` when the parts pass 32, 16 and 16 bits (`mkPtrNormalized`, `Credential.hs` 279). From version 9 it is refused (849-890) | The same as the ledger. `Pointer` has the ledger's widths |
 | `pointer-overflow` | For the reason above, accepts a pointer whose last integer is missing | Refused, not enough bytes | Refused |
 | `trailing` (accounts) | Bytes after a stake address are ignored | Refused at every version (970) | `TrailingBytes` |
-| - | One lenient rule for bytes after a payment address | Refused from version 7 (466-500, 690) | `Address.from_bytes` stays lenient; `Address.from_output` takes the version |
+| - | One lenient rule for bytes after a payment address | Refused from version 7 (466-500, 690) | `Address.from_bytes` stays lenient; `Address.from_output` takes the decoder version |
 
 `Pointer.parse_strict` keeps Pallas's meaning, shortest encodings only. That is stricter than any
 ledger version: version 9 still takes zero padding up to 5, 3 and 3 bytes. Test: "version 9 accepts
@@ -52,6 +52,28 @@ header, where Pallas holds the inner CBOR of both. `AddrAttrs.new` sorts by key 
 
 Like Pallas, `from_bech32` does not compare the prefix with the header. CIP-19's own examples pair
 `addr` and `stake` with testnet enterprise addresses.
+
+## Historical behaviour
+
+The gates are in `pallas.quirks`: `address_may_have_trailing_bytes` and `pointer_may_overflow`
+(`HISTORY.md` H-10, H-11). Both change at an era boundary, because blocks are decoded with the first
+version of their era (H-02). What else we found:
+
+- **Extra bytes are on mainnet.** Transaction `369826b2...2871c`, slot 39249764 (Mary), pays an
+  address followed by 21 bytes. The bytes come from the chain and match the transaction id. It is the
+  address of the Rust test `test_minted_extra_bytes_base_address`. Test: "a mainnet output of the Mary
+  era has 21 bytes after its address".
+- **An overflowing pointer** is in `alonzo27.block` (testnet, Alonzo). Test: "addresses in real blocks
+  decode at their version".
+- **Conway still accepts padded pointers.** A part may start with zero groups (`80 05` for 5) within 5,
+  3 and 3 bytes: the range check looks only at a part that uses its last byte (`Address.hs` 849-890).
+- **Byron addresses never had a lenient rule** in this source: Byron and every later era decode them
+  with `byronProtVer`. The checks are listed above. Other headers may be longer than needed, so the
+  original bytes matter.
+- **Stake addresses** have one rule for every version (`Address.hs` 955-971).
+
+A node that syncs from genesis today uses these decoders, so no address on the public chains is
+refused by the rule of its era. We have only checked the 1,157 distinct addresses in `test_data`.
 
 ## Kept from Pallas
 
