@@ -49,17 +49,18 @@ impl pallas.codec.Cbor for EraTxId {
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 2)?
-        let era = d.u16(data)?
-        if era > 0 { return EraTxId { era, id: pallas.network.wire.bytes(mut d, data)? } }
+        let era = pallas.network.wire.era(mut d, data)?
+        if era > 0 { return EraTxId { era, id: pallas.network.wire.hash32(mut d, data)? } }
         pallas.network.wire.array_of(mut d, data, 2)?
         let at = d
         let byron_kind = d.u8(data)?
         if byron_kind > 3 { fail at.error("unknown kind of Byron id") }
-        EraTxId { era, byron_kind, id: pallas.network.wire.bytes(mut d, data)? }
+        EraTxId { era, byron_kind, id: pallas.network.wire.hash32(mut d, data)? }
     }
 }
 
-/// A transaction's CBOR and the index of its era.
+/// A transaction's CBOR and the index of its era. In Byron (era 0) the CBOR is what the node calls a
+/// mempool payload: `[0, transaction]`, or 1, 2 or 3 and a certificate, an update proposal or a vote.
 @derive(Eq, Show)
 pub struct EraTxBody {
     pub era: u16
@@ -72,7 +73,7 @@ impl pallas.codec.Cbor for EraTxBody {
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 2)?
-        let era = d.u16(data)?
+        let era = pallas.network.wire.era(mut d, data)?
         EraTxBody { era, cbor: pallas.network.wire.era_tx(mut d, data, era.to_u64())? }
     }
 }

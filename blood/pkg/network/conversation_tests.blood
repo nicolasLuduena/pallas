@@ -208,7 +208,7 @@ test "txsubmission server and client happy path n2n" {
         defer sp.close()
         let c: pallas.network.txsubmission.Client<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody> = pallas.network.txsubmission.Client.new(mut cp)
         let s: pallas.network.txsubmission.Server<pallas.network.txsubmission.EraTxId, pallas.network.txsubmission.EraTxBody> = pallas.network.txsubmission.Server.new(mut sp)
-        let ids: Vec<pallas.network.txsubmission.EraTxId> = [pallas.network.txsubmission.EraTxId { era: 6, id: [0] }, pallas.network.txsubmission.EraTxId { era: 6, id: [1] }]
+        let ids: Vec<pallas.network.txsubmission.EraTxId> = [pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 0u8) }, pallas.network.txsubmission.EraTxId { era: 6, id: Vec.filled(32, 1u8) }]
         let txs: Vec<pallas.network.txsubmission.EraTxBody> = [pallas.network.txsubmission.EraTxBody { era: 6, cbor: [0, 0, 0] }, pallas.network.txsubmission.EraTxBody { era: 6, cbor: [1, 1, 1] }]
 
         c.send_init(mut cp)?

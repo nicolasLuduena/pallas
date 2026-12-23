@@ -1,5 +1,5 @@
 /// Every message against Rust Pallas and against `oracle/network/model.py`, a separate reading of
-/// the reference codecs: 37,000 mutations of what Rust encodes and of the messages it lacks, among
+/// the reference codecs: 41,000 mutations of what Rust encodes and of the messages it lacks, among
 /// them every truncation, heads that claim 2^64-1 items or bytes, and 200 levels of nesting anywhere.
 namespace pallas.network
 
@@ -109,7 +109,7 @@ test "messages are read and written as the reference and Rust Pallas do" {
                 }
             }
         }
-        assert cases > 37_000
+        assert cases > 41_000
         assert accepted > 1_000
         for b in bad { std.sys.Stdio.eprintln(b) }
         assert bad.is_empty()

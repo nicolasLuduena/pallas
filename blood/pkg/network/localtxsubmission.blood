@@ -15,7 +15,8 @@ pub enum State {
     Done
 }
 
-/// A transaction's CBOR and the index of its era.
+/// A transaction's CBOR and the index of its era. In Byron (era 0) the CBOR is what the node calls a
+/// mempool payload: `[0, transaction]`, or 1, 2 or 3 and a certificate, an update proposal or a vote.
 @derive(Eq, Show)
 pub struct EraTx {
     pub era: u16
@@ -28,7 +29,7 @@ impl pallas.codec.Cbor for EraTx {
     }
     fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
         pallas.network.wire.array_of(mut d, data, 2)?
-        let era = d.u16(data)?
+        let era = pallas.network.wire.era(mut d, data)?
         EraTx { era, cbor: pallas.network.wire.era_tx(mut d, data, era.to_u64())? }
     }
 }

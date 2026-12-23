@@ -53,6 +53,17 @@ pub fn bytes(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.
     std.slice.to_vec(d.definite_bytes(data)?)
 }
 
+/// A block or transaction hash. The reference node refuses any other size.
+pub fn hash32(mut d: pallas.codec.Decoder, data: [u8]) -> Vec<u8> fails { pallas.codec.Error } {
+    let at = d
+    let b = bytes(mut d, data)?
+    if b.len() != 32 { fail at.error("a hash must have 32 bytes") }
+    b
+}
+
+/// The index of an era, which the reference node reads as one byte.
+pub fn era(mut d: pallas.codec.Decoder, data: [u8]) -> u16 fails { pallas.codec.Error } { d.u8(data)?.to_u16() }
+
 /// A text string of definite length, the only form the reference codecs read.
 pub fn text(mut d: pallas.codec.Decoder, data: [u8]) -> str fails { pallas.codec.Error } {
     if d.at() < data.len() && data[d.at()] == 0x7f { fail d.error("expected a definite-length text string") }

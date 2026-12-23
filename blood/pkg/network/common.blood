@@ -80,7 +80,7 @@ impl pallas.codec.Cbor for Point {
             .Some(0) => .Origin
             .Some(2) => {
                 let slot = d.u64(data)?
-                .Specific { slot, hash: pallas.network.wire.bytes(mut d, data)? }
+                .Specific { slot, hash: pallas.network.wire.hash32(mut d, data)? }
             }
             _ => fail d.error("can't decode Point from array of size")
         }

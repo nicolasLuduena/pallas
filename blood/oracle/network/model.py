@@ -1,9 +1,9 @@
 """A second, independent reading of the reference codecs, to judge the oracle's mutations by.
 
-Follows the Codec.hs modules of ouroboros-network (9ab0317), the CDDL of cardano-blueprint (0460c5a)
-for headers, points, transactions and ids, and the CDDL of CIP-137, on the primitives of the cborg library: `decodeListLen`, `decodeBytes` and
-`decodeString` take definite lengths only, integers may be of any width, and a message must end where
-its array ends.
+Follows the Codec.hs modules of ouroboros-network (9ab0317), the serialisation modules of
+ouroboros-consensus (d4cf4c9) for headers, points, transactions and ids, and the CDDL of CIP-137, on
+the primitives of the cborg library: `decodeListLen`, `decodeBytes` and `decodeString` take definite
+lengths only, integers may be of any width, and a message must end where its array ends.
 
 Reads the oracle's output and appends a column: `ok`, or why the reference refuses the bytes.
 """
@@ -189,7 +189,7 @@ def point(d):
     n = d.array()
     if n == 2:
         d.uint()
-        d.bytes()
+        d.bytes(32)
     elif n:
         raise No("array-length")
 
@@ -237,23 +237,21 @@ def peersharing(d):
     pick(d, {(2, 0): [lambda: d.uint(8)], (2, 1): [lambda: d.items(address)], (1, 2): []})
 
 
-def era_tx(bits):
-    def run(d):
-        d.array(2)
-        if d.uint(bits):
-            d.wrapped()
-        else:
-            d.any()
-    return run
+def era_tx(d):
+    d.array(2)
+    if d.uint(8):
+        d.wrapped()
+    else:
+        d.any()
 
 
 def tx_id(d):
     d.array(2)
-    if d.uint(16) == 0:
+    if d.uint(8) == 0:
         d.array(2)
         if d.uint() > 3:
             raise No("range")
-    d.bytes()
+    d.bytes(32)
 
 
 def txsubmission(d):
@@ -265,7 +263,7 @@ def txsubmission(d):
     pick(d, {
         (4, 0): [d.bool, lambda: d.uint(16), lambda: d.uint(16)],
         (2, 1): [lambda: d.items(sized, True)], (2, 2): [lambda: d.items(lambda: tx_id(d), True)],
-        (2, 3): [lambda: d.items(lambda: era_tx(16)(d), True)], (1, 4): [], (1, 6): [],
+        (2, 3): [lambda: d.items(lambda: era_tx(d), True)], (1, 4): [], (1, 6): [],
     })
 
 
@@ -290,7 +288,7 @@ def txmonitor(d):
 
     pick(d, {
         (1, 0): [], (1, 1): [], (2, 2): [d.uint], (1, 3): [], (1, 5): [], (1, 6): [],
-        (2, 6): [lambda: era_tx(8)(d)], (2, 7): [lambda: tx_id(d)], (2, 8): [d.bool], (1, 9): [],
+        (2, 6): [lambda: era_tx(d)], (2, 7): [lambda: tx_id(d)], (2, 8): [d.bool], (1, 9): [],
         (2, 10): [sizes], (1, 11): [], (3, 12): [lambda: d.uint(32), measures],
     })
 
@@ -377,7 +375,7 @@ MODELS = {
     "txsubmission": txsubmission,
     "txmonitor": txmonitor,
     "localstate": localstate,
-    "localtxsubmission": submission(era_tx(16), lambda d: d.any()),
+    "localtxsubmission": submission(era_tx, lambda d: d.any()),
     "localmsgsubmission": submission(dmq_msg, dmq_reason),
     "localmsgnotification": notification,
 }

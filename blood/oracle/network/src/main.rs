@@ -356,7 +356,11 @@ fn raw_samples() -> Vec<(&'static str, Vec<Vec<u8>>)> {
             "810b",
             "830c03a26b7472616e73616374696f6e82031864636f7468822001",
         ])),
-        ("localstate", raw(&["810a", "810b"])),
+        ("localstate", raw(&["810a", "810b", &format!("82008201581f{}", "aa".repeat(31))])),
+        // Hashes one byte short and one long.
+        ("blockfetch", raw(&[&format!("8300800582015821{id}aa").replace("8005", "80")])),
+        ("chainsync-n2n", raw(&[&format!("820481{}581f{}", "8201", "aa".repeat(31))])),
+        ("txsubmission", raw(&[&format!("82029f82065821{id}aaff"), &format!("82029f8200820058 1f{}ff", "aa".repeat(31)).replace(' ', "")])),
         ("localtxsubmission", raw(&["820082008200a0"])),
     ]
 }
