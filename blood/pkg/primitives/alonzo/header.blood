@@ -1,0 +1,126 @@
+namespace pallas.primitives.alonzo
+
+/// What a block issuer signs under TPraos, Shelley to Alonzo: two VRF results, and the fields of the
+/// operational certificate and of the protocol version in line.
+///
+/// `protocol_major` is what the issuer's node supports, not the version in force.
+@derive(Eq, Show)
+pub struct HeaderBody {
+    pub block_number: u64
+    pub slot: u64
+    /// `.None` in the first block of a network that did not start in Byron.
+    pub prev_hash: Option<pallas.crypto.Hash32>
+    pub issuer_vkey: pallas.codec.Bytes
+    pub vrf_vkey: pallas.codec.Bytes
+    pub nonce_vrf: pallas.primitives.VrfCert
+    pub leader_vrf: pallas.primitives.VrfCert
+    pub block_body_size: u64
+    pub block_body_hash: pallas.crypto.Hash32
+    pub operational_cert_hot_vkey: pallas.codec.Bytes
+    pub operational_cert_sequence_number: u64
+    pub operational_cert_kes_period: u64
+    pub operational_cert_sigma: pallas.codec.Bytes
+    pub protocol_major: u64
+    pub protocol_minor: u64
+}
+
+impl pallas.codec.Cbor for HeaderBody {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(15)
+        e.u64(x.block_number)
+        e.u64(x.slot)
+        put(mut e, x.prev_hash)
+        put(mut e, x.issuer_vkey)
+        put(mut e, x.vrf_vkey)
+        put(mut e, x.nonce_vrf)
+        put(mut e, x.leader_vrf)
+        e.u64(x.block_body_size)
+        put(mut e, x.block_body_hash)
+        put(mut e, x.operational_cert_hot_vkey)
+        e.u64(x.operational_cert_sequence_number)
+        e.u64(x.operational_cert_kes_period)
+        put(mut e, x.operational_cert_sigma)
+        e.u64(x.protocol_major)
+        e.u64(x.protocol_minor)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let block_number: u64 = a.next(mut d, data)?
+        let slot: u64 = a.next(mut d, data)?
+        let prev_hash: Option<pallas.crypto.Hash32> = a.next(mut d, data)?
+        let issuer_vkey = next_sized(mut a, mut d, data, 32)?
+        let vrf_vkey = next_sized(mut a, mut d, data, 32)?
+        let nonce_vrf = next_vrf(mut a, mut d, data)?
+        let leader_vrf = next_vrf(mut a, mut d, data)?
+        let block_body_size: u64 = a.next(mut d, data)?
+        let block_body_hash: pallas.crypto.Hash32 = a.next(mut d, data)?
+        let hot_vkey = next_sized(mut a, mut d, data, 32)?
+        let sequence_number: u64 = a.next(mut d, data)?
+        let kes_period: u64 = a.next(mut d, data)?
+        let sigma = next_sized(mut a, mut d, data, 64)?
+        let protocol_major: u64 = a.next(mut d, data)?
+        let protocol_minor: u64 = a.next(mut d, data)?
+        a.close(mut d, data)?
+        HeaderBody {
+            block_number
+            slot
+            prev_hash
+            issuer_vkey: move issuer_vkey
+            vrf_vkey: move vrf_vkey
+            nonce_vrf: move nonce_vrf
+            leader_vrf: move leader_vrf
+            block_body_size
+            block_body_hash
+            operational_cert_hot_vkey: move hot_vkey
+            operational_cert_sequence_number: sequence_number
+            operational_cert_kes_period: kes_period
+            operational_cert_sigma: move sigma
+            protocol_major
+            protocol_minor
+        }
+    }
+}
+
+priv fn next_vrf(
+    mut a: pallas.codec.ArrayFields,
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) -> pallas.primitives.VrfCert fails { pallas.codec.Error } {
+    a.step(d, data)?
+    vrf_cert(mut d, data)?
+}
+
+/// A VRF result with a proof of 80 bytes, the size of every proof on a public network. The ledger
+/// does not check the size of the output here; verifying the proof does.
+pub fn vrf_cert(mut d: pallas.codec.Decoder, data: [u8]) -> pallas.primitives.VrfCert fails { pallas.codec.Error } {
+    let start = d
+    let cert = pallas.primitives.VrfCert.decode(mut d, data)?
+    if cert.proof.len() != 80 { fail start.error("expected a VRF proof of 80 bytes, found ${cert.proof.len()}") }
+    cert
+}
+
+/// A signed header, `[header body, KES signature]`. Its hash, the block's id, is over its original
+/// bytes: keep it in a `KeepRaw`.
+@derive(Eq, Show)
+pub struct Header {
+    pub header_body: HeaderBody
+    pub body_signature: pallas.codec.Bytes
+}
+
+/// The size of a KES signature: sum composition of depth 6 over Ed25519.
+pub const KES_SIGNATURE_SIZE: u64 = 448
+
+impl pallas.codec.Cbor for Header {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2)
+        put(mut e, x.header_body)
+        put(mut e, x.body_signature)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let header_body: HeaderBody = a.next(mut d, data)?
+        let body_signature = next_sized(mut a, mut d, data, KES_SIGNATURE_SIZE)?
+        a.close(mut d, data)?
+        Header { header_body: move header_body, body_signature: move body_signature }
+    }
+}

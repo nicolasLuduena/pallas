@@ -1,0 +1,68 @@
+namespace pallas.primitives.alonzo
+
+/// The pot a MIR certificate takes from.
+@derive(Copy, Eq, Ord, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum InstantaneousRewardSource {
+    @pallas.codec.Cbor(tag: 0) Reserves
+    @pallas.codec.Cbor(tag: 1) Treasury
+}
+
+/// Where the funds of a MIR certificate go.
+@derive(Eq, Show)
+pub enum InstantaneousRewardTarget {
+    /// To accounts. A negative amount takes back from an earlier certificate of the same epoch: only
+    /// from protocol version 5 on, and the last of repeated credentials counts (H-41).
+    ///
+    /// The ledger reads integers of any size here. No pot covers one beyond an `i64`, so no block
+    /// holds one, and this refuses it.
+    StakeCredentials(pallas.codec.KeyValuePairs<pallas.primitives.StakeCredential, i64>)
+    /// To the other pot: protocol version 5 on (H-41).
+    OtherAccountingPot(u64)
+}
+
+impl pallas.codec.Cbor for InstantaneousRewardTarget {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .StakeCredentials(amounts) => put(mut e, amounts)
+            .OtherAccountingPot(coin) => e.u64(coin)
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if d.peek(data)? is cbor.Kind.Map { return .StakeCredentials(pallas.codec.Cbor.decode(mut d, data)?) }
+        .OtherAccountingPot(d.u64(data)?)
+    }
+}
+
+/// `[source, target]`: moves instantaneous rewards (MIR).
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct MoveInstantaneousReward {
+    pub source: InstantaneousRewardSource
+    pub target: InstantaneousRewardTarget
+}
+
+/// A certificate, Shelley to Babbage. A body lists them in order and may repeat one.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub enum Certificate {
+    @pallas.codec.Cbor(tag: 0) StakeRegistration(pallas.primitives.StakeCredential)
+    @pallas.codec.Cbor(tag: 1) StakeDeregistration(pallas.primitives.StakeCredential)
+    /// The credential, and the pool it delegates to.
+    @pallas.codec.Cbor(tag: 2) StakeDelegation(pallas.primitives.StakeCredential, pallas.crypto.Hash28)
+    @pallas.codec.Cbor(tag: 3) PoolRegistration {
+        operator: pallas.crypto.Hash28
+        vrf_keyhash: pallas.crypto.Hash32
+        pledge: u64
+        cost: u64
+        margin: pallas.primitives.RationalNumber
+        reward_account: pallas.codec.Bytes
+        /// A set: repeats count once.
+        pool_owners: Vec<pallas.crypto.Hash28>
+        relays: Vec<pallas.primitives.Relay>
+        pool_metadata: Option<pallas.primitives.PoolMetadata>
+    }
+    /// The pool, and the epoch it retires at.
+    @pallas.codec.Cbor(tag: 4) PoolRetirement(pallas.crypto.Hash28, u64)
+    /// The genesis key, its delegate and the delegate's VRF key, all hashed.
+    @pallas.codec.Cbor(tag: 5) GenesisKeyDelegation(pallas.crypto.Hash28, pallas.crypto.Hash28, pallas.crypto.Hash32)
+    @pallas.codec.Cbor(tag: 6) MoveInstantaneousRewardsCert(MoveInstantaneousReward)
+}

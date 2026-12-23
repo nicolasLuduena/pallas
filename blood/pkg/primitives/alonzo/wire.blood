@@ -1,0 +1,28 @@
+/// Ledger types of the Shelley, Allegra, Mary and Alonzo eras.
+///
+/// One set of types reads all four, as in Pallas: each era only added fields. Decoders here take
+/// what the decoder of any of the four takes. `PORTING-alonzo-babbage.md` lists, for each era, the
+/// fields its own decoder refuses.
+namespace pallas.primitives.alonzo
+
+/// A byte string of exactly `size` bytes: keys, signatures and proofs, whose length the ledger
+/// checks while decoding (`decodeFixedSized`).
+pub fn sized_bytes(mut d: pallas.codec.Decoder, data: [u8], size: u64) -> pallas.codec.Bytes fails { pallas.codec.Error } {
+    let start = d
+    let bytes = pallas.codec.Bytes.decode(mut d, data)?
+    if bytes.len() != size { fail start.error("expected $size bytes, found ${bytes.len()}") }
+    bytes
+}
+
+/// The next element of an array, a byte string of exactly `size` bytes.
+priv fn next_sized(
+    mut a: pallas.codec.ArrayFields,
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+    size: u64,
+) -> pallas.codec.Bytes fails { pallas.codec.Error } {
+    a.step(d, data)?
+    sized_bytes(mut d, data, size)?
+}
+
+priv fn put<T: pallas.codec.Cbor>(mut e: cbor.Encoder, x: T) { T.encode(x, mut e) }

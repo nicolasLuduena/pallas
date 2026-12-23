@@ -1,0 +1,152 @@
+namespace pallas.primitives.alonzo
+
+/// An amount of a native asset.
+pub trait Quantity {
+    fn is_zero(x: Self) -> bool;
+}
+
+impl Quantity for u64 { fn is_zero(x: Self) -> bool { x == 0 } }
+impl Quantity for i64 { fn is_zero(x: Self) -> bool { x == 0 } }
+impl Quantity for pallas.codec.PositiveCoin { fn is_zero(x: Self) -> bool { x.is_zero() } }
+impl Quantity for pallas.codec.NonZeroInt { fn is_zero(_x: Self) -> bool { false } }
+
+/// `{* policy id => {* asset name => quantity}}`, as written: order, repeats, zeros and policies
+/// without assets are kept, and equality sees them. Rust's `Multiasset<A>` is a `BTreeMap`.
+///
+/// Before Conway the ledger keeps the last of repeated keys, then drops zeros and empty policies;
+/// from Conway it refuses all three (H-21, H-25). A validator asks `has_duplicates` and `has_empty`.
+@derive(Eq, Show)
+pub struct Multiasset<A> {
+    pub policies: pallas.codec.KeyValuePairs<pallas.crypto.Hash28, pallas.codec.KeyValuePairs<pallas.codec.Bytes, A>>
+}
+
+/// Whether a policy, or an asset name under one policy, is written twice.
+pub fn Multiasset.has_duplicates<A>(x: Multiasset<A>) -> bool {
+    if x.policies.has_duplicates() { return true }
+    for policy in x.policies.pairs() {
+        if policy.1.has_duplicates() { return true }
+    }
+    false
+}
+
+/// Whether a quantity is zero or a policy has no assets.
+pub fn Multiasset.has_empty<A: Quantity>(x: Multiasset<A>) -> bool {
+    for policy in x.policies.pairs() {
+        if policy.1.is_empty() { return true }
+        for asset in policy.1.pairs() {
+            if Quantity.is_zero(asset.1) { return true }
+        }
+    }
+    false
+}
+
+/// The positions the ledger keeps: the last of each key, in key order.
+priv fn last_of_each<K: Ord, V>(xs: [(K, V)]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..xs.len()]
+    order.sort_by { a, b =>
+        let by_key = xs[a].0.cmp(xs[b].0)
+        if by_key is .Equal { a.cmp(b) } else { by_key }
+    }
+    let kept: Vec<u64> = []
+    for i in 0..order.len() {
+        let repeated = i + 1 < order.len() && xs[order[i]].0.cmp(xs[order[i + 1]].0) is .Equal
+        if !repeated { kept.push(order[i]) }
+    }
+    kept
+}
+
+/// `isMultiAssetSmallEnough` (Mary/Value.hs:751), over what is left after repeats, zeros and empty
+/// policies are dropped. Decoding fails in every era when it does not hold: a value of about 4,800
+/// bytes can break it, so the limit on the size of a value does not cover it.
+priv fn fits_compact_form<A: Quantity>(x: Multiasset<A>) -> bool {
+    let policies = x.policies.pairs()
+    let written: u64 = 0
+    for policy in policies { written += policy.1.len() }
+    if 44 * written + 28 * policies.len() <= 65_535 { return true }
+    let size: u64 = 0
+    for i in last_of_each(policies) {
+        let assets = policies[i].1.pairs()
+        let count: u64 = 0
+        for j in last_of_each(assets) {
+            if !Quantity.is_zero(assets[j].1) { count += 1 }
+        }
+        if count > 0 { size += 44 * count + 28 }
+    }
+    size <= 65_535
+}
+
+impl<A: pallas.codec.Cbor + Quantity> pallas.codec.Cbor for Multiasset<A> {
+    fn encode(x: Self, mut e: cbor.Encoder) { put(mut e, x.policies) }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let start = d
+        let x: Multiasset<A> = Multiasset { policies: pallas.codec.Cbor.decode(mut d, data)? }
+        for policy in x.policies.pairs() {
+            for asset in policy.1.pairs() {
+                if asset.0.len() > 32 { fail start.error("asset name of ${asset.0.len()} bytes, above 32") }
+            }
+        }
+        if !fits_compact_form(x) { fail start.error("too many assets for the ledger's compact form") }
+        x
+    }
+}
+
+/// An amount of lovelace, alone or with native assets.
+@derive(Eq, Show)
+pub enum Value {
+    Coin(u64)
+    /// `[coin, assets]`. The assets may be empty: `[coin, {}]` is common on chain.
+    Multiasset(u64, Multiasset<u64>)
+}
+
+impl pallas.codec.Cbor for Value {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        match x {
+            .Coin(coin) => e.u64(coin)
+            .Multiasset(coin, assets) => {
+                e.array(2)
+                e.u64(coin)
+                put(mut e, assets)
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        if !(d.peek(data)? is cbor.Kind.Array) { return .Coin(d.u64(data)?) }
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let coin: u64 = a.next(mut d, data)?
+        let assets: Multiasset<u64> = a.next(mut d, data)?
+        a.close(mut d, data)?
+        .Multiasset(coin, move assets)
+    }
+}
+
+/// `[address, amount]`, or from Alonzo on also `[address, amount, datum hash]`. A missing hash is
+/// left out, never null.
+///
+/// The address is opaque here: `pallas_addresses` reads it.
+@derive(Eq, Show)
+pub struct TransactionOutput {
+    pub address: pallas.codec.Bytes
+    pub amount: Value
+    pub datum_hash: Option<pallas.crypto.Hash32>
+}
+
+impl pallas.codec.Cbor for TransactionOutput {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        e.array(2 + pallas.codec.present(x.datum_hash))
+        put(mut e, x.address)
+        put(mut e, x.amount)
+        if x.datum_hash is .Some(hash) { put(mut e, hash) }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let a = pallas.codec.ArrayFields.open(mut d, data)?
+        let address: pallas.codec.Bytes = a.next(mut d, data)?
+        let amount: Value = a.next(mut d, data)?
+        let datum_hash: Option<pallas.crypto.Hash32> = if a.at_end(d, data)? {
+            .None
+        } else {
+            .Some(a.next<pallas.crypto.Hash32>(mut d, data)?)
+        }
+        a.close(mut d, data)?
+        TransactionOutput { address: move address, amount: move amount, datum_hash }
+    }
+}

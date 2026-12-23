@@ -1,0 +1,55 @@
+namespace pallas.primitives.alonzo
+
+/// A Plutus language as a key of cost models.
+///
+/// Pallas has only V1 here. The ledger reads a V2 cost model in an Alonzo update too: its decoder of
+/// languages does not depend on the era (`Plutus/CostModels.hs`, `decodeCostModelLegacy`).
+@derive(Copy, Eq, Ord, Hash, Show, pallas.codec.Cbor)
+@pallas.codec.Cbor(plain: true)
+pub enum Language {
+    @pallas.codec.Cbor(tag: 0) PlutusV1
+    @pallas.codec.Cbor(tag: 1) PlutusV2
+}
+
+/// Proposed changes to the protocol parameters, Shelley to Alonzo.
+///
+/// The ledger's cost models hold exactly 166 numbers for V1 and 175 for V2 before Conway; that is
+/// not checked here (`pallas.quirks.legacy_cost_model_length`).
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct ProtocolParamUpdate {
+    @pallas.codec.Cbor(key: 0) pub minfee_a: Option<u64>
+    @pallas.codec.Cbor(key: 1) pub minfee_b: Option<u64>
+    @pallas.codec.Cbor(key: 2) pub max_block_body_size: Option<u32>
+    @pallas.codec.Cbor(key: 3) pub max_transaction_size: Option<u32>
+    @pallas.codec.Cbor(key: 4) pub max_block_header_size: Option<u32>
+    @pallas.codec.Cbor(key: 5) pub key_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 6) pub pool_deposit: Option<u64>
+    @pallas.codec.Cbor(key: 7) pub maximum_epoch: Option<u64>
+    @pallas.codec.Cbor(key: 8) pub desired_number_of_stake_pools: Option<u32>
+    @pallas.codec.Cbor(key: 9) pub pool_pledge_influence: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 10) pub expansion_rate: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 11) pub treasury_growth_rate: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 12) pub decentralization_constant: Option<pallas.primitives.RationalNumber>
+    @pallas.codec.Cbor(key: 13) pub extra_entropy: Option<pallas.primitives.Nonce>
+    @pallas.codec.Cbor(key: 14) pub protocol_version: Option<pallas.primitives.ProtocolVersion>
+    /// Shelley to Mary only. Pallas has no field for it and drops it.
+    @pallas.codec.Cbor(key: 15) pub min_utxo_value: Option<u64>
+    @pallas.codec.Cbor(key: 16) pub min_pool_cost: Option<u64>
+    /// Per word of eight bytes in Alonzo, despite the name; per byte from Babbage on.
+    @pallas.codec.Cbor(key: 17) pub ada_per_utxo_byte: Option<u64>
+    /// The last model of a repeated language counts.
+    @pallas.codec.Cbor(key: 18) pub cost_models_for_script_languages: Option<pallas.codec.KeyValuePairs<Language, Vec<i64>>>
+    @pallas.codec.Cbor(key: 19) pub execution_costs: Option<pallas.primitives.ExUnitPrices>
+    @pallas.codec.Cbor(key: 20) pub max_tx_ex_units: Option<pallas.primitives.ExUnits>
+    @pallas.codec.Cbor(key: 21) pub max_block_ex_units: Option<pallas.primitives.ExUnits>
+    @pallas.codec.Cbor(key: 22) pub max_value_size: Option<u32>
+    @pallas.codec.Cbor(key: 23) pub collateral_percentage: Option<u32>
+    @pallas.codec.Cbor(key: 24) pub max_collateral_inputs: Option<u32>
+}
+
+/// `[{* genesis key hash => changes}, target epoch]`.
+@derive(Eq, Show, pallas.codec.Cbor)
+pub struct Update {
+    pub proposed_protocol_parameter_updates: pallas.codec.KeyValuePairs<pallas.crypto.Hash28, ProtocolParamUpdate>
+    pub epoch: u64
+}
