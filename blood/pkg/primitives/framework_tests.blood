@@ -57,20 +57,33 @@ test "a relay reads each variant in either length form" {
     assert relay == Relay.SingleHostAddr(.Some(3001), .Some(localhost), .None)
 }
 
-test "a relay refuses ports, addresses and variants the ledger refuses" {
+test "a relay refuses ports, addresses and variants no node took" {
     // A port above 65535.
     assert refuses<Relay>(from_hex("84001a00010000f6f6"))
     assert refuses<Relay>(from_hex("83011a0001000063616263"))
-    // Addresses of the wrong size, and an IPv6 where the IPv4 goes.
+    // Addresses that are too short.
     assert refuses<Relay>(from_hex("8400f6437f0000f6"))
-    assert refuses<Relay>(from_hex("8400f6457f00000100f6"))
     assert refuses<Relay>(from_hex("8400f6f6447f000001"))
-    assert refuses<Relay>(from_hex("8400f65000112233445566778899aabbccddeefff6"))
+    assert refuses<Relay>(from_hex("8400f6f64f00112233445566778899aabbccddee"))
     // An unknown variant, an undefined where a null goes, a name that is bytes.
     assert refuses<Relay>(from_hex("820363616263"))
     assert refuses<Relay>(from_hex("8400f7f6f6"))
     assert refuses<Relay>(from_hex("820243616263"))
     check_refuses_other_types<Relay>([])
+}
+
+test "a relay keeps bytes after its addresses, which nodes once ignored" {
+    for (hex, exact) in [
+        ("8400f6447f000001f6", true)
+        ("8400f6457f00000100f6", false)
+        ("8400f6f65000112233445566778899aabbccddeeff", true)
+        ("8400f6f65100112233445566778899aabbccddeeff00", false)
+        ("8400f6f6f6", true)
+        ("8301f663616263", true)
+    ] {
+        check_exact<Relay>(hex)
+        assert pallas.codec.decode<Relay>(from_hex(hex))?.addresses_are_exact() == exact
+    }
 }
 
 test "a protocol version decodes in either length form" {

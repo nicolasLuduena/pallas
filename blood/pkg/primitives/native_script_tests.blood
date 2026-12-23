@@ -1,0 +1,194 @@
+namespace pallas.primitives
+
+priv fn script(hex: str) -> NativeScript fails { pallas.codec.Error } {
+    pallas.codec.decode_full<NativeScript>(from_hex(hex))?
+}
+
+priv fn refuses_script(hex: str) -> bool { refuses<NativeScript>(from_hex(hex)) }
+
+priv fn key(byte: u8) -> pallas.crypto.Hash28 { pallas.crypto.Hash28.new([byte; 28]) }
+
+/// Values and encodings of `matches_ledger_cddl_wire_format`, for Alonzo and for Dijkstra.
+test "native scripts match the ledger's wire format" {
+    let hash = "ab".repeat(28)
+    let cases: Vec<(NativeScript, str)> = [
+        (.ScriptPubkey(key(0xab)), "8200581c$hash")
+        (.ScriptAll([.InvalidBefore(1), .InvalidHereafter(2)]), "820182820401820502")
+        (.ScriptAny([]), "820280")
+        (
+            .ScriptNOfK(2, [.ScriptPubkey(key(0xab)), .ScriptAny([.InvalidBefore(0)])]),
+            "830302828200581c${hash}820281820400"
+        )
+        (.InvalidBefore(1000), "82041903e8")
+        (.InvalidHereafter(1 << 32), "82051b0000000100000000")
+        (
+            .ScriptAll([.InvalidBefore(1), .ScriptRequireGuard(.ScriptHash(key(0xab)))]),
+            "82018282040182068201581c$hash"
+        )
+        (
+            .ScriptNOfK(2, [.ScriptRequireGuard(.AddrKeyhash(key(0xab))), .ScriptAny([.InvalidBefore(0)])]),
+            "8303028282068200581c${hash}820281820400"
+        )
+    ]
+    for c in cases {
+        check_exact<NativeScript>(c.1)
+        assert script(c.1)? == c.0
+        assert pallas.codec.to_vec(c.0) == from_hex(c.1)
+        assert c.0.deep_clone() == c.0
+    }
+}
+
+test "native scripts read either form of their arrays and refuse extra elements" {
+    let cases: Vec<(str, NativeScript, str)> = [
+        ("820180", .ScriptAll([]), "820180")
+        ("82029fff", .ScriptAny([]), "820280")
+        ("9f0280ff", .ScriptAny([]), "820280")
+        ("83030080", .ScriptNOfK(0, []), "83030080")
+        ("82019f820400820501ff", .ScriptAll([.InvalidBefore(0), .InvalidHereafter(1)]), "820182820400820501")
+        ("9f019f9f0400ff820501ffff", .ScriptAll([.InvalidBefore(0), .InvalidHereafter(1)]), "820182820400820501")
+    ]
+    for c in cases {
+        assert script(c.0)? == c.1
+        assert reencode<NativeScript>(from_hex(c.0))? == c.2
+    }
+    // Pallas reads these two; the ledger checks the length of the array (`decodeRecordSum`).
+    assert refuses_script("830400f6")
+    assert refuses_script("830181830501f68100")
+}
+
+test "n of k threshold is signed" {
+    // Preprod tx b1db2a411cb651a413840d3c8b112895a5bda2519a8ba6a372b8dd1ffc7746c2 carries exactly
+    // this script, with a threshold of -1.
+    let hex = "830320828200581c3118644aa21ba172c82732ce80d1c94cdcb5f2e8891e1ad2645707188200581ce07caf4bf751495f75774ace30552441e4df84d141e5d1f5029cb04d"
+    check_exact<NativeScript>(hex)
+    let .ScriptNOfK(n, scripts) = script(hex)? else {
+        assert false
+        return
+    }
+    assert n == -1
+    assert scripts.len() == 2
+    assert script("83033b7fffffffffffffff80")? == NativeScript.ScriptNOfK(std.i64.MIN, [])
+    assert script("83031b7fffffffffffffff80")? == NativeScript.ScriptNOfK(std.i64.MAX, [])
+    assert refuses_script("83031b800000000000000080")
+    assert refuses_script("83033b800000000000000080")
+}
+
+test "malformed native scripts are refused" {
+    let hash = "ab".repeat(28)
+    for hex in [
+        "80", "8100", "820301", "9f04ff", "9fff"
+        // Unknown variants.
+        "820780", "822080", "82190100820400"
+        // A huge child list, one without its break, and a missing field after the children.
+        "82019bffffffffffffffff", "82019f820400", "830181820400", "830301"
+        // A key hash of the wrong size, a guard cut short, and fields of the wrong type.
+        "8200581b${hash[2..]}", "8206820258", "820420", "820541aa", "8303008204", "82018100"
+    ] {
+        assert refuses_script(hex)
+    }
+    check_refuses_other_types<NativeScript>([])
+}
+
+test "native script equality checks variant, payload, order and number of children" {
+    let guard: NativeScript = .ScriptRequireGuard(.AddrKeyhash(key(0)))
+    let scripts: Vec<NativeScript> = [
+        .InvalidBefore(1), .InvalidBefore(2), .InvalidHereafter(1), .InvalidHereafter(2)
+        .ScriptAll([]), .ScriptAny([]), .ScriptNOfK(1, []), .ScriptNOfK(2, [])
+        .ScriptAll([.InvalidBefore(1), .InvalidHereafter(1)])
+        .ScriptAll([.InvalidHereafter(1), .InvalidBefore(1)])
+        .ScriptAll([.InvalidBefore(1)]), .ScriptAny([.InvalidBefore(1)]), .ScriptNOfK(1, [.InvalidBefore(1)])
+        .ScriptPubkey(key(0)), .ScriptPubkey(key(1))
+        guard.deep_clone(), .ScriptRequireGuard(.ScriptHash(key(0))), .ScriptRequireGuard(.AddrKeyhash(key(1)))
+        .ScriptAll([guard.deep_clone()])
+    ]
+    for i in 0..scripts.len() {
+        for j in 0..scripts.len() { assert (scripts[i] == scripts[j]) == (i == j) }
+        assert scripts[i].deep_clone() == scripts[i]
+    }
+}
+
+test "what a script uses tells the first era that has it" {
+    let hash = "ab".repeat(28)
+    for (hex, locks, guards) in [
+        ("8200581c$hash", false, false), ("820180", false, false)
+        ("820400", true, false), ("820500", true, false)
+        ("820181830301818200581c$hash", false, false), ("82018183030181820400", true, false)
+        ("82068200581c$hash", false, true), ("82028182018182068201581c$hash", false, true)
+        ("82018282050082068200581c$hash", true, true)
+    ] {
+        assert script(hex)?.uses_time_locks() == locks
+        assert script(hex)?.uses_guards() == guards
+    }
+}
+
+test "real native scripts re-encode byte for byte" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for line in vector_lines("chain_items.txt")? {
+            let parts = line.split(" ")
+            if parts[0] != "native" { continue }
+            seen += 1
+            assert reencode<NativeScript>(from_hex(parts[1]))? == parts[1]
+        }
+        assert seen == 17
+    }
+}
+
+test "native scripts agree with Rust Pallas, or are refused for a rule of the ledger" {
+    provide { std.sys.Host } {
+        // `decodeRecordSum` checks the length of the array; Pallas skips what it does not know.
+        let differences = compare_with_pallas<NativeScript>("native_script.txt", 400)?
+        assert differences == [("array has more elements than the record has fields", 39)]
+    }
+}
+
+test "native script JSON agrees with Rust Pallas" {
+    provide { std.sys.Host } {
+        let lines = vector_lines("native_script_json.txt")?
+        assert lines.len() == 100
+        for line in lines {
+            let parts = line.split(" ")
+            let value = script(parts[0])?
+            assert ToCanonicalJson.to_json_string(value) == parts[1]
+            assert value.deep_clone() == value
+        }
+    }
+}
+
+test "native scripts serialize as expected" {
+    provide { std.sys.Host } {
+        let expected = std.sys.Fs.read_text("../test_data/alonzo9.native")?.lines()
+        let ours: Vec<str> = []
+        for line in vector_lines("alonzo9_items.txt")? {
+            let parts = line.split(" ")
+            if parts[0] == "native" { ours.push(ToCanonicalJson.to_json_string(script(parts[1])?)) }
+        }
+        assert ours == [r#"{"scripts":[{"keyHash":"4d04380dcb9fbad5aff8e2f4e19394ef4e5e11b37932838f01984a12","type":"sig"},{"slot":112500819,"type":"before"}],"type":"all"}"#]
+        assert ours[0] == expected[0]
+    }
+}
+
+test "deep native scripts" {
+    check_deep<NativeScript>("820181", "820400", "")
+    check_deep<NativeScript>("820281", "820400", "")
+    check_deep<NativeScript>("83030181", "820400", "")
+    let cap = pallas.codec.MAX_DECODE_DEPTH
+    for leaf in ["820400", "82068200581c${"7a".repeat(28)}"] {
+        let value = pallas.codec.decode_full<NativeScript>(nested_hex("820181", leaf, "", cap - 2))?
+        assert value.deep_clone() == value
+        let other = pallas.codec.decode_full<NativeScript>(nested_hex("820181", "820401", "", cap - 2))?
+        assert value != other
+    }
+    let levels = cap - 2
+    let value = pallas.codec.decode_full<NativeScript>(nested_hex("820181", "820400", "", levels))?
+    let leaf = r#"{"slot":0,"type":"after"}"#
+    assert ToCanonicalJson.to_json_string(value)
+        == "${r#"{"scripts":["#.repeat(levels)}$leaf${r#"],"type":"all"}"#.repeat(levels)}"
+}
+
+test "malformed deep native scripts are refused" {
+    let deep = nested_hex("820181", "820400", "", pallas.codec.MAX_DECODE_DEPTH - 2)
+    // A deep child, then a key hash of the wrong size.
+    assert refuses<NativeScript>(joined([from_hex("820182"), deep.clone(), from_hex("820040")]))
+    assert refuses<NativeScript>(deep[0..deep.len() - 1])
+}

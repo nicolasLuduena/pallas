@@ -1,0 +1,228 @@
+namespace pallas.primitives
+
+priv fn metadatum(hex: str) -> Metadatum fails { pallas.codec.Error } {
+    pallas.codec.decode_full<Metadatum>(from_hex(hex))?
+}
+
+priv fn refuses_metadatum(hex: str) -> bool { refuses<Metadatum>(from_hex(hex)) }
+
+priv fn m_int(n: i64) -> Metadatum { .Int(pallas.codec.Int.from_i64(n)) }
+priv fn m_bytes(data: [u8]) -> Metadatum { .Bytes(pallas.codec.Bytes.of(data)) }
+priv fn m_text(s: str) -> Metadatum { .Text(s.clone()) }
+priv fn m_list(move xs: Vec<Metadatum>) -> Metadatum { .Array(.Def(move xs)) }
+priv fn m_map(move xs: Vec<(Metadatum, Metadatum)>) -> Metadatum { .Map(.Def(move xs)) }
+
+test "metadata walks keys and values in order" {
+    let datum = metadatum("a2018200430102036161bf20626162ff")?
+    assert std.text.show(datum) == r#"{1: [0, h'010203'], "a": {-1: "ab"}}"#
+    assert std.text.show(datum.deep_clone()) == std.text.show(datum)
+    assert datum.deep_clone() == datum
+}
+
+test "metadata round-trips leaves and containers" {
+    for hex in ["00", "1863", "20", "3863", "1bffffffffffffffff", "3bffffffffffffffff", "43010203", "63616263",
+        "8100", "9f00ff", "80", "9fff", "a10001", "bf0001ff", "a0", "bfff", "a201820043010203616bbf2063616263ff"] {
+        check_exact<Metadatum>(hex)
+    }
+}
+
+test "metadata strings decode in either length form" {
+    for hex in ["43010203", "5f4201024103ff"] { assert metadatum(hex)? == m_bytes([1, 2, 3]) }
+    for hex in ["63616263", "7f6161626263ff"] { assert metadatum(hex)? == m_text("abc") }
+    assert pallas.codec.to_vec(metadatum("5f4201024103ff")?) == from_hex("43010203")
+    assert pallas.codec.to_vec(metadatum("7f6161626263ff")?) == from_hex("63616263")
+}
+
+test "metadata refuses dangling keys and foreign types" {
+    for hex in ["bf00ff", "a100", "f6", "f5", "c249010000000000000000", "d8798100", "61ff", "7f4161ff"] {
+        assert refuses_metadatum(hex)
+        assert refuses_metadatum("81$hex")
+        assert refuses_metadatum("a1${hex}00")
+    }
+    check_refuses_other_types<Metadatum>(["00", "20", "40", "5fff", "60", "7fff", "80", "9fff", "a0", "bfff"])
+    assert refuses_metadatum("bb80000000000000000000")
+}
+
+test "metadata orders as the ledger's type does" {
+    // Ascending; entries of one inner list are equal. `deriving Ord` in the ledger's Metadata.hs
+    // puts `Map`, `List`, `I`, `B` and `S` in that order.
+    let ranks: Vec<Vec<Metadatum>> = [
+        [m_map([]), .Map(.Indef([]))]
+        [m_map([(m_int(0), m_int(1))]), .Map(.Indef([(m_int(0), m_int(1))]))]
+        [m_map([(m_int(0), m_int(2))])]
+        [m_map([(m_int(1), m_int(0))])]
+        [m_list([]), .Array(.Indef([]))]
+        [m_list([m_int(1)]), .Array(.Indef([m_int(1)]))]
+        [m_list([m_int(1), m_int(0)])]
+        [m_list([m_int(2)])]
+        [m_int(-2)]
+        [m_int(-1)]
+        [m_int(1)]
+        [m_int(2)]
+        [m_bytes([])]
+        [m_bytes([1])]
+        [m_bytes([1, 0])]
+        [m_bytes([2])]
+        [m_text("")]
+        [m_text("a")]
+        [m_text("ab")]
+        [m_text("b")]
+    ]
+    for i in 0..ranks.len() {
+        for j in 0..ranks.len() {
+            for a in ranks[i] {
+                for b in ranks[j] {
+                    assert Ord.cmp(a, b) == i.cmp(j)
+                    assert (a == b) == (i == j)
+                }
+            }
+        }
+    }
+}
+
+/// Pallas's place of each type in the order; a map's length form counts, a list's does not.
+priv fn pallas_rank(x: Metadatum) -> u64 {
+    match x {
+        .Int(_) => 0
+        .Bytes(_) => 1
+        .Text(_) => 2
+        .Array(_) => 3
+        .Map(.Def(_)) => 4
+        .Map(.Indef(_)) => 5
+    }
+}
+
+/// Pallas's order: other places for the types, and negative integers above the rest, by the size of
+/// `n` in `-1 - n`.
+priv fn pallas_order(a: Metadatum, b: Metadatum) -> Ordering {
+    pallas.codec.cmp_tree(a, b) { x, y =>
+        let by_type = pallas_rank(x).cmp(pallas_rank(y))
+        if !(by_type is .Equal) { return by_type }
+        match x {
+            .Int(m) => if y is .Int(n) {
+                if m.negative == n.negative { m.n.cmp(n.n) } else if m.negative { .Greater } else { .Less }
+            } else {
+                .Equal
+            }
+            .Array(_) | .Map(_) => .Equal
+            _ => x.cmp(y)
+        }
+    }
+}
+
+test "the metadata order of Rust Pallas differs only in ranks, map forms and negative integers" {
+    provide { std.sys.Host } {
+        let lines = vector_lines("metadatum_order.txt")?
+        assert lines.len() == 360
+        for line in lines {
+            let parts = line.split(" ")
+            let (a, b) = (metadatum(parts[0])?, metadatum(parts[2])?)
+            let sign = match pallas_order(a, b) { .Less => "<", .Equal => "=", .Greater => ">" }
+            assert sign == parts[1]
+            // Within one type, without maps and negative integers, both orders are the same.
+            if a is .Bytes(_) && b is .Bytes(_) || a is .Text(_) && b is .Text(_) {
+                assert Ord.cmp(a, b) == pallas_order(a, b)
+            }
+        }
+    }
+}
+
+/// `x` with every list definite, as Pallas keeps them.
+priv fn definite_lists(x: Metadatum) -> Metadatum {
+    pallas.codec.fold_tree(x) { node, move children =>
+        if node is .Array(_) {
+            m_list(move children)
+        } else {
+            metadatum_over(metadatum_shell(node), move children)
+        }
+    }
+}
+
+test "metadata agrees with Rust Pallas, which writes every list definite" {
+    provide { std.sys.Host } {
+        let lines = vector_lines("metadatum.txt")?
+        assert lines.len() == 400
+        let refused: u64 = 0
+        let kept: u64 = 0
+        for line in lines {
+            let parts = line.split(" ")
+            let result = try pallas.codec.decode_full<Metadatum>(from_hex(parts[0]))
+            assert result.is_ok() == (parts[1] != "!")
+            match result {
+                .Err(_) => { refused += 1 }
+                .Ok(x) => {
+                    assert std.enc.hex_str(pallas.codec.to_vec(definite_lists(x))) == parts[1]
+                    if std.enc.hex_str(pallas.codec.to_vec(x)) != parts[1] { kept += 1 }
+                }
+            }
+        }
+        assert refused == 81
+        assert kept > 0
+    }
+}
+
+test "real metadata re-encodes byte for byte" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for line in vector_lines("chain_items.txt")? {
+            let parts = line.split(" ")
+            if parts[0] != "metadatum" { continue }
+            seen += 1
+            let raw = from_hex(parts[1])
+            let value = pallas.codec.decode_full<Metadatum>(raw)?
+            assert pallas.codec.to_vec(value) == raw
+            assert value.deep_clone() == value
+        }
+        assert seen == 309
+    }
+}
+
+test "metadata sizes are limited to 64 bytes from Allegra on" {
+    let a = "61".repeat(64)
+    for ok in ["5840$a", "7840$a", "5f5820${a[0..64]}5820${a[0..64]}ff", "8200815840$a", "a15840${a}7840$a", "80"] {
+        assert metadatum(ok)?.sizes_are_limited()
+    }
+    // In a list, in a key, in a value, and across chunks.
+    for long in ["5841${a}61", "7841${a}61", "5f5840${a}4161ff", "7f7840${a}6161ff", "8200815841${a}61"
+        "a17841${a}6100", "a1005841${a}61"] {
+        assert !metadatum(long)?.sizes_are_limited()
+    }
+}
+
+test "consuming metadata accessors give the payload or the value back" {
+    assert metadatum("4100")?.into_bytes().is_ok()
+    assert metadatum("6161")?.into_text().ok() == .Some("a")
+    assert metadatum("8100")?.into_array().is_ok()
+    assert metadatum("bf0001ff")?.into_map().is_ok()
+    assert metadatum("00")?.into_bytes().is_err()
+    assert metadatum("00")?.into_text().is_err()
+    assert metadatum("00")?.into_array().is_err()
+    let back = metadatum("00")?.into_map()
+    if back is .Err(x) { assert x == m_int(0) } else { assert false }
+}
+
+test "deep metadata" {
+    for shape in [("81", ""), ("9f", "ff"), ("a100", ""), ("bf00", "ff"), ("a1", "00")] {
+        check_deep<Metadatum>(shape.0, "00", shape.1)
+    }
+    let cap = pallas.codec.MAX_DECODE_DEPTH
+    let value = pallas.codec.decode_full<Metadatum>(nested_hex("bf00", "00", "ff", cap - 2))?
+    assert value.deep_clone() == value
+    let bigger = pallas.codec.decode_full<Metadatum>(nested_hex("bf00", "01", "ff", cap - 2))?
+    assert value < bigger
+    let deeper = pallas.codec.decode_full<Metadatum>(nested_hex("bf00", "00", "ff", cap - 1))?
+    assert deeper < value
+    assert value.sizes_are_limited()
+}
+
+test "malformed deep metadata is refused" {
+    let deep = pallas.codec.MAX_DECODE_DEPTH - 2
+    for shape in [("81", ""), ("9f", "ff"), ("a100", ""), ("bf00", "ff")] {
+        let whole = nested_hex(shape.0, "00", shape.1, deep)
+        assert refuses<Metadatum>(whole[0..shape.0.len() / 2 * deep])
+        assert refuses<Metadatum>(whole[0..whole.len() - 1])
+        assert refuses<Metadatum>(joined([from_hex("bf"), whole.clone(), from_hex("ff")]))
+        assert refuses<Metadatum>(joined([from_hex("82"), whole.clone()]))
+        assert refuses<Metadatum>(joined([from_hex("82"), whole.clone(), from_hex("ff")]))
+    }
+}

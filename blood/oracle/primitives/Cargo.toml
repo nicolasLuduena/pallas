@@ -12,3 +12,4 @@ hex = "0.4"
 pallas-codec = { path = "../../../pallas-codec" }
 pallas-crypto = { path = "../../../pallas-crypto" }
 pallas-primitives = { path = "../../../pallas-primitives" }
+pallas-traverse = { path = "../../../pallas-traverse" }

@@ -1,0 +1,369 @@
+namespace pallas.primitives
+
+/// A Plutus datum or redeemer value.
+///
+/// Every list and map keeps the length form it was read with, so a value re-encodes as it came; only
+/// integers and strings lose an unusual head or chunking. Hash `KeepRaw<PlutusData>`, never a fresh
+/// encoding.
+///
+/// Decoding, encoding, comparing and showing do not recurse, so depth costs no stack. Copy a deep
+/// value with `PlutusData.deep_clone`: `.clone()` recurses.
+pub enum PlutusData {
+    Constr(Constr<PlutusData>)
+    Map(pallas.codec.KeyValuePairs<PlutusData, PlutusData>)
+    Array(pallas.codec.MaybeIndefArray<PlutusData>)
+    BigInt(BigInt)
+    BoundedBytes(BoundedBytes)
+}
+
+/// A constructor application.
+///
+/// Its index is in the tag: 121 to 127 for 0 to 6, 1280 to 1400 for 7 to 127, and 102 for any index,
+/// which is then written out.
+pub struct Constr<A> {
+    pub tag: u64
+    /// The index under tag 102, `.None` under the others.
+    pub any_constructor: Option<u64>
+    pub fields: pallas.codec.MaybeIndefArray<A>
+}
+
+/// The constructor's index; `.None` for a hand-built value whose tag means nothing.
+pub fn Constr.constructor_value<A>(x: Constr<A>) -> Option<u64> {
+    if x.tag == 102 { return x.any_constructor }
+    if x.tag >= 121 && x.tag <= 127 { return .Some(x.tag - 121) }
+    if x.tag >= 1280 && x.tag <= 1400 { return .Some(x.tag - 1280 + 7) }
+    .None
+}
+
+/// Everything of a constructor before its list of fields.
+@derive(Copy)
+priv struct ConstrHead {
+    tag: u64
+    any_constructor: Option<u64>
+    /// The array under tag 102, which holds the index and the fields and ends after them.
+    pair: Option<pallas.codec.ArrayFields>
+}
+
+/// Reads up to the list of fields, which the caller must read next and then `close`.
+priv fn constr_head(mut d: pallas.codec.Decoder, data: [u8]) -> ConstrHead fails { pallas.codec.Error } {
+    let start = d
+    let tag = d.tag(data)?
+    if tag >= 121 && tag <= 127 || tag >= 1280 && tag <= 1400 {
+        return ConstrHead { tag, any_constructor: .None, pair: .None }
+    }
+    if tag != 102 { fail start.error("unknown tag $tag for Plutus data") }
+    let pair = pallas.codec.ArrayFields.open(mut d, data)?
+    let index: u64 = pair.next(mut d, data)?
+    pair.step(d, data)?
+    ConstrHead { tag, any_constructor: .Some(index), pair: .Some(pair) }
+}
+
+priv fn ConstrHead.close(
+    x: ConstrHead,
+    mut d: pallas.codec.Decoder,
+    data: [u8],
+) fails { pallas.codec.Error } {
+    if x.pair is .Some(pair) { pair.close(mut d, data)? }
+}
+
+/// Writes everything of a constructor before its list of fields.
+priv fn put_constr_head(mut e: cbor.Encoder, tag: u64, any_constructor: Option<u64>) {
+    e.tag(tag)
+    if tag == 102 {
+        e.array(2)
+        e.u64(any_constructor ?? 0)
+    }
+}
+
+impl<A: pallas.codec.Cbor> pallas.codec.Cbor for Constr<A> {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        put_constr_head(mut e, x.tag, x.any_constructor)
+        pallas.codec.Cbor.encode(x.fields, mut e)
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        let head = constr_head(mut d, data)?
+        let fields: pallas.codec.MaybeIndefArray<A> = pallas.codec.Cbor.decode(mut d, data)?
+        head.close(mut d, data)?
+        Constr { tag: head.tag, any_constructor: head.any_constructor, fields: move fields }
+    }
+}
+
+/// Order by index, then by fields.
+impl<A: Ord> Ord for Constr<A> {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let by_index = a.constructor_value().cmp(b.constructor_value())
+        if !(by_index is .Equal) { return by_index }
+        a.fields.items().cmp(b.fields.items())
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl<A: Ord> Eq for Constr<A> {
+    fn eq(a: Self, b: Self) -> bool { Ord.cmp(a, b) is .Equal }
+}
+
+impl pallas.codec.IndexedNode for PlutusData {
+    fn child_count(x: Self) -> u64 {
+        match x {
+            .Constr(c) => c.fields.len()
+            .Map(pairs) => pairs.len() * 2
+            .Array(items) => items.len()
+            .BigInt(_) | .BoundedBytes(_) => 0
+        }
+    }
+    fn child_at(x: Self, index: u64) -> view Self {
+        let i = index / 2
+        match x {
+            .Constr(Constr { fields: .Def(xs), .. }) => xs[index]
+            .Constr(Constr { fields: .Indef(xs), .. }) => xs[index]
+            .Map(.Def(xs)) => if index % 2 == 0 { xs[i].0 } else { xs[i].1 }
+            .Map(.Indef(xs)) => if index % 2 == 0 { xs[i].0 } else { xs[i].1 }
+            .Array(.Def(xs)) => xs[index]
+            .Array(.Indef(xs)) => xs[index]
+            .BigInt(_) | .BoundedBytes(_) => x
+        }
+    }
+}
+
+priv fn array_like<T>(indefinite: bool, move items: Vec<T>) -> pallas.codec.MaybeIndefArray<T> {
+    if indefinite { .Indef(move items) } else { .Def(move items) }
+}
+
+/// Pairs up an alternating list of keys and values.
+priv fn map_like<T>(indefinite: bool, move items: Vec<T>) -> pallas.codec.KeyValuePairs<T, T> {
+    let pairs: Vec<(T, T)> = []
+    // Taken from the end, then put right: popping moves each item without copying it.
+    while items.len() > 1 {
+        let value = items.pop() catch { NotFound => break }
+        let key = items.pop() catch { NotFound => break }
+        pairs.push((move key, move value))
+    }
+    pairs.reverse()
+    if indefinite { .Indef(move pairs) } else { .Def(move pairs) }
+}
+
+/// The node `x` alone, without its children.
+priv fn PlutusData.shell(x: PlutusData) -> PlutusData {
+    match x {
+        .Constr(c) => .Constr(Constr {
+            tag: c.tag
+            any_constructor: c.any_constructor
+            fields: array_like(c.fields is .Indef(_), [])
+        })
+        .Map(pairs) => .Map(map_like(pairs is .Indef(_), []))
+        .Array(items) => .Array(array_like(items is .Indef(_), []))
+        .BigInt(n) => .BigInt(n.clone())
+        .BoundedBytes(b) => .BoundedBytes(b.clone())
+    }
+}
+
+/// `shell` with its children; a leaf ignores them.
+priv fn PlutusData.with_children(move shell: PlutusData, move children: Vec<PlutusData>) -> PlutusData {
+    match move shell {
+        .Constr(c) => .Constr(Constr {
+            tag: c.tag
+            any_constructor: c.any_constructor
+            fields: array_like(c.fields is .Indef(_), move children)
+        })
+        .Map(pairs) => .Map(map_like(pairs is .Indef(_), move children))
+        .Array(items) => .Array(array_like(items is .Indef(_), move children))
+        .BigInt(n) => .BigInt(move n)
+        .BoundedBytes(b) => .BoundedBytes(move b)
+    }
+}
+
+/// A copy, made without recursion.
+pub fn PlutusData.deep_clone(x: PlutusData) -> PlutusData {
+    pallas.codec.fold_tree(x) { node, move children =>
+        PlutusData.with_children(PlutusData.shell(node), move children)
+    }
+}
+
+/// A node whose children are still being read.
+priv struct PartialData {
+    shell: PlutusData
+    /// A map's keys and values alternate.
+    children: Vec<PlutusData>
+    constr: Option<ConstrHead>
+}
+
+impl pallas.codec.TreeDecode<PartialData> for PlutusData {
+    fn begin(
+        mut d: pallas.codec.Decoder,
+        data: [u8],
+    ) -> (PartialData, pallas.codec.Arity) fails { pallas.codec.Error } {
+        let start = d
+        let constr: Option<ConstrHead> = .None
+        let arity: pallas.codec.Arity = .Leaf
+        let shell: PlutusData = match d.peek(data)? {
+            .Unsigned | .Negative => .BigInt(BigInt.decode(mut d, data)?)
+            .Bytes => .BoundedBytes(BoundedBytes.decode(mut d, data)?)
+            .Array => {
+                let len = d.array(data)?
+                arity = pallas.codec.Arity.of(len)
+                .Array(array_like(len is .None, []))
+            }
+            .Map => {
+                let len = d.map(data)?
+                arity = map_arity(start, len)?
+                .Map(map_like(len is .None, []))
+            }
+            .Tag => {
+                let ahead = d
+                let tag = ahead.tag(data)?
+                if tag == 2 || tag == 3 {
+                    .BigInt(BigInt.decode(mut d, data)?)
+                } else {
+                    let head = constr_head(mut d, data)?
+                    let len = d.array(data)?
+                    arity = pallas.codec.Arity.of(len)
+                    constr = .Some(head)
+                    .Constr(Constr {
+                        tag: head.tag
+                        any_constructor: head.any_constructor
+                        fields: array_like(len is .None, [])
+                    })
+                }
+            }
+            _ => fail start.error("unexpected CBOR type for Plutus data")
+        }
+        (PartialData { shell: move shell, children: [], constr }, arity)
+    }
+    fn child(mut builder: PartialData, move child: Self) fails { pallas.codec.Error } {
+        builder.children.push(move child)
+    }
+    fn end(
+        move builder: PartialData,
+        mut d: pallas.codec.Decoder,
+        data: [u8],
+    ) -> Self fails { pallas.codec.Error } {
+        if builder.constr is .Some(head) { head.close(mut d, data)? }
+        if builder.shell is .Map(_) && builder.children.len() % 2 == 1 {
+            fail d.error("map ended after a key")
+        }
+        match move builder {
+            PartialData { shell, children, .. } => PlutusData.with_children(move shell, move children)
+        }
+    }
+}
+
+/// Children of a map: two for each pair.
+priv fn map_arity(
+    start: pallas.codec.Decoder,
+    len: Option<u64>,
+) -> pallas.codec.Arity fails { pallas.codec.Error } {
+    let .Some(pairs) = len else { return .Indefinite }
+    if pairs > std.u64.MAX / 2 { fail start.error("map too long") }
+    .Fixed(pairs * 2)
+}
+
+impl pallas.codec.Cbor for PlutusData {
+    fn encode(x: Self, mut e: cbor.Encoder) {
+        pallas.codec.walk_tree(x) { visit, node =>
+            match visit {
+                .Enter => match node {
+                    .Constr(c) => {
+                        put_constr_head(mut e, c.tag, c.any_constructor)
+                        if c.fields is .Indef(_) { e.begin_array() } else { e.array(c.fields.len()) }
+                    }
+                    .Map(pairs) => if pairs is .Indef(_) { e.begin_map() } else { e.map(pairs.len()) }
+                    .Array(items) => if items is .Indef(_) { e.begin_array() } else { e.array(items.len()) }
+                    .BigInt(n) => pallas.codec.Cbor.encode(n, mut e)
+                    .BoundedBytes(b) => pallas.codec.Cbor.encode(b, mut e)
+                }
+                .Between => {}
+                .Exit => if is_indefinite(node) { e.end_indef() }
+            }
+        }
+    }
+    fn decode(mut d: pallas.codec.Decoder, data: [u8]) -> Self fails { pallas.codec.Error } {
+        pallas.codec.decode_tree_with_max_depth<PlutusData, PartialData>(
+            mut d,
+            data,
+            pallas.codec.MAX_DECODE_DEPTH,
+        )?
+    }
+}
+
+priv fn is_indefinite(x: PlutusData) -> bool {
+    match x {
+        .Constr(c) => c.fields is .Indef(_)
+        .Map(pairs) => pairs is .Indef(_)
+        .Array(items) => items is .Indef(_)
+        .BigInt(_) | .BoundedBytes(_) => false
+    }
+}
+
+/// Order of the Haskell type `Data`: constructors, maps, lists, integers, bytes; then by value.
+/// The length form of a list or map does not count.
+impl Ord for PlutusData {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        pallas.codec.cmp_tree(a, b) { x, y =>
+            match x {
+                .Constr(c) => if y is .Constr(k) { return c.constructor_value().cmp(k.constructor_value()) }
+                .BigInt(m) => if y is .BigInt(n) { return m.cmp(n) }
+                .BoundedBytes(m) => if y is .BoundedBytes(n) { return m.cmp(n) }
+                .Map(_) | .Array(_) => {}
+            }
+            rank(x).cmp(rank(y))
+        }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+priv fn rank(x: PlutusData) -> u64 {
+    match x {
+        .Constr(_) => 0
+        .Map(_) => 1
+        .Array(_) => 2
+        .BigInt(_) => 3
+        .BoundedBytes(_) => 4
+    }
+}
+
+impl Eq for PlutusData {
+    fn eq(a: Self, b: Self) -> bool { Ord.cmp(a, b) is .Equal }
+}
+
+/// The payload of a constructor, or the value unchanged.
+pub fn PlutusData.into_constr(move x: PlutusData) -> Result<Constr<PlutusData>, PlutusData> {
+    match move x { .Constr(c) => .Ok(move c), other => .Err(move other) }
+}
+
+/// The entries of a map, or the value unchanged.
+pub fn PlutusData.into_map(
+    move x: PlutusData,
+) -> Result<pallas.codec.KeyValuePairs<PlutusData, PlutusData>, PlutusData> {
+    match move x { .Map(pairs) => .Ok(move pairs), other => .Err(move other) }
+}
+
+/// The items of a list, or the value unchanged.
+pub fn PlutusData.into_array(move x: PlutusData) -> Result<pallas.codec.MaybeIndefArray<PlutusData>, PlutusData> {
+    match move x { .Array(items) => .Ok(move items), other => .Err(move other) }
+}
+
+/// The integer, or the value unchanged.
+pub fn PlutusData.into_bigint(move x: PlutusData) -> Result<BigInt, PlutusData> {
+    match move x { .BigInt(n) => .Ok(move n), other => .Err(move other) }
+}
+
+/// The byte string, or the value unchanged.
+pub fn PlutusData.into_bounded_bytes(move x: PlutusData) -> Result<BoundedBytes, PlutusData> {
+    match move x { .BoundedBytes(b) => .Ok(move b), other => .Err(move other) }
+}
+
+/// Whether plutus-core's decoder takes `raw`, the bytes of a datum that `PlutusData` could read:
+/// every byte string and every chunk of one holds at most 64 bytes (`decodeBoundedBytes`), and the
+/// tag of a big integer is a single byte (cborg's `TypeInteger`). The node applies this in every era
+/// that has Plutus.
+pub fn plutus_data_is_bounded(raw: [u8]) -> bool {
+    let limits = cbor.Options { max_bytes: std.u64.MAX, max_items: std.u64.MAX, ..cbor.Options.standard() }
+    let d = cbor.Decoder.new(raw, limits) catch { cbor.Error { .. } => return false }
+    while !d.is_empty() {
+        let at = d.at()
+        let event = d.next(raw) catch { cbor.Error { .. } => return false }
+        if event is .Bytes { len, .. } && len > CHUNK_SIZE { return false }
+        if event is .Tag { tag } && (tag == 2 || tag == 3) && d.at() - at != 1 { return false }
+    }
+    true
+}

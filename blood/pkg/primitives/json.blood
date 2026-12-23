@@ -1,0 +1,144 @@
+/// The JSON of `cardano-cli` for datums and native scripts.
+namespace pallas.primitives
+
+/// Types with a canonical JSON rendering. It writes text directly and does not recurse; parse the
+/// text for a `std.json.Value`.
+pub trait ToCanonicalJson {
+    fn to_json_string(x: Self) -> str;
+}
+
+impl ToCanonicalJson for PlutusData {
+    /// Integers outside an `i64` have no JSON in `cardano-cli`'s format that Pallas knew of. As it
+    /// does, those under tag 2 or 3 are written as `biguint` and `bignint` with their bytes, and
+    /// other integers beyond an `i64` as `bignint` with 16 bytes of two's complement.
+    fn to_json_string(x: Self) -> str {
+        let out = ""
+        // Children written so far of each open map, innermost last: keys and values alternate.
+        let written: Vec<u64> = []
+        pallas.codec.walk_tree(x) { visit, node =>
+            match visit {
+                .Enter => match node {
+                    .Constr(c) => {
+                        out.push("{\"constructor\":")
+                        match c.constructor_value() { .Some(n) => out.push_u64(n), .None => out.push("null") }
+                        out.push(",\"fields\":[")
+                    }
+                    .Map(pairs) => {
+                        out.push(if pairs.is_empty() { "{\"map\":[" } else { "{\"map\":[{\"k\":" })
+                        written.push(0)
+                    }
+                    .Array(_) => out.push("{\"list\":[")
+                    .BigInt(n) => push_integer(mut out, n)
+                    .BoundedBytes(b) => push_field(mut out, "bytes", b.to_hex())
+                }
+                .Between => if node is .Map(_) {
+                    let top = written.len() - 1
+                    written[top] += 1
+                    out.push(if written[top] % 2 == 0 { "},{\"k\":" } else { ",\"v\":" })
+                } else {
+                    out.push(",")
+                }
+                .Exit => match node {
+                    .Constr(_) | .Array(_) => out.push("]}")
+                    .Map(pairs) => {
+                        out.push(if pairs.is_empty() { "]}" } else { "}]}" })
+                        written.truncate(written.len() - 1)
+                    }
+                    .BigInt(_) | .BoundedBytes(_) => {}
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `{"name":"text"}`, for text that needs no escaping.
+priv fn push_field(mut out: str, name: str, text: str) {
+    out.push("{\"")
+    out.push(name)
+    out.push("\":\"")
+    out.push(text)
+    out.push("\"}")
+}
+
+priv fn push_integer(mut out: str, n: BigInt) {
+    match n {
+        .Int(i) => match i.to_i64() {
+            .Some(small) => {
+                out.push("{\"int\":")
+                out.push_i64(small)
+                out.push("}")
+            }
+            .None => {
+                // The upper eight bytes are all sign; `-1 - n` has the bits of `n` flipped.
+                let bits: std.bytes.Bytes = std.bytes.Bytes.new()
+                bits.push_u64_be(if i.negative { std.u64.MAX } else { 0 })
+                bits.push_u64_be(if i.negative { ~(i.n) } else { i.n })
+                push_field(mut out, "bignint", std.enc.hex_str(bits.view_of()))
+            }
+        }
+        .BigUInt(b) => push_field(mut out, "biguint", b.to_hex())
+        .BigNInt(b) => push_field(mut out, "bignint", b.to_hex())
+    }
+}
+
+/// Shown as its canonical JSON.
+impl std.Show for PlutusData {
+    fn show(x: Self, mut s: str) { s.push(ToCanonicalJson.to_json_string(x)) }
+}
+
+impl ToCanonicalJson for NativeScript {
+    /// A guard is `{"credential":{"keyHash":..},"type":"guard"}`, or with `scriptHash`. That one is
+    /// ours: Pallas has no JSON for Dijkstra's scripts.
+    fn to_json_string(x: Self) -> str {
+        let out = ""
+        pallas.codec.walk_tree(x) { visit, node =>
+            match visit {
+                .Enter => match node {
+                    .ScriptPubkey(hash) => {
+                        out.push("{\"keyHash\":\"")
+                        out.push(hash.to_hex())
+                        out.push("\",\"type\":\"sig\"}")
+                    }
+                    .ScriptAll(_) | .ScriptAny(_) => out.push("{\"scripts\":[")
+                    .ScriptNOfK(n, _) => {
+                        out.push("{\"required\":")
+                        out.push_i64(n)
+                        out.push(",\"scripts\":[")
+                    }
+                    .InvalidBefore(slot) => push_slot(mut out, slot, "after")
+                    .InvalidHereafter(slot) => push_slot(mut out, slot, "before")
+                    .ScriptRequireGuard(credential) => {
+                        out.push("{\"credential\":")
+                        match credential {
+                            .AddrKeyhash(hash) => push_field(mut out, "keyHash", hash.to_hex())
+                            .ScriptHash(hash) => push_field(mut out, "scriptHash", hash.to_hex())
+                        }
+                        out.push(",\"type\":\"guard\"}")
+                    }
+                }
+                .Between => out.push(",")
+                .Exit => match node {
+                    .ScriptAll(_) => out.push("],\"type\":\"all\"}")
+                    .ScriptAny(_) => out.push("],\"type\":\"any\"}")
+                    .ScriptNOfK(_, _) => out.push("],\"type\":\"atLeast\"}")
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+}
+
+priv fn push_slot(mut out: str, slot: u64, kind: str) {
+    out.push("{\"slot\":")
+    out.push_u64(slot)
+    out.push(",\"type\":\"")
+    out.push(kind)
+    out.push("\"}")
+}
+
+/// Shown as its canonical JSON.
+impl std.Show for NativeScript {
+    fn show(x: Self, mut s: str) { s.push(ToCanonicalJson.to_json_string(x)) }
+}

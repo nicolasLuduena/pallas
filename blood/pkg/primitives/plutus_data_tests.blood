@@ -1,0 +1,379 @@
+namespace pallas.primitives
+
+priv fn data(hex: str) -> PlutusData fails { pallas.codec.Error } {
+    pallas.codec.decode_full<PlutusData>(from_hex(hex))?
+}
+
+priv fn refuses_data(hex: str) -> bool { refuses<PlutusData>(from_hex(hex)) }
+
+priv fn int(n: i64) -> PlutusData { .BigInt(BigInt.from_i64(n)) }
+priv fn biguint(bytes: [u8]) -> PlutusData { .BigInt(.BigUInt(BoundedBytes.of(bytes))) }
+priv fn bignint(bytes: [u8]) -> PlutusData { .BigInt(.BigNInt(BoundedBytes.of(bytes))) }
+priv fn bytes(bytes: [u8]) -> PlutusData { .BoundedBytes(BoundedBytes.of(bytes)) }
+priv fn array_def(move xs: Vec<PlutusData>) -> PlutusData { .Array(.Def(move xs)) }
+priv fn array_indef(move xs: Vec<PlutusData>) -> PlutusData { .Array(.Indef(move xs)) }
+priv fn map_def(move xs: Vec<(PlutusData, PlutusData)>) -> PlutusData { .Map(.Def(move xs)) }
+priv fn map_indef(move xs: Vec<(PlutusData, PlutusData)>) -> PlutusData { .Map(.Indef(move xs)) }
+priv fn constr(tag: u64, move fields: Vec<PlutusData>) -> PlutusData {
+    .Constr(Constr { tag, any_constructor: .None, fields: .Def(move fields) })
+}
+priv fn constr_any(index: u64, move fields: Vec<PlutusData>) -> PlutusData {
+    .Constr(Constr { tag: 102, any_constructor: .Some(index), fields: .Def(move fields) })
+}
+
+/// Port of `assert_same_encoding`: `hex` reads as `expected`, and both are written the same way.
+priv fn check_same_encoding(hex: str, expected: PlutusData) {
+    let decoded = data(hex) catch {
+        pallas.codec.Error { .. } => {
+            assert false
+            return
+        }
+    }
+    assert decoded == expected
+    assert pallas.codec.to_vec(decoded) == pallas.codec.to_vec(expected)
+}
+
+test "tag 102 definite pair" {
+    // 102([128, []])
+    check_same_encoding("d86682188080", constr_any(128, []))
+}
+
+test "tag 102 indefinite pair" {
+    // 102([_ 128, [1]])
+    check_same_encoding("d8669f18808101ff", constr_any(128, [int(1)]))
+}
+
+test "tag 102 indefinite pair followed by a sibling" {
+    // [_ 102([_ 128, []]), 5]
+    check_same_encoding("9fd8669f188080ff05ff", array_indef([constr_any(128, []), int(5)]))
+    // [102([_ 128, []]), 5]
+    check_same_encoding("82d8669f188080ff05", array_def([constr_any(128, []), int(5)]))
+    // {102([_ 128, []]): 5}
+    check_same_encoding("a1d8669f188080ff05", map_def([(constr_any(128, []), int(5))]))
+}
+
+test "tag 102 pairs hold exactly two elements" {
+    // No break, at the end of the input and before a sibling.
+    assert refuses_data("d8669f188080")
+    assert refuses_data("9fd8669f18808005ff")
+    // Three elements, none, one.
+    assert refuses_data("d8669f18808001ff")
+    assert refuses_data("d8668318808001")
+    assert refuses_data("d86680")
+    assert refuses_data("d866811880")
+    // A negative index, and one written as bytes.
+    assert refuses_data("d866822080")
+    assert refuses_data("d86682410080")
+}
+
+test "tag 102 constr on its own" {
+    let one = pallas.codec.decode<Constr<PlutusData>>(from_hex("d8669f18808101ff"))?
+    assert one.fields.len() == 1
+    assert one.constructor_value() == .Some(128)
+    assert refuses<Constr<PlutusData>>(from_hex("d8669f188080"))
+    assert refuses<Constr<PlutusData>>(from_hex("d8669f18808001ff"))
+    assert refuses<Constr<PlutusData>>(from_hex("d8668318808001"))
+    // Its own codec and the one inside `PlutusData` write the same bytes.
+    for hex in ["d8798100", "d905009f0001ff", "d866820580", "d866821b7fffffffffffffff9f00ff"] {
+        check_exact<Constr<PlutusData>>(hex)
+        check_exact<PlutusData>(hex)
+    }
+    check_refuses_other_types<Constr<PlutusData>>([])
+    let small = pallas.codec.decode<Constr<u64>>(from_hex("d87a820102"))?
+    assert small.fields.items() == [1, 2]
+    assert small < pallas.codec.decode<Constr<u64>>(from_hex("d87a820103"))?
+    assert small == pallas.codec.decode<Constr<u64>>(from_hex("d86682019f0102ff"))?
+}
+
+test "constructor tags are 121 to 127, 1280 to 1400 and 102" {
+    // `decodeConstr` in plutus-core's Data.hs.
+    for tag in 0u64..2000 {
+        let e = cbor.Encoder.new()
+        e.tag(tag)
+        e.array(0)
+        let result = try pallas.codec.decode_full<PlutusData>(e.finish())
+        let index: Option<u64> =
+            if tag >= 121 && tag < 128 { .Some(tag - 121) }
+            else if tag >= 1280 && tag < 1401 { .Some(tag - 1280 + 7) }
+            else { .None }
+        assert result.is_ok() == index.is_some()
+        if result is .Ok(.Constr(c)) { assert c.constructor_value() == index }
+    }
+    let odd: Constr<PlutusData> = Constr { tag: 5, any_constructor: .Some(5), fields: .Def([]) }
+    assert odd.constructor_value() is .None
+}
+
+test "container encodings are preserved and dangling keys refused" {
+    for hex in ["9f00ff", "bf0001ff", "a10001", "d8798100", "d86682059f00ff", "9fff", "bfff", "80", "a0"] {
+        check_exact<PlutusData>(hex)
+    }
+    assert refuses_data("bf00ff")
+    assert refuses_data("a100")
+    assert refuses_data("bbffffffffffffffff0000")
+    assert refuses_data("bb80000000000000000000")
+}
+
+/// A value with every kind of node, in both length forms.
+priv const MIXED: str =
+    "d866820586a101809fffa040c249010000000000000000d87980"
+
+test "Plutus data survives hostile input" {
+    check_exact<PlutusData>(MIXED)
+    check_exact<PlutusData>("9fd87a9f4102bf03c3410420a0ffffd905788100ff")
+    check_refuses_other_types<PlutusData>(["00", "20", "40", "5fff", "80", "9fff", "a0", "bfff"])
+    // Inside a container too.
+    for bad in ["6161", "f4", "f6", "c000", "d81e820102", "f90000", "c2820102", "ff", "1c"] {
+        assert refuses_data("81$bad")
+        assert refuses_data("a100$bad")
+        assert refuses_data("a1${bad}00")
+        assert refuses_data("d87981$bad")
+    }
+    // Definite containers holding too few items, or a break.
+    for bad in ["8201", "8201ff", "a2010203", "a2010203ff", "d8798201"] { assert refuses_data(bad) }
+}
+
+test "ordering" {
+    // Each list ascends; entries of one inner list are equal. From `mod tests` of `plutus_data.rs`,
+    // except where a tag 3 integer meets another form: Pallas compares the `n` of `-1 - n` with the
+    // absolute value of the other, so it finds 3(h'00') equal to 0 and not to -1.
+    let ranks: Vec<Vec<PlutusData>> = [
+        [constr(121, []), constr_any(0, [])]
+        [constr(121, [int(999)])]
+        [constr(122, []), constr_any(1, [])]
+        [constr(126, [int(999)])]
+        [constr(1280, []), constr_any(7, [])]
+        [constr_any(7, [int(14)]), constr(1280, [int(14)])]
+        [constr(1281, [])]
+        [constr_any(121, [])]
+        [map_def([]), map_indef([])]
+        [map_def([(int(14), int(41))])]
+        [map_def([(int(14), int(42))]), map_indef([(int(14), int(42))])]
+        [map_indef([(int(14), int(42)), (int(1), int(999))])]
+        [map_def([(int(15), int(42))])]
+        [array_def([]), array_indef([])]
+        [array_def([int(1), int(2), int(3)]), array_indef([int(1), int(2), int(3)])]
+        [array_def([int(14), int(42)]), array_indef([int(14), int(42)])]
+        [array_def([int(15)])]
+        [bignint([14, 255])]
+        [int(-42), bignint([41])]
+        [int(-2), bignint([1])]
+        [int(-1), bignint([0]), bignint([])]
+        [int(0), biguint([0]), biguint([])]
+        [int(1), biguint([0, 0, 1])]
+        [int(14), biguint([14])]
+        [int(42), biguint([42])]
+        [biguint([14, 255])]
+        [bytes([])]
+        [bytes([1, 2])]
+        [bytes([1, 2, 3])]
+        [bytes([2, 2])]
+        [bytes([2, 2, 3])]
+        [bytes([4, 5, 6])]
+    ]
+    for i in 0..ranks.len() {
+        for j in 0..ranks.len() {
+            for a in ranks[i] {
+                for b in ranks[j] {
+                    assert Ord.cmp(a, b) == i.cmp(j)
+                    assert (a == b) == (i == j)
+                }
+            }
+        }
+    }
+}
+
+test "real datums and redeemers re-encode byte for byte" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        let bounded: u64 = 0
+        let rewritten: u64 = 0
+        for line in vector_lines("chain_items.txt")? {
+            let parts = line.split(" ")
+            if parts[0] != "datum" && parts[0] != "redeemer" { continue }
+            seen += 1
+            let raw = from_hex(parts[1])
+            let value = pallas.codec.decode_full<PlutusData>(raw)?
+            if plutus_data_is_bounded(raw) { bounded += 1 }
+            let again = pallas.codec.to_vec(value)
+            if again != raw {
+                rewritten += 1
+                assert pallas.codec.decode_full<PlutusData>(again)? == value
+            }
+            assert pallas.codec.to_vec(value.deep_clone()) == again
+            assert value.deep_clone() == value
+        }
+        assert seen == 192
+        // The node read them all, so all keep to its limits.
+        assert bounded == 192
+        assert rewritten == 0
+    }
+}
+
+test "Plutus data agrees with Rust Pallas on whole, damaged and cut values" {
+    provide { std.sys.Host } {
+        assert compare_with_pallas<PlutusData>("plutus_data.txt", 600)? == []
+    }
+}
+
+/// `x` with every list and map in its other length form.
+priv fn other_forms(x: PlutusData) -> PlutusData {
+    pallas.codec.fold_tree(x) { node, move children =>
+        match node {
+            .Constr(c) => .Constr(Constr {
+                tag: c.tag
+                any_constructor: c.any_constructor
+                fields: array_like(!(c.fields is .Indef(_)), move children)
+            })
+            .Map(pairs) => .Map(map_like(!(pairs is .Indef(_)), move children))
+            .Array(items) => .Array(array_like(!(items is .Indef(_)), move children))
+            .BigInt(n) => .BigInt(n.clone())
+            .BoundedBytes(b) => .BoundedBytes(b.clone())
+        }
+    }
+}
+
+/// Ports the properties `cbor_roundtrip`, `clone_preserves_value_and_encoding` and
+/// `equals_list_irrespective_of_encoding`, over the values of `plutus_data.txt`.
+test "copies keep value and encoding, and length forms do not count in equality" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        let changed: u64 = 0
+        for line in vector_lines("plutus_data.txt")? {
+            let parts = line.split(" ")
+            if parts[1] == "!" { continue }
+            seen += 1
+            let value = data(parts[0])?
+            let encoding = pallas.codec.to_vec(value)
+            assert pallas.codec.decode_full<PlutusData>(encoding)? == value
+            let copied = value.deep_clone()
+            assert copied == value
+            assert pallas.codec.to_vec(copied) == encoding
+            let other = other_forms(value)
+            assert other == value
+            assert Ord.cmp(value, other) is .Equal
+            if pallas.codec.to_vec(other) != encoding { changed += 1 }
+        }
+        assert seen == 473
+        assert changed > 200
+    }
+}
+
+/// No pair in the file meets the one difference, which "ordering" describes.
+test "order agrees with Rust Pallas" {
+    provide { std.sys.Host } {
+        let lines = vector_lines("plutus_data_order.txt")?
+        assert lines.len() == 525
+        for line in lines {
+            let parts = line.split(" ")
+            let (a, b) = (data(parts[0])?, data(parts[2])?)
+            let sign = match Ord.cmp(a, b) { .Less => "<", .Equal => "=", .Greater => ">" }
+            assert sign == parts[1]
+        }
+    }
+}
+
+test "the canonical JSON agrees with Rust Pallas" {
+    provide { std.sys.Host } {
+        let lines = vector_lines("plutus_data_json.txt")?
+        assert lines.len() == 200
+        for line in lines {
+            let parts = line.split(" ")
+            assert ToCanonicalJson.to_json_string(data(parts[0])?) == parts[1]
+        }
+    }
+}
+
+test "plutus data json preserves mixed shapes" {
+    // Constr(102, 5) [Map [(1, [])], []_, Map [], b"", 2^64, Constr 0 []]
+    let expected: Vec<str> = [
+        r#"{"constructor":5,"fields":[{"map":[{"k":{"int":1},"v":{"list":[]}}]},{"list":[]},{"map":[]},"#
+        r#"{"bytes":""},{"biguint":"010000000000000000"},{"constructor":0,"fields":[]}]}"#
+    ]
+    assert ToCanonicalJson.to_json_string(data(MIXED)?) == std.text.join(expected, "")
+    assert std.text.show(data(MIXED)?) == std.text.join(expected, "")
+    // Beyond an `i64`: 16 bytes of two's complement.
+    assert std.text.show(data("1bffffffffffffffff")?) == r#"{"bignint":"0000000000000000ffffffffffffffff"}"#
+    assert std.text.show(data("3bffffffffffffffff")?) == r#"{"bignint":"ffffffffffffffff0000000000000000"}"#
+}
+
+test "datums serialize as expected" {
+    provide { std.sys.Host } {
+        let expected = std.sys.Fs.read_text("../test_data/alonzo9.datums")?.lines()
+        let ours: Vec<str> = []
+        for line in vector_lines("alonzo9_items.txt")? {
+            let parts = line.split(" ")
+            if parts[0] == "datum" { ours.push(ToCanonicalJson.to_json_string(data(parts[1])?)) }
+        }
+        assert ours.len() == 4
+        assert ours == expected.filter { line => !line.is_empty() }
+    }
+}
+
+test "the node's limits on datums" {
+    let a = "aa".repeat(64)
+    for ok in ["5840$a", "5f5840${a}5840${a}ff", "c25840$a", "c35f5840${a}41bbff", MIXED, "00", "815840$a"] {
+        assert !refuses_data(ok)
+        assert plutus_data_is_bounded(from_hex(ok))
+    }
+    for bad in ["5841${a}bb", "5f5841${a}bbff", "c25841${a}bb", "815841${a}bb", "a15841${a}bb00", "d879815841${a}bb"] {
+        assert !refuses_data(bad)
+        assert !plutus_data_is_bounded(from_hex(bad))
+    }
+    // A big integer's tag in more than one byte.
+    assert !refuses_data("d8024101")
+    assert !plutus_data_is_bounded(from_hex("d8024101"))
+    assert !plutus_data_is_bounded(from_hex("d903e741"))
+}
+
+test "consuming accessors give the payload or the value back" {
+    assert data("d8798100")?.into_constr().is_ok()
+    assert data("bf0001ff")?.into_map().is_ok()
+    assert data("9f00ff")?.into_array().is_ok()
+    assert data("00")?.into_bigint().is_ok()
+    assert data("4100")?.into_bounded_bytes().is_ok()
+    let fields = data("d8799f0102ff")?.into_constr()
+    if fields is .Ok(c) { assert c.fields.items() == [int(1), int(2)] }
+    let other = data("80")?.into_bigint()
+    assert other.is_err()
+    if other is .Err(x) { assert x == array_def([]) }
+    assert data("00")?.into_constr().is_err()
+    assert data("00")?.into_map().is_err()
+    assert data("00")?.into_array().is_err()
+    assert data("00")?.into_bounded_bytes().is_err()
+}
+
+test "deep Plutus data" {
+    // Definite and indefinite lists, map values, map keys, and both constructor forms.
+    for shape in [("81", ""), ("9f", "ff"), ("a100", ""), ("bf00", "ff"), ("a1", "00"), ("d87981", "")
+        ("d866820081", "")] {
+        check_deep<PlutusData>(shape.0, "00", shape.1)
+    }
+    let bytes = nested_hex("81", "00", "", pallas.codec.MAX_DECODE_DEPTH - 2)
+    let value = pallas.codec.decode_full<PlutusData>(bytes)?
+    assert value.deep_clone() == value
+    let other = pallas.codec.decode_full<PlutusData>(nested_hex("81", "01", "", pallas.codec.MAX_DECODE_DEPTH - 2))?
+    assert value < other
+    // Lists rank before integers, so the deeper of the two is the smaller.
+    let deeper = pallas.codec.decode_full<PlutusData>(nested_hex("81", "00", "", pallas.codec.MAX_DECODE_DEPTH - 1))?
+    assert deeper < value
+    let json = ToCanonicalJson.to_json_string(value)
+    let levels = pallas.codec.MAX_DECODE_DEPTH - 2
+    assert json == "${r#"{"list":["#.repeat(levels)}${r#"{"int":0}"#}${"]}".repeat(levels)}"
+}
+
+test "malformed deep Plutus data is refused" {
+    let deep = pallas.codec.MAX_DECODE_DEPTH - 2
+    for shape in [("81", ""), ("9f", "ff"), ("a100", ""), ("d87981", ""), ("d866820081", "")] {
+        let whole = nested_hex(shape.0, "00", shape.1, deep)
+        // Cut before the leaf, and cut the last byte.
+        assert refuses<PlutusData>(whole[0..shape.0.len() / 2 * deep])
+        assert refuses<PlutusData>(whole[0..whole.len() - 1])
+        // An indefinite map that breaks after a deep key.
+        assert refuses<PlutusData>(joined([from_hex("bf"), whole.clone(), from_hex("ff")]))
+        // A list and two constructors missing what follows a deep child.
+        for head in ["82", "d87982", "d8669f0081"] {
+            assert refuses<PlutusData>(joined([from_hex(head), whole.clone()]))
+        }
+        assert refuses<PlutusData>(joined([from_hex("82"), whole.clone(), from_hex("ff")]))
+    }
+}
